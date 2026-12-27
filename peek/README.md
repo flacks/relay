@@ -4,6 +4,9 @@ Open `/peek/` for a read-only view of unfinished tasks. Each bar shows that
 stage’s share of open work. Select a stage to filter the links, then select
 it again to clear the filter. Each link opens the task’s Activity tab.
 
+Select **Review** to filter the tasks. Open a task in **Activity**, then switch
+to **Changes** to [review and export the edit](../README.md#run-locally).
+
 The page requests `GET /api/peek` when it becomes visible and every 20 seconds
 while visible. It needs only the ID, stage, priority flag, title and project of
 each open task. Titles are visible on this screen. The last view stays in

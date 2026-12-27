@@ -21,7 +21,9 @@ Open [the board](http://127.0.0.1:8492/). The service listens on loopback and ha
 1. Open a Ready task and inspect **Context**. Use **Assign** to change the model. Choosing a model leaves the worker stopped.
 2. Choose **Start worker** and check the destination before confirming. Runs are read-only unless you allow edits in the task copy. A simulated run returns a fixed report.
 3. Follow **Activity**, send a **Guide** to redirect the next step or stop the run. A run allows six model calls. Restarting the service leaves interrupted tasks Blocked.
-4. Check **Changes** for verified edits. **Accept review** marks the task Done. It leaves branches and deployments untouched. **Follow up** creates a separate Ready task.
+4. For a Git-backed edit, open **Changes** to review file diffs and checks, then choose **Accept review**. Approval marks the task Done without merging or deploying. **Follow up** creates a separate Ready task.
+
+In the completed task’s **Changes** tab, choose **Download patch** or run `./relay patch ID COMMIT > change.patch` with the full approved commit ID. A follow-up patch is relative to its immediate base.
 
 ## CLI
 

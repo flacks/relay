@@ -3,6 +3,7 @@
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import host
@@ -107,3 +108,26 @@ class Investigation(unittest.TestCase):
         ):
             host.ask_source(dict(REQ, path="doc", line=1))
         self.complete.assert_not_called()
+
+    @unittest.skipUnless(
+        os.environ.get("RELAY_TEST_SOURCE"), "Requires a source snapshot"
+    )
+    def test_skills_limit_has_definition(self):
+        snapshot = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
+        self.complete.return_value = '{"points":[]}'
+        with patch.object(host, "SOURCE", snapshot):
+            result = host.ask_source(
+                {
+                    "revision": snapshot["revision"],
+                    "question": "How are enabled skills selected for the project and included in the worker prompt?",
+                }
+            )
+        self.assertLessEqual(len(result["sources"]), 8)
+        prompt = self.complete.call_args.args[1]["messages"][-1]["content"]
+        for snippet in [
+            "SELECT text FROM lessons",
+            "clip(input.skills",
+            "fn clip(text:",
+            "floor_char_boundary",
+        ]:
+            self.assertIn(snippet, prompt)

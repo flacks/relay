@@ -59,7 +59,7 @@ Opening the viewer downloads the selected files into that tab. Treat anyone with
 
 Open **Source map → Ask**. Enter a question such as “How does Relay prevent a stopped worker from committing an edit?” You can select a line number and check **Include** to seed your search with that line. Only **Ask Strata** requests an answer. On narrow screens, return to **Ask** after following a citation. **Clear** removes the draft and answer from the panel.
 
-Blood ranks source lines by terms in the question and uses the walkthrough anchors as hints. Relay sends the question and up to eight matching excerpts to local Strata for one response. Each excerpt is at most 20 lines and 1,750 bytes. With no matches it skips inference. Without live Strata the lab shows a simulation. Requests to a different snapshot are rejected.
+Blood ranks source lines by terms in the question and uses the walkthrough anchors as hints. For the leading matches it also looks for up to two directly called functions defined in the same Blood or Python file. This text search can miss imports and indirect calls. Relay sends the question and up to eight matching excerpts to local Strata for one response. Each excerpt is at most 20 lines and 1,750 bytes. With no matches it skips inference. Without live Strata the lab shows a simulation. Requests to a different snapshot are rejected.
 
 Select a citation to highlight the exact excerpt supplied. Relay checks that every point names a valid excerpt. The model can still misinterpret the code or miss a relevant file. Each question stands alone. The host neither saves Q&A to the board nor sends it to cloud models, memory or Matrix. This route has no worker tools, checkout access or edit actions.
 

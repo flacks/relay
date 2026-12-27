@@ -4,9 +4,9 @@ A private, single-operator coding workspace. The board opens on work that needs 
 
 ## Try the lab
 
-The lab uses disposable file snapshots stored in SQLite. It has no access to a real Git checkout through its tools. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
+The lab uses disposable task copies stored in SQLite. Cadence also has a private test repository managed by the host. Workers only see files registered for the task. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
 
-Build with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Clang, Python 3.12+ and curl. No npm install is needed for the board.
+Build with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Clang, Python 3.12+, Git and curl. No npm install is needed for the board.
 
 ```sh
 blood check
@@ -28,6 +28,17 @@ Open [the local board](http://127.0.0.1:8492/). Use an SSH local forward on the 
 Writes use the task ID and revision displayed by the CLI. A mismatched revision is rejected. The CLI starts read-only local reviews. Use the board to confirm a model change or enable editing. Browser drafts are local to the open page. Save important direction as a note or checkpoint.
 
 To run the optional responsive browser test, make Node, Playwright and Chromium available and run `python3 browser_test.py`. Set CHROMIUM to the installed browser path if needed. It starts a separate loopback server with a temporary database and simulated providers.
+
+## Review an actual Git change
+
+Choose Cadence and create a task called “Fix the 25-minute focus timer”. Choose Start worker, allow edits, then Start. Local Strata can make the fix in the private trial. With simulated providers use the browser test to exercise the fixture. The browser’s task links restore the selected tab without starting work.
+
+1. The host creates a disposable repository in the private state directory. Its only editable file is presets.json. Each task records its exact base. The worker operates on its isolated copy via Blood's read and replace tools.
+2. After the report, Relay checks out that base in a temporary detached worktree. The trusted cadence_check.py runner tests the original and edited durations outside the database lock. It reads JSON and executes no code from the checkout.
+3. A passing edit with a real diff gets a commit from the tested tree, kept under refs/relay/reviews/TASK/RUN. The disposable author is Relay Lab. No branches move. A stopped or superseded run cannot publish a candidate. A failing change stays available for correction.
+4. Open Changes to compare the diff and each test result. Expand the revision line for full IDs. Accept review checks the commit, parent and tree again and only marks Done. CLI acceptance of a Git edit requires the full commit ID from `./relay show ID` after the task ID and revision. Fork or Follow up creates a Ready task based on the tested commit.
+
+New tasks use the original broken preset. This intentionally leaves the lab repeatable. Never point the fixture at a personal repository.
 
 ## What runs
 
@@ -53,6 +64,6 @@ This creates a Ready task from visible user and assistant text. The importer rea
 
 ## Before real projects
 
-1. Add a disposable Git checkout with a trusted test command, reviewable base revision and no automatic integration.
+1. Isolate executable builds from credentials, state, network and the operator’s checkout. The current Git lab only validates data.
 2. Verify deterministic replay, recovery and attribution on that checkout with local inference.
 3. Add authenticated access and provider-specific consent before changing exposure, sending context to external providers or introducing real Matrix or memory-mcp delivery.

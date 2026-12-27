@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -35,6 +35,35 @@ const assert = require("node:assert/strict");
       320, 360, 390, 500, 768, 790, 791, 850, 1024, 1041, 1280, 1650,
     ])
       await viewport(w);
+    await viewport(390);
+    await button("Back").click();
+    await p
+      .locator(".row")
+      .filter({ hasText: "Fix the 25-minute focus timer" })
+      .click();
+    await button("View changes →").click();
+    await p.locator(".patch").waitFor();
+    assert.match(p.url(), /#task\/\d+\/changes$/);
+    await p.reload();
+    await p.locator(".patch").waitFor();
+    assert.match(await p.locator(".patch .ins").innerText(), /1500/);
+    assert.equal(await p.locator(".compare .removed").count(), 1);
+    for (const w of [320, 390, 768, 820, 1100, 1380]) await viewport(w);
+    await p.locator(".test-log summary").click();
+    assert.match(
+      await p.locator(".test-log pre").innerText(),
+      /Expected 1500 s, got 25 s/,
+    );
+    await p.locator(".revisions summary").click();
+    const reviewed = await p.locator(".revisions code").last().innerText();
+    await button("Accept review").click();
+    assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
+    await button("Mark done").click();
+    await button("Follow up").click();
+    assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
+    await button("Cancel").click();
+    await p.locator('[data-do="view"][data-id="Board"]').click();
+    await p.locator(".row").filter({ hasText: "Fix clock overflow" }).click();
     await viewport(390);
     await button("Review →").click();
     await button("Enable skill").click();
@@ -68,9 +97,9 @@ const assert = require("node:assert/strict");
     );
     await p.reload();
     await p
-      .locator(".row")
+      .locator(".intro h2")
       .filter({ hasText: "Investigate narrow clock" })
-      .click();
+      .waitFor();
     await p
       .locator(".outcome")
       .filter({ hasText: "Simulated response" })
@@ -95,7 +124,7 @@ const assert = require("node:assert/strict");
     await button("Open menu").click();
     await button("Dark mode").waitFor();
     console.log(
-      "Desktop, mobile, fork, skill, memory, cloud fixture, approval, search and paging passed",
+      "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",
     );
   } finally {
     await browser.close();

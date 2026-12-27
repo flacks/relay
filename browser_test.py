@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 import host
+from test_git_review import replay
 
 os.environ["RELAY_STRATA"] = "mock"
 with tempfile.TemporaryDirectory() as tmp:
@@ -25,6 +26,10 @@ with tempfile.TemporaryDirectory() as tmp:
         host.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):
             host.event(c, archived["id"], "assistant", "Sample text " + str(i))
+    cadence = host.change(
+        {"op": "add", "project": "Cadence", "text": "Fix the 25-minute focus timer"}
+    )
+    replay(cadence["id"])
     server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

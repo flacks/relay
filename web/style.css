@@ -1306,3 +1306,149 @@ article h2 {
   color: #25160f;
   border-radius: 2px;
 }
+
+.Cadence {
+  background: #dceafd;
+  color: #235d91;
+}
+.result {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.result svg {
+  margin-top: 0;
+}
+.result button {
+  margin-left: auto;
+}
+.added {
+  color: #147451;
+}
+.removed {
+  color: #a43b41;
+}
+.result.failure {
+  background: #ffeff1;
+  color: #952830;
+  border-color: #eec6cd;
+}
+.revisions summary,
+.path,
+.compare span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.revisions summary {
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--soft);
+  width: fit-content;
+}
+.revisions summary:after {
+  content: "⌄";
+  margin-left: 3px;
+}
+.revisions[open] summary:after {
+  transform: rotate(180deg);
+}
+.patch {
+  margin-top: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+  background: var(--inset, #f7f8fa);
+}
+.path {
+  padding: 12px 15px;
+  border-bottom: 1px solid var(--line);
+  font:
+    13px ui-monospace,
+    monospace;
+  background: var(--paper);
+}
+.path .added {
+  margin-left: auto;
+}
+.patch pre {
+  border: 0;
+  padding: 6px 0 10px;
+  margin: 0;
+}
+.patch pre span {
+  display: block;
+  padding: 2px 14px;
+}
+.hunk {
+  color: var(--soft);
+  font-size: 12px;
+}
+.compare {
+  display: grid;
+  grid-template-columns: 1fr repeat(2, minmax(80px, 18%));
+  margin-top: 19px;
+  align-items: stretch;
+}
+.compare > * {
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  padding: 8px 0;
+}
+.compare h3 {
+  margin: 0;
+}
+.compare span,
+.compare small {
+  gap: 4px;
+  justify-content: center;
+}
+.compare span {
+  font-size: 13px;
+}
+.compare svg {
+  width: 15px;
+}
+.test-log {
+  margin-top: 16px;
+}
+:root:not([data-theme="light"]) {
+  .Cadence {
+    color: #8fc4ff;
+    background: #203953;
+  }
+  .added {
+    color: var(--mint);
+  }
+  .removed {
+    color: #ff9ca3;
+  }
+  .result.failure {
+    background: #3a2228;
+    color: #ffb7bf;
+    border-color: #60353e;
+  }
+}
+@media (max-width: 470px) {
+  .patch pre,
+  .path,
+  .revisions summary,
+  .revisions code {
+    font-size: 12px;
+  }
+  .patch pre span {
+    padding: 3px 9px;
+  }
+  .result {
+    display: grid;
+    grid-template-columns: auto 1fr;
+  }
+  .result button {
+    grid-column: 2;
+    margin: 0 auto 0 0;
+  }
+  .compare {
+    font-size: 13px;
+    grid-template-columns: 1fr 64px 76px;
+  }
+}

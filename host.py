@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import git_project
 from adapters import (
     MODELS,
     PROJECTS,
@@ -153,6 +154,14 @@ def new(c, project, title, parent=0):
         files = json.loads(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
+    base = ""
+    if project == git_project.PROJECT:
+        if parent and source.get("commit"):
+            run = last_start(c, parent)
+            base = source["commit"]
+            git_project.confirm(DB.parent, source, run, receipt(c, run), base)
+        else:
+            base = source["base"] if parent else git_project.seed(DB.parent)
     tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
     record = {
         "id": tid,
@@ -167,6 +176,8 @@ def new(c, project, title, parent=0):
         "priority": False,
         "turn": 0,
         "edit": False,
+        "base": base,
+        "commit": "",
     }
     if parent:
         record["brief"] = source["brief"]
@@ -194,6 +205,9 @@ def init(seed=False, recover=True):
         )
         c.execute(
             "CREATE TABLE IF NOT EXISTS previews(id INTEGER PRIMARY KEY, task INTEGER, channel TEXT, data TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS git_reviews(run INTEGER PRIMARY KEY, result TEXT NOT NULL)"
         )
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(c, "Sundial", "Fix clock overflow on narrow screens")
@@ -288,10 +302,16 @@ def change(data):
             raise ValueError("Unknown action.")
         if op == "assign" and data["model"] not in MODELS.get(data["worker"], []):
             raise ValueError("Invalid provider model.")
+        extra = {}
+        if op == "accept" and t.get("commit"):
+            run = last_start(c, tid)
+            git_project.confirm(DB.parent, t, run, receipt(c, run), data.get("oid"))
+            extra = {"oid": data["oid"]}
         d = apply(
             c,
             t,
             op,
+            **extra,
             **{
                 k: data[k]
                 for k in ["worker", "model", "confirm", "edit", "text"]
@@ -321,6 +341,51 @@ def last_start(c, tid):
     return c.execute(
         "SELECT max(seq) FROM events WHERE task=? AND kind='started'", (tid,)
     ).fetchone()[0]
+
+
+def receipt(c, run):
+    row = c.execute("SELECT result FROM git_reviews WHERE run=?", (run,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def verify_checkout(t, run_id, files, lesson):
+    # Run the host's fixed suite outside the DB lock. Stop and steering must
+    # still work here, and a result can only be pinned for this exact run.
+    result = git_project.verify(DB.parent, t, files)
+    with transaction(True) as c:
+        current = task(c, t["id"])
+        if current["stage"] != "Working" or last_start(c, t["id"]) != run_id:
+            return
+        if current["rev"] != t["rev"]:
+            apply(
+                c,
+                current,
+                "failed",
+                text="Direction changed during testing. Review the edits before retrying.",
+            )
+            return
+        if result["passed"] and t["edit"]:
+            git_project.pin(DB.parent, t, run_id, result)
+        c.execute(
+            "INSERT INTO git_reviews(run,result) VALUES(?,?)", (run_id, dump(result))
+        )
+        summary = result["summary"]
+        if result["commit"]:
+            summary += " Local commit " + result["commit"] + "."
+        for check_result in result["tests"]:
+            if not check_result["pass"]:
+                summary += (
+                    " " + check_result["name"] + " — " + check_result["detail"] + "."
+                )
+        apply(
+            c,
+            t,
+            "passed" if result["passed"] else "failed",
+            text=summary,
+            oid=result["commit"],
+        )
+        if result["passed"]:
+            suggest(c, t, lesson)
 
 
 def packet(c, t):
@@ -399,6 +464,14 @@ def work(tid, run_id):
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "check":
+                    if t["base"]:
+                        event(
+                            c,
+                            tid,
+                            "testing",
+                            "Checking the detached worktree against " + t["base"][:9],
+                        )
+                        break
                     ok, report = check(t["project"], files, t["edit"])
                     apply(c, t, "passed" if ok else "failed", text=report)
                     if ok:
@@ -435,6 +508,7 @@ def work(tid, run_id):
                         )
                     )
                 apply(c, t, "observed", text=result)
+        verify_checkout(t, run_id, files, step["lesson"])
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
         with transaction(True) as c:
             t = task(c, tid)
@@ -451,6 +525,8 @@ def work(tid, run_id):
 
 def cli(args):
     op = args[0]
+    if op == "accept" and len(args) == 4:
+        return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
     if op == "add":
         return {"op": op, "project": args[1], "text": args[2]}
     return {
@@ -492,6 +568,7 @@ def read(path, before=2**63 - 1):
                 "files": files,
                 "events": events,
                 "more": more,
+                "review": receipt(c, last_start(c, tid)) if t.get("base") else None,
                 "context": engine(op="context", **params),
                 "previews": [
                     dict(r)

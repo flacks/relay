@@ -46,3 +46,13 @@ test "a busy prompt preserves approved rules and the newest observation" {
     assert prompt.contains("clock 14")
     assert prompt.contains(" final")
 }
+
+test "an edited checkout needs the tested commit at review and acceptance" {
+    let job=Task {stage:"Working",base:"pinned",edit:true}
+    let oid="1234567890123456789012345678901234567890"
+    assert !act(Input{op:"passed",task:job.clone()}).error.is_empty()
+    let ready=act(Input{op:"passed",task:job.clone(),oid:oid.clone()}).task
+    assert ready.stage=="Review"
+    assert !act(Input{op:"accept",rev:1,task:ready.clone(),oid:"different"}).error.is_empty()
+    assert act(Input{op:"accept",rev:1,task:ready,oid}).task.stage=="Done"
+}

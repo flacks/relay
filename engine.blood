@@ -17,6 +17,7 @@ struct Input {
     state: str = ""
     action: str = ""
     model: str = ""
+    oid: str = ""
     confirm: bool = false
     edit: bool = false
     events: Vec<Event> = []
@@ -109,6 +110,7 @@ fn act(input: Input) -> Decision {
     if op == "start" && job.stage == "Ready" {
         if job.worker != "strata" && !input.confirm { return invalid("Confirm the provider destination.") }
         job.stage = "Working"
+        job.commit = ""
         job.turn = 1
         job.edit = input.edit
         return Decision { kind: "started", text: "${job.worker} · ${job.model}", task: job, effect: "generate" }
@@ -124,18 +126,26 @@ fn act(input: Input) -> Decision {
     }
     if op == "failed" && running { return block(job, text) }
     if op == "passed" && running {
+        if !job.base.is_empty() && job.edit {
+            if input.oid.len()!=40 {return invalid("No verified Git commit.")}
+            job.commit=input.oid.clone()
+        }
         job.stage = "Review"
         return Decision { alert: if job.edit { "Testing requested" } else { "Review requested" },
             task: job, kind: "checks", text }
     }
     if op == "revise" && (job.stage == "Review" || job.stage == "Blocked") {
         if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }
+        job.commit = ""
         job.stage = "Ready"
         return Decision { task: job, kind: "guide", text }
     }
     if op == "accept" && job.stage == "Review" {
+        if !job.commit.is_empty() && input.oid!=job.commit {
+            return invalid("Reopen this revision before accepting.")
+        }
         job.stage = "Done"
-        return Decision { task: job, kind: "accepted", text: "Review accepted locally. No repository changed." }
+        return Decision { task: job, kind: "accepted", text: "Review accepted locally. Nothing merged or pushed." }
     }
     invalid("Action unavailable at this stage.")
 }

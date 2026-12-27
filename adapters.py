@@ -5,6 +5,8 @@ import os
 import urllib.request
 from pathlib import Path
 
+import git_project
+
 STRATA = "qwen4-35b-a3b"
 MODELS = {
     "strata": [STRATA],
@@ -21,6 +23,7 @@ PROJECTS = {
     "Canopy": {
         "layout.css": "/* Mobile layout */\n.card { max-width: 100%; padding: 12px; }\n"
     },
+    git_project.PROJECT: {git_project.FILE: git_project.INITIAL},
 }
 
 
@@ -124,5 +127,7 @@ def memory_search(project, title):
         "Fieldnotes": ("install", "The installation guide targets offline installs."),
         "Canopy": ("card", "Check the card at a 320px viewport as well as on desktop."),
     }
+    if project not in fixtures:
+        return request, []
     term, decision = fixtures[project]
     return request, [decision] if term in title.lower() else []

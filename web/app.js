@@ -10,6 +10,11 @@ const esc = (v) =>
   );
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
+  Cadence:
+    "M12 6v6l4 2M9 2h6M12 2v2M19 5l2 2M21 13a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  commit: "M2 12h6m8 0h6M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z",
+  file: "M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h6",
+  error: "M12 7v6m0 4h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z",
   moon: "M21 14a9.5 9.5 0 0 1-11-11A9.5 9.5 0 1 0 21 14Z",
   board: "M3 4h18v16H3zM10 4v16M10 11h11",
   star: "m12 2 3 6.6 7 .8-5 5 1.3 7-6.3-3.5-6.3 3.5 1.3-7-5-5 7-.8z",
@@ -195,6 +200,7 @@ function activity(t) {
     read: "Read",
     edit: "Edited",
     checks: "Checks passed",
+    testing: "Git worktree",
     blocked: "Needs you",
     suggestion: "Skill suggested",
     created: "Task created",
@@ -220,9 +226,11 @@ function activity(t) {
     top = `<div class="outcome">
    <div class="line"><h3>${ico("bolt")} Worker report</h3><time>${age(report)}</time></div>
    <div class="prose">${code(report.text)}</div>
-   <div class="checked">${ico("done")}<div><strong>Checks passed</strong><div>${esc(checks.text)}</div></div></div>
+   ${item.review ? resultCard(item.review) : `<div class="checked">${ico("done")}<div><strong>Checks passed</strong><div>${esc(checks.text)}</div></div></div>`}
    ${review ? `<div class="proposed">${ico("learn")}<div><strong>Suggested skill</strong><div>${code(review.text)}</div></div>${btn("learning", "Review →")}</div>` : ""}</div>`;
   }
+  if (!finished && item.review && t.stage !== "Ready")
+    top = resultCard(item.review);
   const feed = rows.map((e, i) => {
     if (
       skip.has(e) ||
@@ -282,7 +290,58 @@ function searchHistory(t) {
   $("#dialog").showModal();
   $("#fields input").focus();
 }
+const shortID = (oid) => esc(oid.slice(0, 9));
+function resultCard(r) {
+  const fixed = r.tests.filter(
+    (test, i) => test.pass && !r.before[i].pass,
+  ).length;
+  const note = r.commit
+    ? `Commit ${shortID(r.commit)}${fixed ? " · " + fixed + " fixed" : ""}`
+    : r.passed
+      ? "Read-only check"
+      : "No commit created";
+  return `<div class="checked result ${r.passed ? "" : "failure"}">${ico(r.passed ? "done" : "error")}<div><strong>${esc(r.summary)}</strong>${note}</div>${btn("tab", "View changes →", "", "Changes")}</div>`;
+}
+function gitDiff(diff) {
+  const lines = diff.split("\n").slice(4);
+  if (lines.at(-1) === "") lines.pop();
+  let minus = 0,
+    plus = 0;
+  const body = lines
+    .map((line) => {
+      if (line.startsWith("@@"))
+        return `<span class="hunk">${esc(line)}</span>`;
+      const cls = line[0] === "+" ? "ins" : line[0] === "-" ? "del" : "";
+      if (cls === "ins") plus++;
+      if (cls === "del") minus++;
+      return `<span class="${cls}">${esc(line)}</span>`;
+    })
+    .join("");
+  return `<div class="patch"><div class="path">${ico("file")}presets.json <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
+}
+function changes(t) {
+  const r = item.review;
+  const snapshot = `<h3>Task copy</h3><pre>${esc(item.files["presets.json"])}</pre>`;
+  const refs = `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}<span>Base <code>${shortID(t.base)}</code></span>${r?.commit ? ` → <span>Commit <code>${shortID(r.commit)}</code></span>` : ""}</summary><pre>Base    ${esc(t.base)}${r?.commit ? "\nCommit  " + esc(r.commit) : ""}</pre></details>`;
+  if (!r)
+    return (
+      refs +
+      snapshot +
+      "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>"
+    );
+  const verdict = (check) =>
+    `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
+  return (
+    refs +
+    (r.diff ? gitDiff(r.diff) : snapshot) +
+    `<div class="compare"><h3>Timer tests</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
+ ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
+ <details data-seq="test-log" class="test-log"><summary>Test output</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
+  );
+}
+
 function panel(t) {
+  if (tab === "Changes") return changes(t);
   if (tab === "Activity") return activity(t);
   if (tab === "Files")
     return (
@@ -344,7 +403,9 @@ function detail() {
  <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
  <div class="intro"><h2>${esc(t.title)}</h2>
  <div class="facts"><span class="tag ${t.stage}"><i></i>${t.stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc({ strata: "Strata", openai: "OpenAI", subq: "SubQ" }[t.worker])}</span><span>${where(t)}</span></div>
- <div class="tabs">${["Activity", "Files", "Context", "Delivery"].map((n) => btn("tab", n, n === tab ? "active" : "", n)).join("")}</div></div>
+ <div class="tabs">${taskTabs(t)
+   .map((n) => btn("tab", n, n === tab ? "active" : "", n))
+   .join("")}</div></div>
  <article>${panel(t)}</article>
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
  <input aria-label="Task note" placeholder="${t.stage === "Working" ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
@@ -383,12 +444,45 @@ const restoreEvents = (opened) =>
   document
     .querySelectorAll("details")
     .forEach((d) => (d.open = opened.has(d.dataset.seq)));
-async function refresh(id, soft = false) {
+// Bookmarks contain only a task number and view. Opening one cannot run an action.
+const taskTabs = (t) => [
+  "Activity",
+  t.base ? "Changes" : "Files",
+  "Context",
+  "Delivery",
+];
+function bookmark() {
+  const active = current() && document.body.classList.contains("reading");
+  const hash = active ? `#task/${current().id}/${tab.toLowerCase()}` : "";
+  if (location.hash !== hash)
+    history.replaceState(null, "", location.pathname + hash);
+}
+function openLink() {
+  const match = /^#task\/([1-9]\d*)\/([a-z]+)$/.exec(location.hash);
+  refresh(match ? Number(match[1]) : 0, false, match?.[2] || "").catch((e) =>
+    say(e.message),
+  );
+}
+async function refresh(id, soft = false, linked = "") {
   const tick = ++seq;
   const [board, settings] = await Promise.all([api("board"), api("settings")]);
   if (tick !== seq) return;
   tasks = board;
   cfg = settings;
+  if (linked) {
+    const target = tasks.find((t) => t.id === id);
+    mode = target?.stage === "Done" ? "Completed" : "Board";
+    filter = "";
+    $("#search").value = "";
+    tab =
+      (target && taskTabs(target).find((v) => v.toLowerCase() === linked)) ||
+      "Activity";
+    document.body.classList.toggle("reading", !!target);
+    if (!target) {
+      id = 0;
+      say("That task isn't on this board.");
+    }
+  }
   nav();
   if (mode === "Learning") {
     item = { skill: id || cfg.skills[0]?.id };
@@ -418,6 +512,7 @@ async function refresh(id, soft = false) {
   const opened = soft ? openEvents() : new Set();
   list();
   detail();
+  bookmark();
   restoreEvents(opened);
   if (scroll) $("#detail article").scrollTop = scroll;
   if (focus && $("#note input")) {
@@ -444,7 +539,9 @@ function form(op) {
     fork: [
       "Fork into a new task",
       "Create fork",
-      "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>",
+      t?.commit
+        ? `<p>Start from commit <code>${shortID(t.commit)}</code> with the saved activity. The new task starts in Ready.</p>`
+        : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>",
       "Follow-up task",
     ],
     assign: [
@@ -455,12 +552,14 @@ function form(op) {
     start: [
       "Start worker",
       "Start",
-      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>`,
+      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>Relay will check the timer presets against <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>`,
     ],
     accept: [
       "Accept review",
       "Mark done",
-      "<p>Mark the task Done. The changes remain in the lab.</p>",
+      t?.commit
+        ? `<p>Mark commit <code>${shortID(t.commit)}</code> reviewed and move this task to Done. The commit stays in the lab. Nothing will be merged or pushed.</p>`
+        : "<p>Mark the task Done. The changes remain in the lab.</p>",
     ],
     stop: [
       "Stop this run",
@@ -490,6 +589,7 @@ function form(op) {
       model: model?.[1],
       edit: !!values.edit,
       confirm: op === "start",
+      oid: op === "accept" ? t?.commit : undefined,
     });
     mode = reply.stage === "Done" ? "Completed" : "Board";
     filter = "";
@@ -537,6 +637,7 @@ document.addEventListener("click", async (e) => {
     document.body.classList.remove("menu");
     if (action === "back") {
       document.body.classList.remove("reading");
+      bookmark();
       return;
     }
     if (action === "cancel") {
@@ -570,7 +671,9 @@ document.addEventListener("click", async (e) => {
       await refresh(+id);
     } else if (action === "tab") {
       tab = id;
+      document.body.classList.add("reading");
       detail();
+      bookmark();
     } else if (action === "find") {
       searchHistory(t);
     } else if (action === "older") {
@@ -628,16 +731,21 @@ $("#search").oninput = list;
 document.addEventListener("keydown", (e) => {
   if ($("#dialog").open || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))
     return;
-  if (e.key === "Escape") document.body.classList.remove("reading", "menu");
+  if (e.key === "Escape") {
+    document.body.classList.remove("reading", "menu");
+    bookmark();
+  }
   if (e.key === "/" && mode !== "Learning") {
     e.preventDefault();
     document.body.classList.remove("reading");
+    bookmark();
     $("#search").focus();
   }
 });
 $(".mobile.icon").innerHTML = ico("menu");
 $("#filter").insertAdjacentHTML("afterbegin", ico("search"));
-refresh().catch((e) => say(e.message));
+openLink();
+window.addEventListener("hashchange", openLink);
 setInterval(() => {
   if (
     !document.hidden &&

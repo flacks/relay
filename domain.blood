@@ -15,4 +15,6 @@ struct Task {
     recall: bool = false
     edit: bool = false
     model: str = ""
+    base: str = ""
+    commit: str = ""
 }

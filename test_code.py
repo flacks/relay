@@ -237,3 +237,18 @@ class SourceTask(unittest.TestCase):
         )
         self.assertEqual(len(self.prompts), 2)
         self.assertNotIn("stay here", self.prompts[1])
+
+    def test_broken_build_on_unchanged_source_does_not_spend_a_repair(self):
+        failure = {
+            "name": "Blood build",
+            "pass": False,
+            "detail": "Release build failed",
+        }
+        self.compiler.side_effect = [[failure], [failure]]
+        attempt = replace("namespace relay", "namespace relay\n// draft")
+        view = self.worker(add(), [attempt, FINISH], repair=True)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(view["task"]["stage"], "Blocked")
+        self.assertIn("unchanged source", view["review"]["summary"])
+        self.assertFalse(view["task"]["commit"])
+        self.assertFalse(any(e["kind"] == "repair" for e in view["events"]))

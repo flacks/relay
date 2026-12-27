@@ -532,6 +532,16 @@ def verify_checkout(t, run_id, files, lesson):
             return
         if result["passed"] and t["edit"]:
             git_project.pin(DB.parent, t, run_id, result)
+        # Without a working baseline a build failure may be a host problem.
+        # Keep both reports and leave any follow-up to the operator.
+        failed_base = t["project"] == git_project.CODE and any(
+            check["name"] == "Blood build" and not check["pass"]
+            for check in result["before"]
+        )
+        if failed_base and t["edit"] and not result["passed"]:
+            result["summary"] += (
+                " The unchanged source failed to build. Check the toolchain before retrying."
+            )
         summary = result["summary"]
         if result["commit"]:
             summary += " Local commit " + result["commit"] + "."
@@ -543,7 +553,7 @@ def verify_checkout(t, run_id, files, lesson):
         outcome = (
             "passed"
             if result["passed"]
-            else ("check_failed" if result["diff"] else "failed")
+            else ("check_failed" if result["diff"] and not failed_base else "failed")
         )
         if (
             t["project"] == git_project.CODE

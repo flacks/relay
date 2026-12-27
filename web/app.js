@@ -705,22 +705,94 @@ function reviewCard(t, row, action) {
     </div>
   </div>`;
 }
+function handoffPanel(label) {
+  return `<details class="handoff" data-seq="handoff"><summary>${label}</summary><div aria-live="polite"></div></details>`;
+}
+function handoffCard(data, action, t) {
+  if (!data.text)
+    return "<small>No other project history to include yet.</small>";
+  const links = data.sources
+    .filter((s) => Number.isSafeInteger(s.id) && s.id > 0)
+    .map(
+      (s) =>
+        `<a class="open-source" href="#task/${s.id}/activity" target="_blank" rel="noopener">${esc(s.kind)} · #${s.id} ${esc(s.title)} ↗</a>`,
+    );
+  const sources = links.length
+    ? `<div class="handoff-sources">${links.join("")}</div>`
+    : "";
+  const other =
+    t && data.sources.some((s) => s.revision && s.revision !== t.sourceRev);
+  return `<div class="review-card">
+    <div class="review-quote">${esc(data.text)}</div>
+    ${sources}
+    <div class="review-tools">
+      <small>${new TextEncoder().encode(data.text).length} bytes</small>
+      ${other ? "<strong>Different revision</strong>" : ""}
+      ${action ? btn(action, action === "include-handoff" ? "Include handoff" : "Remove handoff", "", esc(data.version)) : ""}
+    </div>
+  </div>`;
+}
+function bindHandoff(panel, project, t) {
+  if (!panel) return;
+  const target = panel.lastElementChild;
+  let request = 0;
+  panel.ontoggle = async () => {
+    if (!panel.open) return;
+    const tick = ++request;
+    target.textContent = "Gathering project history…";
+    try {
+      const data = await api(
+        t
+          ? `handoff/${t.id}`
+          : `handoff?project=${encodeURIComponent(project)}`,
+      );
+      if (tick !== request || !panel.isConnected) return;
+      if (data.project !== project)
+        throw Error("Project changed. Reopen the handoff.");
+      const hint = t
+        ? "Only the text below will be added. It uses one of two context slots."
+        : "Local preview from saved work. Open a Ready task’s Context to share a handoff.";
+      target.innerHTML =
+        (data.text ? `<small>${hint}</small>` : "") +
+        handoffCard(data, t && "include-handoff", t);
+    } catch (e) {
+      if (tick === request) target.textContent = e.message;
+    }
+  };
+}
 function priorReviews(t, preview = false) {
   const rows = item?.references;
   if (!Array.isArray(rows)) return "";
   const ready = !preview && t.stage === "Ready";
-  if (!ready && !rows.length) return "";
+  const saved = item.handoff;
+  const count = rows.length + (saved ? 1 : 0);
+  if (!ready && !count) return "";
   const selected = rows
     .map((row) => reviewCard(t, row, ready && "remove-review"))
     .join("");
   if (preview) {
     const other = rows.some((row) => row.revision !== t.sourceRev);
-    return `<details class="review-preview"><summary>Sending ${rows.length} prior review excerpt${rows.length === 1 ? "" : "s"}${other ? " · Different revision" : ""}</summary>${selected}</details>`;
+    const reviews = rows.length
+      ? `<details class="review-preview"><summary>Sending ${rows.length} prior review excerpt${rows.length === 1 ? "" : "s"}${other ? " · Different revision" : ""}</summary>${selected}</details>`
+      : "";
+    if (!saved) return reviews;
+    const changed = saved.sources.some(
+      (s) => s.revision && s.revision !== t.sourceRev,
+    );
+    return (
+      `<details class="handoff review-preview"><summary>Sending saved handoff${changed ? " · Different revision" : ""}</summary>${handoffCard(saved, null, t)}</details>` +
+      reviews
+    );
   }
-  const find = ready && rows.length < 2;
-  return `<div class="history prior-head"><h3>Prior reviews · ${rows.length}${ready ? "/2" : ""}</h3>
+  const find = ready && count < 2;
+  const handoff = saved
+    ? `<div class="handoff"><strong>Saved handoff</strong><small>Snapshot · ${ready ? "Remove to refresh" : "Included in this task"}</small>${handoffCard(saved, ready && "remove-handoff", t)}</div>`
+    : find
+      ? handoffPanel("Preview project handoff")
+      : "";
+  return `<div class="history prior-head"><h3>${saved ? "Prior context" : "Prior reviews"} · ${count}${ready ? "/2" : ""}</h3>
     ${find ? btn("find-reviews", ico("search") + "Find reviews", "find") : ""}</div>
-    ${selected}${find ? '<div id="review-picker" hidden></div>' : ""}`;
+    ${handoff}${selected}${find ? '<div id="review-picker" hidden></div>' : ""}`;
 }
 function findReviews(t, button) {
   const picker = $("#review-picker");
@@ -748,7 +820,9 @@ function findReviews(t, button) {
       const rows = await api("reviews", { id: t.id, query });
       if (tick !== request || !results.isConnected) return;
       const matches = rows.filter(
-        (r) => !item.references.some((s) => s.id === r.id),
+        (r) =>
+          !item.references.some((s) => s.id === r.id) &&
+          !item.handoff?.sources.some((s) => s.id === r.id),
       );
       status.textContent = matches.length
         ? query
@@ -844,6 +918,7 @@ function detail() {
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
  <input aria-label="Task note" placeholder="${t.stage === "Working" ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
  <div class="buttons"><small>${t.stage === "Working" ? (item.events.at(-1)?.kind === "testing" ? "Running checks…" : "Call " + t.turn + " / 6") : t.stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>${footer}</div></footer>`;
+  bindHandoff($("article details.handoff"), t.project, t);
   const note = $("#note input"),
     choice = $("#note select"),
     draft = drafts.get(t.id);
@@ -1054,7 +1129,9 @@ function editPlan(plan) {
       ${history.map((m) => milestonePanel(m)).join("")}</details>`
         : ""
     }
+    ${handoffPanel("Project handoff")}
     <div role="alert" class="plan-error"></div>`;
+  bindHandoff(fields.querySelector("details.handoff"), project);
   for (const panel of fields.querySelectorAll(".milestone")) {
     let request = 0;
     panel.ontoggle = async () => {
@@ -1395,7 +1472,14 @@ document.addEventListener("click", async (e) => {
       bookmark();
     } else if (action === "find-reviews") {
       findReviews(t, button);
-    } else if (action === "include-review" || action === "remove-review") {
+    } else if (
+      [
+        "include-review",
+        "remove-review",
+        "include-handoff",
+        "remove-handoff",
+      ].includes(action)
+    ) {
       const [source, sourceRev] = id.split("/").map(Number);
       button.disabled = true;
       try {
@@ -1403,8 +1487,9 @@ document.addEventListener("click", async (e) => {
           op: action,
           id: t.id,
           rev: t.rev,
-          source,
-          sourceRev,
+          ...(action.endsWith("-handoff")
+            ? { version: id }
+            : { source, sourceRev }),
         });
         if (current()?.id === t.id) await refresh(t.id);
       } finally {

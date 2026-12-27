@@ -2212,3 +2212,27 @@ article h2 {
 .learning .review-card .review-tools {
   justify-content: space-between;
 }
+.handoff {
+  margin: 10px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.handoff > summary {
+  padding: 6px 0;
+  color: var(--ink);
+  font-weight: 580;
+}
+.handoff > small {
+  margin-left: 10px;
+}
+.handoff-sources {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.handoff-sources a {
+  width: fit-content;
+  max-width: 100%;
+}

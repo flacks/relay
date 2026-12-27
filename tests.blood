@@ -169,3 +169,38 @@ test "lesson evidence retains conditions, literal values and technical tokens" {
     assert rule_key("Use value a here")!=rule_key("Use value here")
     assert rule_key("Use --strict before shipping")!=rule_key("Use strict before shipping")
 }
+
+test "project handoff orders distinct evidence before other recent work" {
+    let result=handoff(Handoff{milestone:"  First\r\nrelease  ",items:[
+        HandoffItem{id:5,kind:"Review",text:"Check keyboard navigation"},
+        HandoffItem{id:4,kind:"Accepted",text:"Keep  the\tdate visible",revision:"123456789abc"},
+        HandoffItem{id:3,kind:"Findings",text:"Two existing failures"},
+        HandoffItem{id:2,kind:"Blocked",text:"Waiting for a display"},
+        HandoffItem{id:1,kind:"Checkpoint",text:"Keep the layout vertical"},
+        HandoffItem{id:1,kind:"Next",text:"duplicate"},
+        HandoffItem{id:6,kind:"Failed",text:" \r\n\t "}
+    ]})
+    assert result.text=="Milestone · First release\nCheckpoint #1 · Keep the layout vertical\nBlocked #2 · Waiting for a display\nAccepted #4 @123456789 · Keep the date visible\nReview #5 · Check keyboard navigation\nFindings #3 · Two existing failures"
+    assert result.ids.len()==5
+    assert result.ids[0]==1 && result.ids[4]==3
+    assert handoff(Handoff{items:[]}).text.is_empty()
+    assert handoff(Handoff{milestone:"Release",items:[]}).text=="Milestone · Release"
+}
+
+test "project handoff protects each kind within one UTF-8 excerpt" {
+    let long=""
+    for i in 0..250 {long.push("🍀")}
+    let items=Vec.new<HandoffItem>()
+    for kind in ["Failed","Blocked","Checkpoint","Next","Working","Findings","Accepted","Review"] {
+        items.push(HandoffItem{id:items.len()+1,kind:kind.clone(),text:long.clone()})
+    }
+    let result=handoff(Handoff{items,milestone:long})
+    assert result.text.len()<=640
+    assert result.text.contains("Checkpoint #3 · 🍀")
+    assert result.text.contains("Failed #1 · 🍀")
+    assert result.text.contains("Findings #6 · 🍀")
+    assert result.text.contains("Next #4 · 🍀")
+    assert result.text.lines().len()==result.ids.len()+1
+    assert result.ids.len()<8
+    assert result.text.ends_with("…")
+}

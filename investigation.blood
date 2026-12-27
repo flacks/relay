@@ -285,3 +285,70 @@ test "review search separates related work, literal queries and exact task numbe
     let miss=review_scores(search)
     assert miss[0]==0 && miss[1]==0
 }
+
+// One project handoff shares the 640-byte budget of a prior review excerpt.
+@derive(std.Json)
+struct HandoffItem { id: u64, kind: str, text: str, revision: str = "" }
+
+@derive(std.Json)
+struct Handoff { milestone: str = "", items: Vec<HandoffItem> }
+
+@derive(std.Json)
+struct HandoffResult { text: str, ids: Vec<u64> }
+
+fn handoff_line(value: str) -> str {
+    let out=""
+    let space=false
+    for c in value.chars() {
+        if c<=32 || (c>=127 && c<=160) || c==8232 || c==8233 {
+            space=!out.is_empty()
+            continue
+        }
+        if space {out.push(" ")}
+        space=false
+        out.push(std.text.from_scalar(c))
+        if out.len()>640 {break}
+    }
+    out
+}
+
+fn handoff(input: Handoff) -> HandoffResult {
+    let milestone=handoff_line(input.milestone)
+    let text=if milestone.is_empty(){""}else{"Milestone · ${clip(milestone,80)}"}
+    let ids=Vec.new<u64>()
+    let lines=Vec.new<str>()
+    let reserved:u64=0
+    // Keep the host's order within each group. Reserve room for a mix
+    // first, then use spare space for additional sources in ranked order.
+    for pass in 0..5 {
+        for item in input.items {
+            if item.id==0 || ids.contains(item.id) {continue}
+            let group:u64=if item.kind=="Checkpoint" {0}
+                else if item.kind=="Blocked" || item.kind=="Failed" {1}
+                else if item.kind=="Accepted" || item.kind=="Findings" {2}
+                else if item.kind=="Next" || item.kind=="Review" || item.kind=="Working" {3}
+                else {continue}
+            if pass<4 && pass!=group {continue}
+            let body=handoff_line(item.text)
+            if body.is_empty() {continue}
+            let rev=handoff_line(item.revision)
+            let prefix=rev[0..rev.floor_char_boundary(std.num.min(rev.len(),9))]
+            let source=if prefix.is_empty(){""}else{" @$prefix"}
+            let line="${item.kind} #${item.id}$source · $body"
+            let cost=1+std.num.min(line.len(),120)
+            if text.len()+reserved+cost>640 {continue}
+            reserved+=cost
+            ids.push(item.id)
+            lines.push(line)
+            if pass<4 {break}
+        }
+    }
+    for i in 0..lines.len() {
+        let extra=(640-text.len()-reserved)/(lines.len()-i)
+        let base=std.num.min(lines[i].len(),120)
+        reserved-=base+1
+        if !text.is_empty() {text.push("\n")}
+        text.push(clip(lines[i],base+extra))
+    }
+    HandoffResult{text,ids}
+}

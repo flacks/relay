@@ -21,6 +21,8 @@ BASE_FILES = [
     "build_tools.py",
     "cadence_check.py",
     "context.blood",
+    "continuity.py",
+    "test_continuity.py",
     "contracts.blood",
     "domain.blood",
     "docs.blood",

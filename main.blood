@@ -60,6 +60,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
             std.sys.Stdio.write_out(std.json.encode(locate(std.json.decode<Inquiry>(raw)?)))?
             return
         }
+        if args.len()>1 && args[1]=="handoff" {
+            std.sys.Stdio.write_out(std.json.encode(handoff(std.json.decode<Handoff>(raw)?)))?
+            return
+        }
         if args.len()>1 && args[1]=="reviews" {
             std.sys.Stdio.write_out(std.json.encode(review_scores(std.json.decode<ReviewSearch>(raw)?)))?
             return
@@ -78,7 +82,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR] | read ID PATH[:LINE] | search ID TEXT | history ID | projects | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] | note ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--confirm-cloud] | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | fork ID REV TITLE\n")?
+        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR] | read ID PATH[:LINE] | search ID TEXT | history ID | projects | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] | note ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--confirm-cloud] | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | fork ID REV TITLE\n")?
         return
     }
     let raw=client(args)?

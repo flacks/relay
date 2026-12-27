@@ -18,6 +18,24 @@ Expand **Summary** in the plan to see counts by status, open work and recent app
 ./relay add "SubQ Proxy" "Validate Responses flags" --plan 1
 ```
 
+## Pick up a project
+
+In the project plan, expand **Project handoff**. Relay assembles a short summary from the board when you open it. It shows progress for the current milestone or the most recently closed one. It brings together operator checkpoints, blocked work, failed checks, accepted outcomes and prioritized tasks. **Findings** marks an accepted report with failing checks. A review marked **Accepted** may still need integration. Follow a source link for the full history.
+
+On a Ready task, **Context → Preview project handoff** ranks the same project’s history against the task, files and milestone. This leaves out the current task and any reviews you already included. Old revisions may describe different code. Relay reads the local board without calling a model or shared memory. Private notes, raw logs and pending reports stay out of the summary. Titles, checkpoints and accepted reports can still contain sensitive details.
+
+Choose **Include handoff** to save the displayed text. It takes one of the two 640-byte slots shared with prior reviews. New activity cannot change the saved copy. If the preview changes before inclusion, reopen it first. To refresh a saved copy, remove it and preview again while the task is Ready. A fork starts without it. The start dialog shows the text that goes to your selected provider.
+
+```sh
+./relay handoff "Example"
+./relay preview-handoff ID
+./relay include-handoff ID REV VERSION
+./relay show ID
+./relay remove-handoff ID REV VERSION
+```
+
+Use the task’s current revision for `REV`. Use the task preview’s `version` to include it and the saved `handoff.version` to remove it. A project overview cannot be attached directly.
+
 ## Reuse an accepted review
 
 Open a Ready task in a registered code project and select **Context → Find reviews**. Relay ranks up to eight results from the same project, including closed milestones. The default ordering uses task wording, shared paths and the attached milestone. Search by keyword, file or exact task number such as `#17`. Search runs locally and leaves no saved query.

@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import adapters
+import continuity
 import git_project
 import learning
 import project_bundle
@@ -545,6 +546,19 @@ def find_reviews(tid, query=""):
         return [row for _, row in best]
 
 
+def handoff(project=None, tid=None):
+    with transaction() as c:
+        target = None
+        if tid is not None:
+            if type(tid) is not int or not 0 < tid < 2**63 or project is not None:
+                raise ValueError("Choose a Ready task.")
+            target = task(c, tid)
+            project = target["project"]
+        if not any(row["project"] == project for row in registered_projects()):
+            raise ValueError("Choose a registered code project.")
+        return continuity.preview(c, engine, project, target)
+
+
 def change(data):
     op = data["op"]
     for key in ("text", "project", "worker", "model", "action", "effort", "speed"):
@@ -648,6 +662,9 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
+        if op in ("include-handoff", "remove-handoff"):
+            continuity.change(c, engine, t, data)
+            return apply(c, t, op)["task"]
         if op in ("include-review", "remove-review"):
             reviews.change(c, t, data)
             return apply(c, t, op, text=str(data["source"]))["task"]
@@ -813,6 +830,9 @@ def packet(c, t):
         source["snapshots"] = snapshots(t, files, set(files))
         if git_project.is_code(t):
             source["references"] = [row["text"] for row in reviews.attached(c, t["id"])]
+            saved = reviews.handoff(c, t["id"])
+            if saved:
+                source["references"].append(saved["text"])
         plan = project_plan.snapshot(c, t["id"])
         if plan:
             source["projectBrief"] = plan["brief"]
@@ -1056,6 +1076,10 @@ def cli(args):
             "action": args[3],
             "text": args[4] if len(args) == 5 else "",
         }
+    if op in ("include-handoff", "remove-handoff"):
+        if len(args) != 4:
+            raise ValueError("Use a task ID, revision and preview version.")
+        return {"op": op, "id": int(args[1]), "rev": int(args[2]), "version": args[3]}
     if op in ("include-review", "remove-review") and len(args) == 5:
         return {
             "op": op,
@@ -1210,6 +1234,7 @@ def read(path, before=2**63 - 1):
                 if git_project.is_code(t)
                 else None,
                 "plan": project_plan.snapshot(c, tid),
+                "handoff": reviews.handoff(c, tid) if git_project.is_code(t) else None,
                 "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
                 "investigation": investigation(c, tid)
                 if t["project"] == "Relay"
@@ -1318,6 +1343,14 @@ class Browser(BaseHTTPRequestHandler):
                 elif path == "/api/history":
                     with transaction() as c:
                         result = matches(c, data["id"], data["phrase"], 20)
+                elif path == "/api/cli" and len(data) == 2 and data[0] == "handoff":
+                    result = handoff(project=data[1])
+                elif (
+                    path == "/api/cli"
+                    and len(data) == 2
+                    and data[0] == "preview-handoff"
+                ):
+                    result = handoff(tid=int(data[1]))
                 elif path == "/api/cli" and len(data) == 2 and data[0] == "plan":
                     if not any(r["project"] == data[1] for r in registered_projects()):
                         raise ValueError("Choose a registered code project.")
@@ -1360,6 +1393,13 @@ class Browser(BaseHTTPRequestHandler):
                     "text/x-patch",
                     f"relay-{match[1]}-{match[2][:9]}.patch",
                 )
+            elif path == "/api/handoff":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) != {"project"} or len(query["project"]) != 1:
+                    raise ValueError("Choose a project.")
+                result = handoff(project=query["project"][0])
+            elif match := re.fullmatch(r"/api/handoff/([1-9][0-9]{0,17})", path):
+                result = handoff(tid=int(match[1]))
             elif match := re.fullmatch(r"/api/milestone/([1-9][0-9]{0,17})", path):
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 if set(query) != {"project"} or len(query["project"]) != 1:

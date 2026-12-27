@@ -38,7 +38,7 @@ def _citation(tid, task, milestone, review, report):
     }
 
 
-def candidates(c, project, source_id=None):
+def accepted_runs(c, project, source_id=None):
     """Use the last report of the accepted run, after any fork or repair."""
     rows = c.execute(
         """
@@ -77,7 +77,12 @@ def candidates(c, project, source_id=None):
             and bool(task["commit"]) == task["edit"]
             and report.strip()
         ):
-            yield _citation(tid, task, milestone, review, report)
+            yield tid, task, milestone, review, report
+
+
+def candidates(c, project, source_id=None):
+    for run in accepted_runs(c, project, source_id):
+        yield _citation(*run)
 
 
 def accepted(c, project, source_id):
@@ -89,6 +94,8 @@ def accepted(c, project, source_id):
 
 
 def init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS task_handoffs(
+        task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
     c.execute(
         """CREATE TABLE IF NOT EXISTS task_references(
             task INTEGER NOT NULL, source INTEGER NOT NULL, snapshot TEXT NOT NULL,
@@ -104,6 +111,13 @@ def attached(c, task_id):
             (task_id,),
         )
     ]
+
+
+def handoff(c, task_id):
+    row = c.execute(
+        "SELECT snapshot FROM task_handoffs WHERE task=?", (task_id,)
+    ).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def ready(task):
@@ -126,6 +140,11 @@ def change(c, task, data):
             "DELETE FROM task_references WHERE task=? AND source=?", (tid, source)
         )
         return
+    snapshot = handoff(c, tid)
+    if snapshot and (selected or any(s["id"] == source for s in snapshot["sources"])):
+        raise ValueError(
+            "Handoff already covers this task or both context slots are full."
+        )
     if len(selected) >= 2 or source in selected:
         raise ValueError("Choose up to two distinct reviews.")
     citation = accepted(c, task["project"], source)

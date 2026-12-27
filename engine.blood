@@ -114,6 +114,10 @@ fn act(input: Input) -> Decision {
         if op == "checkpoint" { job.brief = text.clone() }
         return Decision { task: job, kind: op.clone(), text }
     }
+    if (op=="include-handoff" || op=="remove-handoff") && job.stage=="Ready" && pinned_code(job) {
+        let verb=if op=="include-handoff" {"Included"} else {"Removed"}
+        return Decision {task:job,kind:"reference",text:"$verb project handoff"}
+    }
     if (op=="include-review" || op=="remove-review") && job.stage=="Ready" && pinned_code(job) {
         let verb=if op=="include-review" { "Included" } else { "Removed" }
         return Decision {task:job,kind:"reference",text:"$verb review #$text"}

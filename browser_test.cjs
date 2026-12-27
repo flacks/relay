@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -739,6 +739,38 @@ const assert = require("node:assert/strict");
         assert.match(await p.locator(".milestone").innerText(), /1 ready/);
         await viewport(320);
         await summary.click();
+        const handoff = {
+          project: "Relay code",
+          text:
+            "Accepted #21 · Preserve <markup> and spacing.\nBlocked #30 · " +
+            "界".repeat(80),
+          version: "a".repeat(64),
+          sources: [
+            {
+              id: 21,
+              title: "Check <b>navigation</b>",
+              revision: "b".repeat(40),
+              kind: "Accepted",
+            },
+            {
+              id: 30,
+              title: "Check " + "x".repeat(110),
+              revision: code,
+              kind: "Blocked",
+            },
+          ],
+        };
+        const live = p.locator("#fields .handoff");
+        await p.route("**/api/handoff?project=Relay%20code", (call) =>
+          call.fulfill({ json: handoff }),
+        );
+        await live.locator("summary").first().click();
+        assert.equal(
+          await live.locator(".review-quote").textContent(),
+          handoff.text,
+        );
+        assert.equal(await live.locator("button").count(), 0);
+        await viewport(320);
         assert.equal(await brief.inputValue(), "An unsaved edit");
         await brief.fill(description);
         await button("Close milestone…").click();
@@ -1016,6 +1048,74 @@ const assert = require("node:assert/strict");
         assert.equal(await quote.textContent(), rows[1].text);
         assert.equal(actions.at(-1).op, "remove-review");
         assert.equal(actions.at(-1).source, 21);
+        // One local handoff and one review share the two context slots.
+        const packet = { ...handoff, project: external.project };
+        const handoffs = [];
+        await p.route("**/api/handoff/" + id, (call) => {
+          handoffs.push(call.request().method());
+          return call.fulfill({ json: packet });
+        });
+        await p.route("**/api/action", (call) => {
+          const data = call.request().postDataJSON();
+          actions.push(data);
+          saved.handoff = data.op === "include-handoff" ? packet : null;
+          saved.task.rev++;
+          return call.fulfill({ json: saved.task });
+        });
+        const panel = p.locator("article .handoff");
+        const open = panel.locator("summary").first();
+        assert.deepEqual(handoffs, []);
+        const actionCount = actions.length;
+        await open.click();
+        assert.equal(
+          await panel.locator(".review-quote").textContent(),
+          packet.text,
+        );
+        assert.deepEqual(handoffs, ["GET"]);
+        assert.equal(actions.length, actionCount);
+        const link = panel.locator("a").first();
+        assert.equal(await link.getAttribute("href"), "#task/21/activity");
+        assert.equal(await link.getAttribute("target"), "_blank");
+        assert.equal(await panel.locator("b,markup").count(), 0);
+        await viewport(320);
+        const rev = saved.task.rev;
+        await button("Include handoff").click();
+        await button("Remove handoff").waitFor();
+        assert.deepEqual(actions.at(-1), {
+          op: "include-handoff",
+          id,
+          rev,
+          version: packet.version,
+        });
+        assert.equal(await button("Find reviews").count(), 0);
+        assert.equal(
+          await panel.locator(".review-quote").textContent(),
+          packet.text,
+        );
+        await button("Start worker").click();
+        const shared = p.locator("#fields .handoff");
+        assert.match(
+          await shared.locator("summary").first().innerText(),
+          /Sending.*Different revision/,
+        );
+        await shared.locator("summary").first().click();
+        assert.equal(
+          await shared.locator(".review-quote").textContent(),
+          packet.text,
+        );
+        assert.equal(await shared.locator("button").count(), 0);
+        for (const w of [320, 390, 791, 1280]) await viewport(w);
+        await button("Cancel").click();
+        await button("Remove handoff").click();
+        await button("Find reviews").waitFor();
+        assert.deepEqual(actions.at(-1), {
+          op: "remove-handoff",
+          id,
+          rev: rev + 1,
+          version: packet.version,
+        });
+        assert.equal(await panel.locator(".review-quote").count(), 0);
+        assert.deepEqual(handoffs, ["GET"]);
         saved.task.stage = "Review";
         await p.reload();
         await quote.waitFor();

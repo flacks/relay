@@ -57,6 +57,11 @@ struct LibrarySearch { revision: str, total: u64, hits: Vec<LibraryCandidate> }
 @derive(std.Json)
 struct LibraryPage { revision: str, id: str, path: str, text: str }
 
+@derive(std.Json)
+struct FileVersion { commit: str, date: str }
+@derive(std.Json)
+struct FileHistory { versions: Vec<FileVersion> }
+
 fn library_cli(args: Vec<str>, raw: str) -> str {
     if args.len()==1 {
         let index=std.json.decode<LibraryIndex>(raw) catch { _ => return raw.clone() }
@@ -72,6 +77,12 @@ fn library_cli(args: Vec<str>, raw: str) -> str {
         for hit in results.hits {
             out.push("${hit.id}/${hit.path}:${hit.line}: ${hit.snippet}\n")
         }
+        return out
+    }
+    if (args.len()==3 || args.len()==4) && args[1]=="history" {
+        let history=std.json.decode<FileHistory>(raw) catch { _ => return raw.clone() }
+        let out=""
+        for row in history.versions {out.push("${row.date}  ${row.commit}\n")}
         return out
     }
     if (args.len()==3 || args.len()==4) && args[1]=="read" {
@@ -108,4 +119,9 @@ test "library CLI prints locations and preserves file contents and errors" {
     assert library_cli(["library","read","demo/time"],page)=="⏰\n  Exact."
     let error=r#"{"error":"Refresh."}"#
     assert library_cli(["library","read","demo/time","bad"],error)==error
+}
+
+test "skill history lists the newest revision first" {
+    let data=r#"{"revision":"abc","versions":[{"date":"2025-04-09","commit":"new"},{"date":"2025-03-02","commit":"old"}]}"#
+    assert library_cli(["library","history","tests/clock"],data)=="2025-04-09  new\n2025-03-02  old\n"
 }

@@ -343,3 +343,163 @@ body.library {
     padding-inline: 6px;
   }
 }
+
+.file-row,
+#file-actions,
+#edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-row {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+#file {
+  flex: auto;
+  min-width: 0;
+}
+#reader-error:not(:empty) {
+  margin: 10px 0;
+}
+#reader-error.saved {
+  color: var(--mint, #16724b);
+}
+
+#editor {
+  width: min(900px, 94vw);
+  height: min(840px, 86dvh);
+  padding: 0;
+  background: var(--surface);
+  --space: clamp(16px, 2vw, 24px);
+}
+#editor[open] {
+  display: flex;
+  flex-direction: column;
+}
+#editor > div:first-child {
+  padding: var(--space);
+}
+#edit-file {
+  font:
+    13px/1.5 ui-monospace,
+    monospace;
+  margin-top: 6px;
+  color: var(--soft);
+  max-height: 4.5em;
+  overflow: auto;
+}
+#draft,
+#diff,
+#versions {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+  margin: 0;
+  tab-size: 2;
+}
+#draft,
+#diff {
+  font:
+    14px/1.65 ui-monospace,
+    monospace;
+  background: var(--paper);
+  padding: 16px var(--space);
+  resize: none;
+  outline-offset: -2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+#diff > div {
+  padding-inline: 6px;
+}
+#diff .hunk {
+  margin: 1em 0;
+  color: var(--lavender, #554797);
+}
+#diff .file {
+  color: var(--soft);
+}
+#edit-foot {
+  padding: 14px var(--space);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -6px 14px #00000008;
+}
+#editor p:not(:empty) {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+#editor p:empty {
+  display: none;
+}
+#edit-status,
+#discard {
+  color: var(--orange);
+}
+#edit-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+/* A second tap on Review diff must never commit the file. */
+#commit {
+  margin-right: auto;
+}
+#editor button:disabled {
+  transition: none;
+  cursor: default;
+  background: var(--control, #efefef);
+  border-color: var(--line);
+  color: var(--soft);
+  opacity: 1;
+}
+#editor[data-mode="history"],
+#editor[data-mode="discard"] {
+  height: fit-content;
+  width: min(94vw, 480px);
+}
+#versions {
+  flex: initial;
+  padding: 0 var(--space) 12px;
+}
+#versions > * {
+  width: 100%;
+  display: flex;
+  font-size: 13px;
+  gap: 8px;
+  align-items: center;
+  padding: 10px;
+  margin-bottom: 6px;
+  justify-content: flex-start;
+}
+#versions span {
+  margin-left: auto;
+}
+@media (max-width: 600px) {
+  #editor {
+    max-width: 100vw;
+    max-height: 100dvh;
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+  }
+  #draft {
+    font-size: 16px;
+  }
+  #edit-actions button,
+  #file-actions button {
+    min-height: 40px;
+    padding-inline: 10px;
+  }
+  #versions > * {
+    padding-inline: 5px;
+    gap: 5px;
+    font-size: 12px;
+  }
+  #editor[data-mode="history"],
+  #editor[data-mode="discard"] {
+    border-radius: 12px;
+    max-height: 94dvh;
+  }
+}

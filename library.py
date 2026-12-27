@@ -2,10 +2,12 @@
 
 import json
 import re
+import socket
 from itertools import batched
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_DOC = 256 * 1024
+EDIT_LIMIT = MAX_DOC * 2 + 4096
 MAX_FILES = 4096
 NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 DOCUMENT = re.compile(
@@ -192,3 +194,26 @@ def load(path):
     if len(raw) > MAX_BYTES:
         raise ValueError("Skill snapshot too large.")
     return Library(json.loads(raw))
+
+
+def remote(path):
+    """Each request gets a new helper with just the skills checkout mounted."""
+
+    def invoke(action, data):
+        msg = json.dumps([action, data], ensure_ascii=False).encode() + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(35)
+                conn.connect(path)
+                conn.sendall(msg)
+                with conn.makefile("rb") as stream:
+                    reply = json.loads(stream.readline(MAX_BYTES + 1))
+        except (ValueError, OSError) as exc:
+            raise ValueError(
+                "Skill service unavailable. Reload to check the revision."
+            ) from exc
+        if "error" in reply:
+            raise ValueError(reply["error"])
+        return reply
+
+    return invoke

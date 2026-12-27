@@ -60,11 +60,50 @@
           </details>
         </div>
         <div id="page" hidden tabindex="-1">
-          <div id="file"></div>
+          <div class="file-row">
+            <div id="file"></div>
+            <div id="file-actions" hidden>
+              <button id="history">History</button>
+              <button id="edit">Edit</button>
+            </div>
+          </div>
           <p id="reader-error" role="status"></p>
           <div id="content"></div>
         </div>
       </main>
     </div>
+    <dialog
+      id="editor"
+      aria-labelledby="edit-title"
+      aria-describedby="edit-file"
+    >
+      <div>
+        <h2 id="edit-title"></h2>
+        <div id="edit-file"></div>
+      </div>
+      <textarea
+        id="draft"
+        aria-label="Markdown"
+        aria-describedby="edit-hint"
+        spellcheck="false"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+      ></textarea>
+      <pre id="diff" tabindex="0" aria-label="Changes"></pre>
+      <div id="versions"></div>
+      <div id="edit-foot">
+        <p id="edit-status" role="alert"></p>
+        <p id="edit-hint"></p>
+        <div id="edit-actions">
+          <button id="cancel-edit">Cancel</button>
+          <button id="preview" class="primary">Review diff</button>
+          <button id="commit" class="primary">Commit to main</button>
+          <button id="revise">Back to edit</button>
+          <button id="stay">Keep editing</button>
+          <button id="discard">Discard</button>
+        </div>
+      </div>
+    </dialog>
   </body>
 </html>

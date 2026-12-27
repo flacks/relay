@@ -74,11 +74,12 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(set(latest)), 78)
+        self.assertEqual(len(set(latest)), 80)
         for path in [
             "web/source.js",
             "source_ask.py",
             "codex_rpc.py",
+            "library_git.py",
             "web/providers.js",
             "peek/view.blood",
         ]:
@@ -152,6 +153,15 @@ class Source(unittest.TestCase):
             written = invoke(revision, bundle)
             self.assertEqual(written.returncode, 0, written.stderr)
             self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
+            with patch.object(host, "SOURCE", host.load_source(bundle)):
+                files = host.pinned_snapshot(git_project.DOCS)
+                self.assertTrue(
+                    files, "Keep Relay docs available in the project picker"
+                )
+                checks = host.engine(
+                    "docs", snapshots=[{"path": k, "text": v} for k, v in files.items()]
+                )
+                self.assertTrue(all(row["pass"] for row in checks), checks)
             original = bundle.read_bytes()
             self.assertEqual(json.loads(original)["revision"], revision)
             dry = invoke(revision, "--dry-run", "--previous", bundle)

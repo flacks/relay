@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -77,13 +77,67 @@ const assert = require("node:assert/strict");
     const useTimer = content.filter({ hasText: "Use a fixed timer." });
     await clock.waitFor();
     assert.equal(new URL(p.url()).pathname, "/library/");
-    assert.match(await p.locator("#revision").textContent(), /aaaaaaaaa/);
+    const revision = p.locator("#revision");
+    const base = process.argv[3];
+    assert.equal(await revision.getAttribute("title"), base || "a".repeat(40));
     assert.equal(await p.locator("#results button[data-id]").count(), 2);
     await p.locator("#category").selectOption("testing");
     assert.equal(await p.locator("#results button[data-id]").count(), 1);
     assert.ok(!libraryCalls.some(([, url]) => url.includes("/read")));
     await clock.click();
     await useTimer.waitFor();
+    const edit = p.locator("#edit");
+    if (base) {
+      await viewport(320);
+      await edit.click();
+      const draft = p.locator("#draft");
+      const before = await draft.inputValue();
+      // A normal guide can exceed the board's small task request limit.
+      const after =
+        before +
+        "\nCheck leap years.\n" +
+        "Review date boundaries.\n".repeat(750);
+      await draft.fill(before.replace("name: clock", "name: other"));
+      assert.ok(await p.locator("#preview").isDisabled());
+      await draft.fill(before + "Draft");
+      await draft.press("Escape");
+      await p.locator("#discard").click();
+      await edit.click();
+      assert.equal(await draft.inputValue(), before);
+      await draft.fill(after);
+      await p.locator("#cancel-edit").click();
+      await p.locator("#stay").click();
+      assert.equal(await draft.inputValue(), after);
+      await p.locator("#preview").click();
+      const diff = p.locator("#diff");
+      await diff.filter({ hasText: "+Check leap years." }).waitFor();
+      await viewport(320);
+      await p.locator("#revise").click();
+      assert.equal(await draft.inputValue(), after);
+      await p.locator("#preview").click();
+      const commit = p.locator("#commit");
+      await commit.click();
+      await content.filter({ hasText: "Check leap years." }).waitFor();
+      const edited = await revision.getAttribute("title");
+      assert.notEqual(edited, base);
+      await viewport(1280);
+      await p.locator("#history").click();
+      await p.locator(`#versions button[data-commit="${base}"]`).click();
+      await draft.waitFor();
+      assert.equal(await draft.inputValue(), before);
+      await p.locator("#preview").click();
+      await diff.filter({ hasText: "-Check leap years." }).waitFor();
+      assert.equal(await revision.getAttribute("title"), edited);
+      await commit.click();
+      await p.locator("#editor").waitFor({ state: "hidden" });
+      await useTimer.waitFor();
+      assert.doesNotMatch(await content.textContent(), /Check leap years/);
+      assert.notEqual(await revision.getAttribute("title"), edited);
+      console.log("Skill draft guard, diff, local commit and restore passed");
+      return;
+    }
+    assert.ok(!(await edit.isVisible()));
+    assert.ok(!(await p.locator("#history").isVisible()));
     assert.equal(
       await content.locator("button" + refPath).innerText(),
       "Rollover guide",

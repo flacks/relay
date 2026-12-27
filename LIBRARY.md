@@ -29,3 +29,20 @@ python3 library_export.py --repo "$repo" --revision "$rev" --output "$snapshot"
 ```
 
 The export is capped at 4,096 files, 256 KiB per document and 16 MiB total. Keep it outside build inputs, caches and version control. Set `RELAY_LIBRARY` to the read-only file path available to the board process. Restart the idle board to load the snapshot. A service with home directory isolation can bind just the file from a private directory into its mount namespace. No Git login or write access to your checkout is required. Remove the setting and restart to turn the library off.
+
+## Review edits on a local branch
+
+Editing is optional. It requires a dedicated, trusted skills repository with a clean checkout of `main`. Keep the board private to one operator. Anyone who can use the board can edit these files and change instructions that other agents may follow.
+
+1. Open a guide or reference and choose **Edit**. Keep the guide’s YAML header intact. Drafts live in the browser window until you close it.
+2. Choose **Review diff** to compare the draft with the committed file. Check the path and the entire change. **Back to edit** keeps your draft.
+3. **Commit to main** makes one local commit with the configured Git identity. The library refreshes immediately. Relay never pushes this commit. If a review becomes stale, copy your draft before reloading.
+4. **History** lists up to 20 recent versions on the first-parent history of the file. Choose **Load draft** to restore earlier text with the current metadata. Review and commit to record the restore as a new change. You can also list versions with `relay library history testing/clock [PATH]`.
+
+Reload the library to pick up commits made outside Relay. Uncommitted changes stay out of the catalog and block commits. If a Git update is interrupted, inspect `git status`, `git diff --cached` and the latest commit before retrying. Relay leaves recovery to the owner.
+
+### Service setup
+
+Use an accepting Unix socket restricted to the board service. For every connection, start `python3 -E -s -B library_git.py /path/to/skills` as the owner with the socket on standard input and output. Give that helper access only to the checkout, temporary space and Git. Disable networking. Set a name and email in the repository’s local configuration or point the helper’s `RELAY_GIT_CONFIG` at an identity-only Git config. Use a recent Git with transactional `update-ref --stdin` and a SHA-1 checkout. Use regular Markdown files without checkout filters.
+
+Set `RELAY_LIBRARY_SOCKET` on the board and restart it. This takes precedence over the read-only snapshot. The board needs no direct access to the checkout. To return to read-only mode, remove the socket setting and install a fresh snapshot as described above.

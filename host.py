@@ -4,6 +4,7 @@ import difflib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,12 @@ DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
 # Set only from an offline, operator-supplied source export.
 SOURCE = None
 LIBRARY = None
+LIBRARY_EDITOR = None
+LIBRARY_LOCK = threading.Lock()
+LIBRARY_REVIEWS = {}
+EDIT_ROUTES = {
+    "/api/library/" + action for action in ("history", "version", "preview", "commit")
+}
 PROJECT_BUNDLES = {}
 
 
@@ -1172,26 +1179,78 @@ def milestone(project, mid=None):
         return project_plan.summary(c, project, mid)
 
 
+def edit_library(path, data):
+    global LIBRARY
+    if not LIBRARY_EDITOR or not isinstance(data, dict):
+        raise ValueError("No skill editor available.")
+    action = path.rsplit("/", 1)[1]
+    with LIBRARY_LOCK:
+        # In addition to the helper's content check, require a real preview
+        # in this process. The board keeps no draft or diff in its database.
+        if action == "commit":
+            proof = data.get("token")
+            if not isinstance(proof, str) or proof not in LIBRARY_REVIEWS:
+                raise ValueError("Review this change again before committing.")
+            data = {**data, "token": LIBRARY_REVIEWS.pop(proof)}
+        result = LIBRARY_EDITOR(action, data)
+        if action == "preview":
+            if len(LIBRARY_REVIEWS) >= 32:
+                LIBRARY_REVIEWS.pop(next(iter(LIBRARY_REVIEWS)))
+            proof = secrets.token_urlsafe()
+            LIBRARY_REVIEWS[proof] = result["token"]
+            return {**result, "token": proof}
+        if action == "commit":
+            LIBRARY = library.Library(result)
+            LIBRARY_REVIEWS.clear()
+            return {**LIBRARY.catalog, "editable": True}
+        return result
+
+
+def refresh_library():
+    global LIBRARY
+    with LIBRARY_LOCK:
+        if (
+            LIBRARY is None
+            or LIBRARY_EDITOR("head", {})["revision"] != LIBRARY.revision
+        ):
+            LIBRARY = library.Library(LIBRARY_EDITOR("snapshot", {}))
+            LIBRARY_REVIEWS.clear()
+
+
 def library_request(path, data=None):
-    if LIBRARY is None:
+    if path in EDIT_ROUTES:
+        return edit_library(path, data)
+    if LIBRARY_EDITOR and path in ("/api/library", "/api/cli"):
+        refresh_library()
+    current = LIBRARY
+    if current is None:
         raise ValueError("No skill library installed.")
-    if path == "/api/library":
-        return LIBRARY.catalog
+    if path == "/api/library" or (path == "/api/cli" and data == ["library"]):
+        return (
+            {**current.catalog, "editable": True} if LIBRARY_EDITOR else current.catalog
+        )
     if path == "/api/cli":
-        if data == ["library"]:
-            return LIBRARY.catalog
         if len(data) == 3 and data[1] == "search":
-            return LIBRARY.search(LIBRARY.revision, data[2], engine)
+            return current.search(current.revision, data[2], engine)
         if len(data) in (3, 4) and data[1] == "read":
-            return LIBRARY.read(LIBRARY.revision, *data[2:])
+            return current.read(current.revision, *data[2:])
+        if len(data) in (3, 4) and data[1] == "history":
+            return edit_library(
+                "/api/library/history",
+                {
+                    "revision": current.revision,
+                    "id": data[2],
+                    "path": data[3] if len(data) == 4 else "SKILL.md",
+                },
+            )
         raise ValueError(
-            "Use library, library search TEXT or library read CATEGORY/SKILL [PATH]."
+            "Use library, library search TEXT or library read/history CATEGORY/SKILL [PATH]."
         )
     if isinstance(data, dict):
         if path == "/api/library/search" and set(data) == {"revision", "query"}:
-            return LIBRARY.search(data["revision"], data["query"], engine)
+            return current.search(data["revision"], data["query"], engine)
         if path == "/api/library/read" and set(data) == {"revision", "id", "path"}:
-            return LIBRARY.read(data["revision"], data["id"], data["path"])
+            return current.read(data["revision"], data["id"], data["path"])
     raise ValueError("Choose a document or a search from the library.")
 
 
@@ -1251,7 +1310,7 @@ def read(path, before=2**63 - 1):
                     "count": len(LIBRARY.catalog["skills"]),
                 }
                 if LIBRARY
-                else None,
+                else ({"count": "…"} if LIBRARY_EDITOR else None),
             }
         if path.startswith("/api/commits/"):
             return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
@@ -1347,23 +1406,28 @@ class Browser(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    path
-                    not in (
-                        "/api/action",
-                        "/api/cli",
-                        "/api/history",
-                        "/api/library/search",
-                        "/api/library/read",
-                        "/api/reviews",
-                        "/api/source/ask",
+                    (
+                        path not in EDIT_ROUTES
+                        and path
+                        not in (
+                            "/api/action",
+                            "/api/cli",
+                            "/api/history",
+                            "/api/library/search",
+                            "/api/library/read",
+                            "/api/reviews",
+                            "/api/source/ask",
+                        )
                     )
                     or self.headers.get("X-Relay") != "1"
-                    or not 0 < size <= 16384
+                    or not 0
+                    < size
+                    <= (library.EDIT_LIMIT if path in EDIT_ROUTES else 16384)
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.send(400, b"{}")
                 data = json.loads(self.rfile.read(size))
-                if path in ("/api/library/search", "/api/library/read") or (
+                if path.startswith("/api/library/") or (
                     path == "/api/cli"
                     and isinstance(data, list)
                     and data[:1] == ["library"]
@@ -1446,7 +1510,11 @@ class Browser(BaseHTTPRequestHandler):
                 if set(query) != {"project"} or len(query["project"]) != 1:
                     raise ValueError("Choose one project.")
                 result = milestone(query["project"][0], int(match[1]))
-            elif LIBRARY and path in ("/library/", "/library.css", "/library.js"):
+            elif (LIBRARY or LIBRARY_EDITOR) and path in (
+                "/library/",
+                "/library.css",
+                "/library.js",
+            ):
                 name, mime = {
                     "/library/": ("library.html", "text/html"),
                     "/library.css": ("library.css", "text/css"),
@@ -1535,7 +1603,11 @@ if __name__ == "__main__":
     if directory:
         PROJECT_BUNDLES = load_projects(Path(directory))
     library_path = os.environ.get("RELAY_LIBRARY")
-    if library_path and Path(library_path).is_file():
+    if os.environ.get("RELAY_LIBRARY_SOCKET"):
+        LIBRARY_EDITOR = library.remote(os.environ["RELAY_LIBRARY_SOCKET"])
+        with suppress(ValueError):
+            refresh_library()
+    elif library_path and Path(library_path).is_file():
         LIBRARY = library.load(Path(library_path))
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)

@@ -28,13 +28,14 @@ async function request(path = "", params) {
     params && {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Relay": "1" },
+      signal: AbortSignal.timeout(30000),
       body: JSON.stringify({ revision, ...params }),
     },
   );
   const data = await response.json();
   if (!response.ok)
     throw Error(data.error || "Library unavailable. Reload to retry.");
-  if (params && data.revision !== revision)
+  if (params && path !== "/commit" && data.revision !== revision)
     throw Error("Library changed. Reload to see the new revision.");
   return data;
 }
@@ -185,6 +186,7 @@ async function openFile(skill, path, line) {
   if (!valid(skill, path)) return;
   const ticket = ++readId;
   selected = { id: skill.id, path };
+  $("#file-actions").hidden = true;
   document.body.classList.add("reading");
   $("#welcome").hidden = true;
   $("#tools").hidden = page.hidden = false;
@@ -205,6 +207,7 @@ async function openFile(skill, path, line) {
   page.scrollTop = 0;
   markCurrent();
   const message = $("#reader-error");
+  message.classList.remove("saved");
   message.textContent = "Opening…";
   try {
     const data = await request("/read", { id: skill.id, path });
@@ -212,6 +215,8 @@ async function openFile(skill, path, line) {
     if (data.id !== skill.id || data.path !== path)
       throw Error("File changed. Reload to retry.");
     message.textContent = "";
+    original = data.text;
+    $("#file-actions").hidden = !editable;
     display(data.text, skill, line);
   } catch (e) {
     if (ticket === readId) message.textContent = e.message;
@@ -233,7 +238,7 @@ filter.onchange = () => {
   search();
 };
 document.onkeydown = (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (editor.open || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "Enter" && e.target === input) search(true);
   if (e.key === "/" && e.target !== input) {
     e.preventDefault();
@@ -244,24 +249,220 @@ document.onkeydown = (e) => {
     else back();
   }
 };
+function updateCatalog(data) {
+  revision = data.revision;
+  editable = data.editable === true;
+  $(".library header small").textContent = editable
+    ? "Local · main"
+    : "Read only";
+  $("#revision").textContent = revision.slice(0, 9);
+  $("#revision").title = revision;
+  catalog.clear();
+  filter.replaceChildren(filter.options[0]);
+  const groups = new Set();
+  let total = 0;
+  for (const skill of data.skills) {
+    catalog.set(skill.id, skill);
+    total += skill.references.length;
+    groups.add(skill.category);
+  }
+  for (const name of groups) filter.append(node("option", name));
+  $("#total").textContent =
+    count(catalog.size, "skill") + " · " + count(total, "reference");
+  input.disabled = false;
+  search();
+}
 request()
-  .then((data) => {
-    revision = data.revision;
-    $("#revision").textContent = revision.slice(0, 9);
-    $("#revision").title = revision;
-    const groups = new Set();
-    let total = 0;
-    for (const skill of data.skills) {
-      catalog.set(skill.id, skill);
-      total += skill.references.length;
-      groups.add(skill.category);
-    }
-    for (const name of groups) filter.append(node("option", name));
-    $("#total").textContent =
-      count(catalog.size, "skill") + " · " + count(total, "reference");
-    input.disabled = false;
-    search();
-  })
+  .then(updateCatalog)
   .catch((e) => {
     $("#status").textContent = e.message;
+  });
+
+// Only the reviewed text and its matching token may leave the review screen.
+const editor = $("#editor"),
+  draft = $("#draft"),
+  diff = $("#diff"),
+  versions = $("#versions"),
+  statusLine = $("#edit-status");
+let editable, original, mode, busy, token;
+
+function frontMatter(text) {
+  if (selected.path !== "SKILL.md") return "";
+  return (
+    text.match(/^[ \t]*---[ \t]*\n(?:[^\n]*\n)*?---[ \t]*(?:\n|$)/)?.[0] || ""
+  );
+}
+function changed() {
+  const dirty = draft.value !== original;
+  window.onbeforeunload = dirty
+    ? (e) => {
+        e.preventDefault();
+        e.returnValue = true;
+      }
+    : null;
+  const meta = frontMatter(original);
+  const blocked = frontMatter(draft.value) !== meta;
+  statusLine.textContent = blocked
+    ? "Undo the changes to the metadata first."
+    : "";
+  $("#preview").disabled =
+    blocked || !dirty || !draft.value.slice(meta.length).trim();
+}
+draft.oninput = changed;
+
+function showMode(next) {
+  mode = next;
+  const [title, hint, buttons] = {
+    edit: [
+      "Edit Markdown",
+      frontMatter(original) ? "Edit the body below the metadata block." : "",
+      ["cancel-edit", "preview"],
+    ],
+    review: [
+      "Review changes",
+      "Commit this file locally on main. Nothing will be pushed.",
+      ["commit", "revise"],
+    ],
+    discard: [
+      "Discard changes?",
+      "This draft exists only in this window.",
+      ["stay", "discard"],
+    ],
+    history: ["File history", "", ["cancel-edit"]],
+  }[mode];
+  editor.dataset.mode = mode;
+  $("#edit-title").textContent = title;
+  $("#edit-file").textContent = selected.id + "/" + selected.path;
+  statusLine.textContent = "";
+  $("#edit-hint").textContent = hint;
+  draft.hidden = mode !== "edit";
+  diff.hidden = mode !== "review";
+  versions.hidden = mode !== "history";
+  for (const b of $("#edit-actions").children)
+    b.hidden = !buttons.includes(b.id);
+  if (!editor.open) editor.showModal();
+  if (!draft.hidden) {
+    changed();
+    draft.focus();
+  } else if (!diff.hidden) {
+    diff.scrollTop = 0;
+    diff.focus();
+  } else $("#" + buttons[0]).focus();
+}
+
+function closeEdit() {
+  window.onbeforeunload = null;
+  editor.close();
+  draft.value = "";
+  diff.replaceChildren();
+  versions.replaceChildren();
+  token = null;
+}
+function cancelEdit() {
+  if (busy) return;
+  if (mode === "review" || mode === "discard") showMode("edit");
+  else if (mode === "edit" && draft.value !== original) showMode("discard");
+  else closeEdit();
+}
+$("#stay").onclick =
+  $("#revise").onclick =
+  $("#cancel-edit").onclick =
+    cancelEdit;
+$("#discard").onclick = closeEdit;
+editor.oncancel = (e) => {
+  e.preventDefault();
+  cancelEdit();
+};
+
+async function perform(label, action) {
+  if (busy) return;
+  busy = true;
+  draft.readOnly = true;
+  const buttons = [...editor.querySelectorAll("button:enabled:not([hidden])")];
+  for (const b of buttons) b.disabled = true;
+  statusLine.textContent = label;
+  try {
+    await action();
+  } catch (e) {
+    statusLine.textContent =
+      mode === "review" && e.name !== "Error"
+        ? "Commit not confirmed. Copy your draft before reloading to check."
+        : e.message;
+  } finally {
+    busy = draft.readOnly = false;
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
+function edit(text, commit) {
+  const meta = frontMatter(original);
+  draft.value = meta + text.slice(frontMatter(text).length);
+  showMode("edit");
+  if (commit) $("#edit-title").textContent = "Restore " + commit.slice(0, 9);
+  draft.setSelectionRange(meta.length, meta.length);
+}
+$("#edit").onclick = () => edit(original);
+$("#history").onclick = () => {
+  showMode("history");
+  perform("Loading…", async () => {
+    const data = await request("/history", selected);
+    statusLine.textContent = "";
+    data.versions.forEach(({ commit, date }, i) => {
+      const row = node(i ? "button" : "div", date);
+      row.append(
+        node("code", commit.slice(0, 9)),
+        node("span", i ? "Load draft" : "Current"),
+      );
+      if (i) {
+        row.dataset.commit = commit;
+        row.onclick = () =>
+          perform("Loading…", async () => {
+            const data = await request("/version", { ...selected, commit });
+            edit(data.text, commit);
+          });
+      }
+      versions.append(row);
+    });
+    $("#edit-hint").textContent =
+      data.versions.length < 2
+        ? "No earlier versions."
+        : "Review a draft before restoring." +
+          (frontMatter(original) ? " Current metadata stays in place." : "");
+    versions.querySelector("button")?.focus();
+  });
+};
+
+$("#preview").onclick = () =>
+  perform("Preparing diff…", async () => {
+    const data = await request("/preview", { ...selected, text: draft.value });
+    token = data.token;
+    // Group adjacent lines so a large deletion stays one selectable block.
+    const lines = data.diff.split("\n");
+    const kind = (i) =>
+      i < 2
+        ? "file"
+        : { "+": "ins", "-": "del", "@": "hunk" }[lines[i][0]] || "";
+    diff.replaceChildren();
+    for (let i = 0; i < lines.length;) {
+      const start = i,
+        cls = kind(i);
+      i++;
+      while (i < lines.length && kind(i) === cls) i++;
+      const block = node("div", lines.slice(start, i).join("\n"));
+      block.className = cls;
+      diff.append(block);
+    }
+    showMode("review");
+  });
+$("#commit").onclick = () =>
+  perform("Committing…", async () => {
+    const text = draft.value;
+    const data = await request("/commit", { ...selected, text, token });
+    closeEdit();
+    updateCatalog(data);
+    original = text;
+    display(text, catalog.get(selected.id));
+    $("#reader-error").classList.add("saved");
+    $("#reader-error").textContent =
+      "Committed " + revision.slice(0, 9) + " locally on main.";
   });

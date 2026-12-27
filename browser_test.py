@@ -6,8 +6,11 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import host
+import library_git
+from git_project import git
 from test_git_review import replay
 
 os.environ["RELAY_STRATA"] = "mock"
@@ -78,11 +81,38 @@ with tempfile.TemporaryDirectory() as tmp:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        subprocess.run(
-            ["node", host.ROOT / "browser_test.cjs", str(server.server_port)],
-            check=True,
-            timeout=60,
-        )
+        test = ["node", host.ROOT / "browser_test.cjs", str(server.server_port)]
+        subprocess.run(test, check=True, timeout=60)
+
+        repo = Path(tmp) / "skills"
+        repo.mkdir()
+        git(repo, "init", "-b", "main", "--object-format=sha1")
+        git(repo, "config", "user.name", "Example")
+        git(repo, "config", "user.email", "test@example.test")
+        for (skill, path), text in host.LIBRARY.docs.items():
+            file = repo / skill / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        guide = repo / "testing/clock/SKILL.md"
+        original = guide.read_text()
+        guide.write_text(original.replace("a fixed timer", "UTC"))
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "Initial library")
+        guide.write_text(original)
+        git(repo, "commit", "-am", "Fix the timer")
+
+        def editor(action, data):
+            return library_git.request(repo, action, data)
+
+        library = host.library.Library(editor("snapshot", {}))
+        with patch.multiple(
+            host, LIBRARY=library, LIBRARY_EDITOR=editor, LIBRARY_REVIEWS={}
+        ):
+            subprocess.run([*test, library.revision], check=True, timeout=30)
+        assert git(repo, "rev-parse", "HEAD~2").strip() == library.revision
+        assert "Check leap years." in git(repo, "show", "HEAD~:testing/clock/SKILL.md")
+        assert not git(repo, "diff", library.revision)
+        assert not git(repo, "status", "--porcelain")
     finally:
         server.shutdown()
         thread.join()

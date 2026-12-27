@@ -55,11 +55,9 @@ New tasks default to **GPT-6.3 Astra · Medium · Standard**. Choose Fast, Max o
 
 Configure the host process for each live connection. Check the destination shown before each **Ask** or **Start**. Cloud requests can include code, task history and approved project rules.
 
-| Worker   | Live configuration                                                                                                                                                                                                                                         |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `openai` | Set `RELAY_CODEX_SOCKET` to a private Unix stream socket. A systemd socket with `Accept=yes` starts a separate `codex app-server` process using standard input and output for each connection. Use an isolated service account with its own Codex sign-in. |
-| `strata` | Set `RELAY_STRATA=live` and `RELAY_STRATA_URL` to the local service’s full chat completions URL. Supply the `strata` credential.                                                                                                                           |
-| `subq`   | Set `RELAY_SUBQ_URL` to the proxy’s full chat completions URL. Supply the `subq` credential. The proxy forwards requests to SubQ.                                                                                                                          |
+- **OpenAI** uses a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
+- **Strata** uses `RELAY_STRATA=live`, the local chat completions URL in `RELAY_STRATA_URL` and the `strata` credential.
+- **SubQ** uses the proxy’s chat completions URL in `RELAY_SUBQ_URL` and the `subq` credential. The proxy forwards requests to SubQ.
 
 For Strata and SubQ, use HTTPS or `http://127.0.0.1:PORT` with the full endpoint path. Supply each bare bearer token in the named file via systemd `LoadCredential=` or a private `CREDENTIALS_DIRECTORY`. Keep credentials out of Git. The OpenAI adapter checks the signed-in account’s catalog and requests an ephemeral, read-only turn for each model call. Relay handles the task tools.
 
@@ -117,7 +115,7 @@ For both projects, a fork keeps the files and Activity history. Give it fresh in
 
 ## Context and learning
 
-See `LIBRARY.md` for the private skill browser.
+See `LIBRARY.md` to browse skills or review Markdown edits in a separate Git checkout.
 
 Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, recurring suggestions from two or more accepted reviews appear first. Review their sources before enabling a rule. Editing an enabled skill returns it to review. Shared memory and Matrix delivery remain local previews.
 

@@ -43,6 +43,8 @@ BASE_FILES = [
     "library.blood",
     "library.py",
     "library_export.py",
+    "library_git.py",
+    "test_library_git.py",
     "test_library.py",
     "web/library.css",
     "web/library.html",

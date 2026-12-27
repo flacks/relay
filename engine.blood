@@ -17,6 +17,8 @@ struct Input {
     state: str = ""
     action: str = ""
     model: str = ""
+    effort: str = ""
+    speed: str = "standard"
     oid: str = ""
     confirm: bool = false
     edit: bool = false
@@ -100,8 +102,8 @@ fn act(input: Input) -> Decision {
     let text = input.text.trim()
     let running = job.stage == "Working"
     if job.project=="Relay" {
-        if op=="assign" || op=="memory" || (op=="start" && (job.worker!="strata" || input.edit || input.repair)) {
-            return invalid("Source reviews are read-only and use local Strata.")
+        if op=="memory" || (op=="start" && (input.edit || input.repair)) {
+            return invalid("Source reviews are read-only.")
         }
     }
     if op == "note" || op == "checkpoint" || op == "guide" {
@@ -124,7 +126,9 @@ fn act(input: Input) -> Decision {
         }
         job.worker = input.worker.clone()
         job.model = input.model.clone()
-        return Decision { kind: "assigned", text: "${job.worker} · ${job.model}", task: job }
+        job.effort = input.effort.clone()
+        job.speed = input.speed.clone()
+        return Decision { kind: "assigned", text: route(job), task: job }
     }
     if op == "start" && job.stage == "Ready" {
         if job.worker != "strata" && !input.confirm { return invalid("Confirm the provider destination.") }
@@ -133,7 +137,7 @@ fn act(input: Input) -> Decision {
         job.turn = 1
         job.edit = input.edit
         job.repair = input.repair && input.edit && (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
-        return Decision { kind: "started", text: "${job.worker} · ${job.model}", task: job, effect: "generate" }
+        return Decision { kind: "started", text: route(job), task: job, effect: "generate" }
     }
     if op == "stop" && running {
         job.stage = "Blocked"
@@ -177,4 +181,9 @@ fn act(input: Input) -> Decision {
         return Decision { task: job, kind: "accepted", text: "Review accepted locally. Nothing merged or pushed." }
     }
     invalid("Action unavailable at this stage.")
+}
+
+fn route(job: Task) -> str {
+    if job.worker == "openai" { return "${job.worker} · ${job.model} · ${job.effort} · ${job.speed}" }
+    "${job.worker} · ${job.model}"
 }

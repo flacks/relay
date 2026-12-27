@@ -17,7 +17,12 @@ class Relay(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         for p in [
             patch.object(host, "DB", Path(tmp.name) / "test.sqlite3"),
-            patch.dict(os.environ, RELAY_STRATA="mock"),
+            patch.dict(
+                os.environ,
+                RELAY_STRATA="mock",
+                RELAY_CODEX_SOCKET="",
+                RELAY_SUBQ_URL="",
+            ),
         ]:
             p.start()
             self.addCleanup(p.stop)

@@ -16,6 +16,8 @@ struct Task {
     edit: bool = false
     repair: bool = false
     model: str = ""
+    effort: str = ""
+    speed: str = "standard"
     base: str = ""
     commit: str = ""
 }

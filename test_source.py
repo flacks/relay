@@ -73,16 +73,16 @@ class Source(unittest.TestCase):
                 self.assertEqual(host.read("/api/board"), [])
 
     def test_inventories(self):
-        latest = source_export.inventory("f" * 40)
-        self.assertEqual(len(latest), 39)
-        self.assertIn("web/source.js", latest)
-        self.assertIn("source_ask.py", latest)
-        self.assertEqual(
-            len(source_export.inventory("b364f1b5503e4dd02e3ef99d22c729d9595108c0")), 30
-        )
-        self.assertEqual(
-            len(source_export.inventory("065871f14d012b95d284e115de2afa9e7e7d2f12")), 36
-        )
+        latest = source_export.FILES
+        self.assertEqual(len(set(latest)), 51)
+        for path in [
+            "web/source.js",
+            "source_ask.py",
+            "codex_rpc.py",
+            "web/providers.js",
+            "peek/view.blood",
+        ]:
+            self.assertIn(path, latest)
         self.assertNotIn("build/tools.json", latest)
 
     def test_private_preview(self):

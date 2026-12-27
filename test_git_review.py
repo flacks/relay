@@ -26,7 +26,7 @@ def replay(tid, seconds=1500):
         },
     ]
     with host.transaction(True) as c:
-        host.apply(c, host.task(c, tid), "start", edit=True)
+        host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
         run = host.last_start(c, tid)
     with patch.object(host, "completion", side_effect=map(json.dumps, steps)):
         host.work(tid, run)
@@ -107,7 +107,7 @@ class GitReview(unittest.TestCase):
         self.assertEqual(host.read("/api/settings")["skills"], [])
         self.act("revise", text="Try 1500 seconds instead")
         with host.transaction(True) as c:
-            host.apply(c, host.task(c, self.tid), "start", edit=True)
+            host.apply(c, host.task(c, self.tid), "start", confirm=True, edit=True)
             retry = host.last_start(c, self.tid)
         replies = [
             {"action": "read", "path": project.FILE},

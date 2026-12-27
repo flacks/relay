@@ -1,5 +1,5 @@
 "use strict";
-// One private download per visit. Browsing and search stay local. Only explicit questions go to Strata.
+// One private download per visit. Browsing and search stay local. Only Ask sends a question to the selected model.
 const $ = (s) => document.querySelector(s);
 function node(tag, text, cls) {
   const n = document.createElement(tag);
@@ -184,9 +184,25 @@ function show({ revision, files, routes, history: commits }) {
     status = $("#ask-status"),
     answer = $("#ask-result"),
     focus = $("#focus-line");
-  function askTab() {
+  const send = $("#ask-send");
+  let catalog, selection, loading;
+  async function askTab() {
     tab(false, true);
     if (!answer.childNodes.length && !question.disabled) question.focus();
+    if (selection || loading) return;
+    loading = true;
+    const picker = $("#ask-provider");
+    picker.textContent = "Loading models…";
+    try {
+      const res = await fetch("/api/providers");
+      if (!res.ok) throw Error();
+      catalog = await res.json();
+      selection = Providers.mount(picker, catalog, null, send, true);
+    } catch {
+      picker.textContent = "Couldn’t load models. Open Ask to retry.";
+    } finally {
+      loading = false;
+    }
   }
   question.oninput = () => {
     const original = answer.querySelector("strong");
@@ -199,7 +215,8 @@ function show({ revision, files, routes, history: commits }) {
     askTab();
   };
   $("#clear-ask").onclick = () => {
-    form.reset();
+    question.value = "";
+    focus.checked = false;
     answer.replaceChildren();
     status.textContent = "";
     question.focus();
@@ -224,6 +241,8 @@ function show({ revision, files, routes, history: commits }) {
       .replace(/\s+/g, " ")
       .slice(0, title.maxLength)
       .replace(/[\uD800-\uDBFF]$/, "");
+    $("#task-provider").textContent =
+      "Ready · " + Providers.summary(catalog, data) + " · Read only";
     $("#task-revision").textContent = data.revision.slice(0, 9);
     $("#task-question").textContent = data.question;
     if (data.path)
@@ -290,8 +309,10 @@ function show({ revision, files, routes, history: commits }) {
   form.onsubmit = async (e) => {
     e.preventDefault();
     const text = question.value.trim();
-    if (question.disabled || !text) return;
-    const data = { revision, question: text };
+    if (e.submitter !== send || send.disabled || !selection?.() || !text)
+      return;
+    const data = { revision, question: text, ...selection() };
+    data.expectedLive = Providers.expectedLive(catalog, data);
     if (focus.checked && !$("#focus-option").hidden)
       Object.assign(data, { path, line });
     if (new TextEncoder().encode(text).length > 1000) {
@@ -303,7 +324,8 @@ function show({ revision, files, routes, history: commits }) {
     };
     lock(true);
     answer.replaceChildren();
-    status.textContent = "Checking this revision with local Strata…";
+    status.textContent =
+      "Checking this revision with " + Providers.name(data) + "…";
     try {
       const res = await fetch("/api/source/ask", {
         method: "POST",
@@ -323,7 +345,8 @@ function show({ revision, files, routes, history: commits }) {
         return;
       }
       status.textContent =
-        (result.simulated ? "Simulation" : "Strata") +
+        (result.simulated ? "Simulation · " : "") +
+        Providers.summary(catalog, data) +
         " · " +
         revision.slice(0, 9);
       answer.append(node("strong", text));
@@ -365,6 +388,12 @@ function show({ revision, files, routes, history: commits }) {
         "Couldn’t load this answer. Check the connection and retry.";
     } finally {
       lock(false);
+      const bounds = status.getBoundingClientRect();
+      if (
+        bounds.height &&
+        bounds.bottom + 60 > $("#inquiry").getBoundingClientRect().bottom
+      )
+        status.scrollIntoView({ block: "start" });
     }
   };
 

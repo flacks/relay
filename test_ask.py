@@ -51,7 +51,7 @@ class Investigation(unittest.TestCase):
         self.assertEqual((ref["path"], ref["line"]), ("rules.blood", 2))
         self.complete.assert_called_once()
         worker, request = self.complete.call_args.args
-        self.assertEqual((worker, request["model"]), ("strata", host.STRATA))
+        self.assertEqual((worker, request["model"]), ("strata", host.adapters.STRATA))
         self.assertIn("3 |     400", request["messages"][-1]["content"])
         self.assertNotIn("NEVER SEND", json.dumps(request))
         self.assertNotIn("tools", request)
@@ -233,7 +233,7 @@ class SourceTask(unittest.TestCase):
         card = host.change(self.data)
         tid = card["id"]
         for bad in [
-            {"op": "assign", "worker": "openai", "model": host.MODELS["openai"][0]},
+            {"op": "assign", "worker": "openai", "model": "unknown"},
             {"op": "start", "edit": True},
             {"op": "start", "repair": True},
             {"op": "memory"},

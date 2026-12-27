@@ -5,13 +5,13 @@ struct Message { role: str, content: str }
 @derive(std.Json)
 struct Chat { model: str, messages: Vec<Message>, max_tokens: u64 = 1800, stream: bool = false }
 @derive(std.Json)
-struct Responses { model: str, input: str, store: bool = false, max_output_tokens: u64 = 1800 }
+struct Responses { model: str, input: str, effort: str, speed: str, store: bool = false, max_output_tokens: u64 = 1800 }
 
 fn request(input: Input) -> str {
     let prompt=context(input)
     let model=input.task.model.clone()
     if input.task.worker=="openai" {
-        return std.json.encode(Responses { model, input: prompt })
+        return std.json.encode(Responses { model, input: prompt, effort: input.task.effort.clone(), speed: input.task.speed.clone() })
     }
     std.json.encode(Chat { model, messages: [Message { role: "user", content: prompt }] })
 }

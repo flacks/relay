@@ -14,7 +14,7 @@ import isolated_build as build
 
 def exercise(tid, replacement):
     with host.transaction(True) as c:
-        host.apply(c, host.task(c, tid), "start", edit=True)
+        host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
         run = host.last_start(c, tid)
     steps = [
         {"action": "read", "path": build.FILE},
@@ -145,6 +145,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     def test_one_repair_after_incorrect_edit(self):
         tid = self.task["id"]
         with host.transaction(True) as c:
+            host.apply(c, host.task(c, tid), "assign", **host.adapters.LOCAL)
             host.apply(c, host.task(c, tid), "start", edit=True, repair=True)
             run = host.last_start(c, tid)
         steps = [

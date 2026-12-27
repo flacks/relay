@@ -13,12 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import adapters
 import git_project
 import source_ask
 from adapters import (
-    MODELS,
     PROJECTS,
-    STRATA,
     check,
     completion,
     matrix_preview,
@@ -99,7 +98,15 @@ def task(c, tid):
     row = c.execute("SELECT data FROM tasks WHERE id=?", (tid,)).fetchone()
     if not row:
         raise ValueError("Unknown task")
-    return json.loads(row[0])
+    return decode_task(row[0])
+
+
+def decode_task(raw):
+    record = json.loads(raw)
+    if record["worker"] == "openai" and not record.get("effort"):
+        record["effort"] = "medium"
+    record.setdefault("speed", "standard")
+    return record
 
 
 def event(c, tid, kind, text):
@@ -164,11 +171,12 @@ def import_transcript(project, title, raw):
         return t
 
 
-def new(c, project, title, parent=0, *, investigation=None):
+def new(c, project, title, parent=0, *, investigation=None, assignment=None):
     pinned = project == "Relay" and (bool(parent) or investigation is not None)
     if (project not in PROJECTS and not pinned) or not 1 <= len(title.strip()) <= 240:
         raise ValueError("Choose a project and a short task title.")
-    files, worker, model = PROJECTS.get(project), "strata", STRATA
+    files = PROJECTS.get(project)
+    choice = assignment or adapters.DEFAULT
     if investigation:
         info, files, key = investigation
         previous = c.execute(
@@ -183,7 +191,7 @@ def new(c, project, title, parent=0, *, investigation=None):
         source = task(c, parent)
         if source["stage"] == "Working" or source["project"] != project:
             raise ValueError("Stop the parent first.")
-        worker, model = source["worker"], source["model"]
+        choice = {k: source[k] for k in adapters.DEFAULT if k in source}
         files = json.loads(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
@@ -200,8 +208,7 @@ def new(c, project, title, parent=0, *, investigation=None):
         "id": tid,
         "title": title.strip(),
         "stage": "Ready",
-        "worker": worker,
-        "model": model,
+        **choice,
         "project": project,
         "parent": parent,
         "rev": 0,
@@ -256,13 +263,23 @@ def init(seed=False, recover=True):
             "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
         )
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
-            new(c, "Sundial", "Fix clock overflow on narrow screens")
-            new(c, "Fieldnotes", "Review the installation guide")
-            new(c, "Canopy", "Check card sizing on mobile")
+            new(
+                c,
+                "Sundial",
+                "Fix clock overflow on narrow screens",
+                assignment=adapters.LOCAL,
+            )
+            new(
+                c,
+                "Fieldnotes",
+                "Review the installation guide",
+                assignment=adapters.LOCAL,
+            )
+            new(c, "Canopy", "Check card sizing on mobile", assignment=adapters.LOCAL)
         if not recover:
             return
         for row in c.execute("SELECT data FROM tasks").fetchall():
-            t = json.loads(row[0])
+            t = decode_task(row[0])
             if t["stage"] == "Working":
                 apply(
                     c,
@@ -294,7 +311,7 @@ def apply(c, t, op, **kw):
 
 def change(data):
     op = data["op"]
-    for key in ("text", "project", "worker", "model", "action"):
+    for key in ("text", "project", "worker", "model", "action", "effort", "speed"):
         if key in data and not isinstance(data[key], str):
             raise ValueError("Expected text.")
     for key in ("confirm", "edit", "repair"):
@@ -309,11 +326,23 @@ def change(data):
             )
         ):
             raise ValueError("Invalid source task. Reopen the answer.")
+        selected = source_ask.provider(data["query"])
         info, files = source_ask.handoff(SOURCE, data["query"], data["refs"], engine)
         with transaction(True) as c:
             return new(
-                c, "Relay", data["text"], investigation=(info, files, data["key"])
+                c,
+                "Relay",
+                data["text"],
+                investigation=(info, files, data["key"]),
+                assignment=selected,
             )
+    if op == "assign":
+        data = {**data, **adapters.selection(data)}
+    if op == "start":
+        with transaction() as check_db:
+            current = task(check_db, data["id"])
+        adapters.selection(current)
+        adapters.check_route(current["worker"], data)
     with transaction(True) as c:
         if op == "add":
             return new(c, data["project"], data["text"])
@@ -360,8 +389,6 @@ def change(data):
             return t
         if op not in PUBLIC:
             raise ValueError("Unknown action.")
-        if op == "assign" and data["model"] not in MODELS.get(data["worker"], []):
-            raise ValueError("Invalid provider model.")
         extra = {}
         if op == "accept" and t.get("commit"):
             run = last_start(c, tid)
@@ -374,7 +401,16 @@ def change(data):
             **extra,
             **{
                 k: data[k]
-                for k in ["worker", "model", "confirm", "edit", "repair", "text"]
+                for k in [
+                    "worker",
+                    "model",
+                    "effort",
+                    "speed",
+                    "confirm",
+                    "edit",
+                    "repair",
+                    "text",
+                ]
                 if k in data
             },
         )
@@ -693,6 +729,30 @@ def work(tid, run_id, opened=None):
 
 def cli(args):
     op = args[0]
+    if op == "assign" and len(args) in (5, 7):
+        mode = {"effort": args[5], "speed": args[6]} if len(args) == 7 else {}
+        return dict(
+            op=op,
+            id=int(args[1]),
+            rev=int(args[2]),
+            worker=args[3],
+            model=args[4],
+            **mode,
+        )
+    if op == "start":
+        if len(args) > 3 and args[3:] != ["--confirm-cloud"]:
+            raise ValueError(
+                "Use --confirm-cloud to send task context to the assigned cloud provider."
+            )
+        with transaction() as c:
+            worker = task(c, int(args[1]))["worker"]
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "confirm": len(args) == 4,
+            "expectedLive": adapters.live(worker),
+        }
     if op == "accept" and len(args) == 4:
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
     if op == "add":
@@ -706,21 +766,33 @@ def cli(args):
 
 
 def read(path, before=2**63 - 1):
+    if path == "/api/peek":
+        return {
+            "tasks": [
+                {k: t[k] for k in ("id", "stage", "priority", "title", "project")}
+                for t in read("/api/board")
+                if t["stage"] != "Done"
+            ]
+        }
+    if path == "/api/providers":
+        return adapters.catalog()
     if path == "/api/source":
         if SOURCE is None:
             raise ValueError("No source snapshot loaded.")
         return SOURCE
+    providers = adapters.catalog() if path == "/api/settings" else None
     with transaction() as c:
         if path == "/api/board":
             return [
-                json.loads(r[0])
+                decode_task(r[0])
                 for r in c.execute(
                     "SELECT data FROM tasks ORDER BY json_extract(data,'$.priority') DESC,id"
                 )
             ]
         if path == "/api/settings":
             return {
-                "models": MODELS,
+                "providers": providers,
+                "peek": (PEEK / "surface.wasm").is_file(),
                 "projects": list(PROJECTS),
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
@@ -760,19 +832,42 @@ def read(path, before=2**63 - 1):
         raise ValueError("Unknown view.")
 
 
+PEEK = ROOT / "web" / "peek"
+if not PEEK.is_dir():
+    PEEK = ROOT / "build" / "peek"
+PEEK_ASSETS = {
+    "index.html": "text/html",
+    "peek.css": "text/css",
+    "surface.wasm": "application/wasm",
+    "BLOOD-LICENSE.txt": "text/plain",
+    **{
+        name + ".js": "text/javascript"
+        for name in ("peek", "window", "render", "trap", "abi")
+    },
+}
+
+
 class Browser(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def send(self, code, body, mime="application/json"):
         self.send_response(code)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header(
+            "Content-Type",
+            mime if mime == "application/wasm" else mime + "; charset=utf-8",
+        )
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            + (
+                "; script-src 'self' 'wasm-unsafe-eval'"
+                if mime == "text/html" and self.path.startswith("/peek/")
+                else ""
+            ),
         )
         # A refresh may cancel the prior poll while we prepare its response.
         with suppress(BrokenPipeError, ConnectionResetError):
@@ -822,9 +917,19 @@ class Browser(BaseHTTPRequestHandler):
                     )
                 else:
                     result = change(cli(data) if path == "/api/cli" else data)
-            elif path in ("/", "/app.js", "/theme.js", "/style.css", "/mark.svg") or (
-                SOURCE and path in ("/source.html", "/source.js", "/source.css")
-            ):
+            elif path.startswith("/peek/"):
+                name = path[6:] or "index.html"
+                if name not in PEEK_ASSETS or not (PEEK / name).is_file():
+                    return self.send(404, b"{}")
+                return self.send(200, (PEEK / name).read_bytes(), PEEK_ASSETS[name])
+            elif path in (
+                "/",
+                "/app.js",
+                "/providers.js",
+                "/theme.js",
+                "/style.css",
+                "/mark.svg",
+            ) or (SOURCE and path in ("/source.html", "/source.js", "/source.css")):
                 name = "index.html" if path == "/" else path[1:]
                 mime = {
                     "index.html": "text/html",
@@ -832,6 +937,7 @@ class Browser(BaseHTTPRequestHandler):
                     "source.css": "text/css",
                     "source.js": "text/javascript",
                     "app.js": "text/javascript",
+                    "providers.js": "text/javascript",
                     "theme.js": "text/javascript",
                     "style.css": "text/css",
                     "mark.svg": "image/svg+xml",

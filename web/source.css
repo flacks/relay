@@ -603,12 +603,16 @@ body.source {
   padding: 4px 3px 24px;
   overflow-wrap: anywhere;
 }
+#inquiry .provider-route {
+  background: var(--surface);
+}
 #question-form {
   display: flex;
   gap: 11px;
   flex-direction: column;
 }
 #question-form label {
+  margin-top: 0;
   font-size: 14px;
   font-weight: 600;
 }

@@ -23,7 +23,7 @@ CHANGES = [
 
 def replay(tid, edits, read="src/"):
     with host.transaction(True) as c:
-        host.apply(c, host.task(c, tid), "start", edit=True)
+        host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
         run = host.last_start(c, tid)
     steps = [
         {"action": "history"},

@@ -12,6 +12,7 @@
     <script src="/theme.js"></script>
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/source.css" />
+    <script src="/providers.js" defer></script>
     <script src="/source.js" defer></script>
   </head>
   <body class="source">
@@ -59,16 +60,13 @@
                 id="focus-label"
               ></span
             ></label>
+            <div class="provider-picker" id="ask-provider"></div>
             <div class="ask-controls">
               <button type="button" id="clear-ask">Clear</button
-              ><button type="submit" id="ask-send" class="primary">
-                Ask Strata
+              ><button type="submit" id="ask-send" class="primary" disabled>
+                Ask
               </button>
             </div>
-            <small
-              >Local on Racecar · Up to 8 excerpts. Questions stay in this tab
-              unless you create a task.</small
-            >
           </form>
           <p id="ask-status" role="status"></p>
           <div id="ask-result"></div>
@@ -103,7 +101,7 @@
       <dialog id="task-dialog" aria-labelledby="task-heading">
         <form id="task-form">
           <h2 id="task-heading">Create a Relay task</h2>
-          <small>Ready · Local Strata · Read only</small>
+          <small id="task-provider"></small>
           <label>
             Task title
             <textarea

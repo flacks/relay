@@ -51,10 +51,6 @@ const age = (e) =>
     hour: "2-digit",
     minute: "2-digit",
   });
-const where = (t) =>
-  t.worker === "strata" && cfg.live
-    ? "Local · Racecar"
-    : "Simulated · No external call";
 const stages = ["Review", "Working", "Blocked", "Ready", "Done"];
 let tasks = [],
   cfg = {},
@@ -113,6 +109,9 @@ function nav() {
         ico("fork") +
         "Source map <b>↗</b></a>"
       : "") +
+    (cfg.peek === true
+      ? '<a class="source-link" href="/peek/">' + ico("board") + "Peek</a>"
+      : "") +
     "<h3>Projects</h3>" +
     [...new Set([...cfg.projects, ...tasks.map((t) => t.project)])]
       .map((p) => btn("project", project(p), p === filter ? "selected" : "", p))
@@ -160,7 +159,7 @@ function list() {
             .map((t) =>
               btn(
                 "open",
-                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(t.worker === "strata" ? "Strata" : t.worker === "subq" ? "SubQ" : "OpenAI")} ${t.parent ? " · Fork of #" + t.parent : ""}</span>`,
+                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))} ${t.parent ? " · Fork of #" + t.parent : ""}</span>`,
                 "row " + (t.id === current()?.id ? "selected" : ""),
                 t.id,
               ),
@@ -593,7 +592,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${item.investigation ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "Local Strata receives the saved question and excerpts, your direction and enabled skills." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${item.investigation ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -615,7 +614,7 @@ function detail() {
   }
   const footer = {
     Ready: () =>
-      (item.investigation ? "" : btn("assign", "Assign")) +
+      btn("assign", "Assign") +
       btn("start", ico("bolt") + "Start worker", "primary"),
     Review: () =>
       btn("revise", "Request changes") +
@@ -632,7 +631,7 @@ function detail() {
     `<div class="bar">${back()}<span class="meta"><span class="crumb">${project(t.project)}</span><span>/</span>${ref(t)}</span>
  <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
  <div class="intro"><h2>${esc(t.title)}</h2>
- <div class="facts"><span class="tag ${t.stage}"><i></i>${t.stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc({ strata: "Strata", openai: "OpenAI", subq: "SubQ" }[t.worker])}</span><span>${where(t)}</span></div>
+ <div class="facts"><span class="tag ${t.stage}"><i></i>${t.stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
  <div class="tabs">${taskTabs(t)
    .map((n) => btn("tab", n, n === tab ? "active" : "", n))
    .join("")}</div></div>
@@ -759,18 +758,13 @@ async function refresh(id, soft = false, linked = "") {
 }
 let submit;
 function form(op) {
-  const t = current(),
-    choices = Object.entries(cfg.models).flatMap(([w, models]) =>
-      models.map(
-        (m) =>
-          `<option value="${w}|${m}" ${m === t?.model ? "selected" : ""}>${w} · ${m}</option>`,
-      ),
-    );
+  const t = current();
+  const catalog = cfg.providers;
   const forms = {
     add: [
       "New task",
       "Create task",
-      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label>`,
+      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label><p class="assignment">Ready · ${esc(Providers.summary(catalog, catalog.default))}. You can change the model before starting.</p>`,
       "Task title",
     ],
     fork: [
@@ -781,17 +775,16 @@ function form(op) {
         : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>",
       "Follow-up task",
     ],
-    assign: [
-      "Assign a model",
-      "Assign",
-      `<label>Provider and model<select name="model">${choices.join("")}</select></label><p>Strata runs locally. OpenAI and SubQ are simulated in this lab.</p>`,
-    ],
+    assign: ["Assign a model", "Assign", '<div class="provider-picker"></div>'],
     start: [
       "Start worker",
       "Start",
-      item?.investigation
-        ? `<p>${esc(t.model)} · ${where(t)}</p><p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-        : `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
+      (t
+        ? `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>`
+        : "") +
+        (item?.investigation
+          ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
+          : `<p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
     ],
     accept: [
       "Accept review",
@@ -821,20 +814,36 @@ function form(op) {
       repair.disabled = !e.target.checked;
       if (repair.disabled) repair.checked = false;
     };
-  $("#submit").textContent = verb;
+  const confirm = $("#submit");
+  confirm.textContent = verb;
+  confirm.disabled = false;
+  let selection;
+  if (op === "assign")
+    selection = Providers.mount(
+      $("#fields .provider-picker"),
+      catalog,
+      t,
+      confirm,
+    );
+  if (op === "start")
+    confirm.disabled = !Providers.describe(
+      $("#fields .provider-info"),
+      catalog,
+      t,
+    );
   submit = async (values) => {
-    const model = values.model?.split("|");
     const reply = await api("action", {
       op,
       id: t?.id,
       rev: t?.rev,
       project: values.project,
       text: values.text,
-      worker: model?.[0],
-      model: model?.[1],
+      ...selection?.(),
       edit: !!values.edit,
       repair: !!values.repair,
       confirm: op === "start",
+      expectedLive:
+        op === "start" ? Providers.expectedLive(catalog, t) : undefined,
       oid: op === "accept" ? t?.commit : undefined,
     });
     mode = reply.stage === "Done" ? "Completed" : "Board";
@@ -1023,5 +1032,5 @@ setInterval(() => {
     mode !== "Learning" &&
     !window.getSelection()?.toString()
   )
-    refresh(current()?.id, true).catch(() => say("Reconnecting to Racecar…"));
+    refresh(current()?.id, true).catch(() => say("Reconnecting to Relay…"));
 }, 4000);

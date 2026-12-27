@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -30,6 +30,27 @@ const assert = require("node:assert/strict");
       );
       assert.deepEqual(over, [], String(width) + "px " + over.join(","));
     };
+    const catalog = await p.evaluate(async () =>
+      (await fetch("/api/providers")).json(),
+    );
+    const primary = "openai|gpt-6.3-astra";
+    const local =
+      "strata|" + catalog.models.find((m) => m.worker === "strata").model;
+    const model = p.locator(".provider-picker [name=model]");
+    const effort = p.locator(".provider-picker [name=effort]");
+    const speed = p.locator(".provider-picker [name=speed]");
+    const route = p.locator(".provider-route");
+    const usage = p.locator(".provider-usage");
+    assert.deepEqual(catalog.default, {
+      worker: "openai",
+      model: "gpt-6.3-astra",
+      effort: "medium",
+      speed: "standard",
+    });
+    assert.ok(
+      catalog.models.every((m) => !m.live),
+      "Browser tests use simulated providers only",
+    );
     await p.locator(".row").first().click();
     for (const w of [
       320, 360, 390, 500, 768, 790, 791, 850, 1024, 1041, 1280, 1650,
@@ -85,11 +106,46 @@ const assert = require("node:assert/strict");
     await button("Exclude").waitFor();
     assert.match(await p.locator("article pre").innerText(), /Selected memory/);
     await button("Assign").click();
-    await p.locator("#fields select").selectOption("openai|gpt-6.3-astra");
+    for (const m of catalog.models) {
+      await model.selectOption(m.worker + "|" + m.model);
+      assert.deepEqual(
+        await effort
+          .locator("option")
+          .evaluateAll((options) => options.map((o) => o.value)),
+        m.efforts,
+      );
+      assert.deepEqual(
+        await speed
+          .locator("option")
+          .evaluateAll((options) => options.map((o) => o.value)),
+        m.speeds,
+      );
+      assert.equal(await speed.isVisible(), m.speeds.length > 1);
+      assert.equal(await effort.isVisible(), m.efforts.length > 1);
+      if (m.speeds.includes("ultrafast")) {
+        await speed.selectOption("ultrafast");
+        assert.ok(await usage.isVisible());
+      }
+      await viewport(320);
+    }
+    await model.selectOption(local);
+    await model.selectOption(primary);
+    assert.equal(await effort.inputValue(), "medium");
+    assert.equal(await speed.inputValue(), "standard");
+    assert.equal(await usage.count(), 0);
+    await effort.selectOption("high");
+    await speed.selectOption("fast");
+    assert.ok(await usage.isVisible());
+    assert.match(await route.innerText(), /OpenAI · Simulation/);
+    await viewport(390);
     await p.locator("#submit").click();
-    await p.locator(".facts").filter({ hasText: "OpenAI" }).waitFor();
+    await p.locator(".facts").filter({ hasText: "High · Fast" }).waitFor();
     await button("Start worker").click();
+    assert.match(await route.innerText(), /No external call/);
+    assert.ok(await usage.isVisible());
+    const startRequest = p.waitForRequest("**/api/action");
     await button("Start").click();
+    assert.equal((await startRequest).postDataJSON().expectedLive, false);
     await p.waitForFunction(async () =>
       (await (await fetch("/api/board")).json()).some(
         (t) => t.title === "Investigate narrow clock" && t.stage === "Review",
@@ -150,6 +206,10 @@ const assert = require("node:assert/strict");
       await button("Return to Ready").click();
       await p.locator("#fields textarea").fill("Test repair controls");
       await p.locator("#submit").click();
+      await button("Assign").click();
+      await model.selectOption(local);
+      await p.locator("#submit").click();
+      await p.locator(".facts").filter({ hasText: "Strata" }).waitFor();
       await button("Start worker").click();
       const repair = p.locator('#fields input[name="repair"]');
       const edit = p.locator('#fields input[name="edit"]');
@@ -228,7 +288,7 @@ const assert = require("node:assert/strict");
       );
     }
 
-    const sourceLink = p.locator(".source-link");
+    const sourceLink = p.locator('nav a[href="/source.html"]');
     if (process.env.RELAY_TEST_SOURCE) {
       await viewport(1330);
       assert.equal(await sourceLink.getAttribute("href"), "/source.html");
@@ -316,14 +376,26 @@ const assert = require("node:assert/strict");
       await p.locator(".route").first().click();
       await target.waitFor();
       await p.locator("#ask-mobile").click();
+      await viewport(320, 620);
       const question =
         "How does Relay prevent a stopped worker from committing an edit?";
       await p.locator("#question").fill(question);
       const post = p.waitForResponse((res) =>
         res.url().endsWith("/api/source/ask"),
       );
-      await button("Ask Strata").click();
+      await button("Ask OpenAI").waitFor();
+      assert.equal(await model.inputValue(), primary);
+      assert.equal(await effort.inputValue(), "medium");
+      assert.equal(await speed.inputValue(), "standard");
+      assert.match(await route.innerText(), /OpenAI · Simulation/);
+      await button("Ask OpenAI").click();
       const response = await post;
+      assert.deepEqual(response.request().postDataJSON(), {
+        revision: snap.revision,
+        question,
+        ...catalog.default,
+        expectedLive: false,
+      });
       const result = await response.json();
       assert.equal(result.simulated, true);
       assert.equal(result.revision, snap.revision);
@@ -343,6 +415,14 @@ const assert = require("node:assert/strict");
         checked,
         "Retrieved the commit guard, not just the Stop button",
       );
+      const firstPoint = p.locator("#ask-result section p").first();
+      await firstPoint.waitFor();
+      assert.ok(
+        await firstPoint.evaluate(
+          (el) => el.getBoundingClientRect().top < innerHeight,
+        ),
+      );
+      await viewport(390);
       const cite = p.locator(".citation").first();
       const ref = result.sources[result.points[0].refs[0] - 1];
       await cite.click();
@@ -360,6 +440,9 @@ const assert = require("node:assert/strict");
       const focusPost = p.waitForResponse((res) =>
         res.url().endsWith("/api/source/ask"),
       );
+      await model.selectOption(local);
+      assert.ok(await effort.isHidden());
+      assert.ok(await speed.isHidden());
       await button("Ask Strata").click();
       const focused = await (await focusPost).json();
       assert.equal(focused.sources[0].line, ref.first);
@@ -367,6 +450,7 @@ const assert = require("node:assert/strict");
       await viewport(880);
       await viewport(1360);
       await button("Clear").click();
+      assert.equal(await model.inputValue(), local);
       assert.equal(await p.locator(".citation").count(), 0);
       assert.equal(await p.locator("#question").inputValue(), "");
       // This test is itself searchable in a current Relay snapshot.
@@ -395,8 +479,10 @@ const assert = require("node:assert/strict");
 
       await p.locator("#ask-tab").click();
       await p.locator("#question").fill(question);
-      await button("Ask Strata").click();
+      await speed.selectOption("fast");
+      await button("Ask OpenAI").click();
       await create.waitFor();
+      await model.selectOption(local);
       await p.locator("#question").fill("Unsent draft");
       await create.click();
       await viewport(320);
@@ -408,6 +494,10 @@ const assert = require("node:assert/strict");
       await create.click();
       await viewport(320);
       assert.equal(await p.locator("#task-question").textContent(), question);
+      assert.match(
+        await p.locator("#task-provider").textContent(),
+        /Medium · Fast/,
+      );
       assert.ok((await p.locator("#task-refs").innerText()).includes(ref.path));
       const title = "Verify the stopped worker guard";
       await p.locator("#task-title").fill(title);
@@ -416,7 +506,12 @@ const assert = require("node:assert/strict");
         await p.evaluate(async () => await (await fetch("/api/board")).json()),
         before,
       );
+      const taskRequest = p.waitForRequest("**/api/action");
       await button("Create task").click();
+      assert.equal(
+        (await taskRequest).postDataJSON().query.expectedLive,
+        false,
+      );
       const evidence = p.locator(".investigation");
       await evidence.filter({ hasText: question }).waitFor();
       const board = await p.evaluate(
@@ -426,11 +521,22 @@ const assert = require("node:assert/strict");
       const task = board.find((t) => t.title === title);
       assert.equal(task.project, "Relay");
       assert.equal(task.stage, "Ready");
-      assert.equal(task.worker, "strata");
+      assert.equal(task.worker, "openai");
+      assert.equal(task.model, "gpt-6.3-astra");
+      assert.equal(task.effort, "medium");
+      assert.equal(task.speed, "fast");
       assert.equal(task.edit, false);
       assert.equal(new URL(p.url()).hash, "#task/" + task.id + "/activity");
-      assert.equal(await button("Assign").count(), 0);
       assert.equal(seen.filter(([method]) => method === "POST").length, 5);
+      await button("Assign").click();
+      assert.equal(await speed.inputValue(), "fast");
+      await model.selectOption(local);
+      await p.locator("#submit").click();
+      await p.locator(".facts").filter({ hasText: "Strata" }).waitFor();
+      await button("Start worker").click();
+      assert.match(await route.innerText(), /Strata · Simulation/);
+      assert.equal(await p.locator('#fields input[name="edit"]').count(), 0);
+      await button("Cancel").click();
       for (const width of [320, 390, 1280]) await viewport(width);
       await evidence.locator(".citation").filter({ hasText: ref.path }).click();
       await p.locator(".file-bar").filter({ hasText: "Read only" }).waitFor();

@@ -206,7 +206,7 @@ Respond with ONE JSON object, no fences. Use backticks for quoted code. Escape d
     clip(prompt,20000)
 }
 
-test "saved investigations have a separate local read-only review" {
+test "saved investigations have a separate read-only review" {
     let job=Task{project:"Relay",title:"Check the code"}
     let file=Snapshot{path:"a.blood:1-2",text:"fn x()",writable:false}
     let input=Input{task:job.clone(),question:"What?",revision:"abc",snapshots:[file]}
@@ -215,6 +215,10 @@ test "saved investigations have a separate local read-only review" {
     assert !context(input).contains("replace")
     assert act(Input{task:job.clone(),op:"start"}).task.stage=="Working"
     assert !act(Input{task:job.clone(),op:"start",edit:true}).error.is_empty()
-    assert !act(Input{task:job.clone(),op:"assign",worker:"openai",model:"external"}).error.is_empty()
+    let cloud = act(Input{task:job.clone(),op:"assign",worker:"openai",model:"external",effort:"ultra",speed:"fast"}).task
+    assert cloud.effort=="ultra" && cloud.speed=="fast"
+    assert !act(Input{task:cloud.clone(),rev:1,op:"start"}).error.is_empty()
+    assert act(Input{task:cloud.clone(),rev:1,op:"start",confirm:true}).task.stage=="Working"
+    assert !act(Input{task:cloud.clone(),rev:1,op:"start",confirm:true,edit:true}).error.is_empty()
     assert !act(Input{task:job.clone(),op:"memory"}).error.is_empty()
 }

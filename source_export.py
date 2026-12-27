@@ -53,17 +53,18 @@ VIEWER_FILES = [
     "web/source.js",
 ]
 ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
-FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES)
-
-
-def inventory(revision):
-    # Keep the original exports reproducible. A missing file at any other
-    # revision must fail rather than silently falling back to a smaller set.
-    if revision == "b364f1b5503e4dd02e3ef99d22c729d9595108c0":
-        return BASE_FILES
-    if revision == "065871f14d012b95d284e115de2afa9e7e7d2f12":
-        return sorted(BASE_FILES + VIEWER_FILES)
-    return FILES
+PROVIDER_FILES = ["LICENSE", "codex_rpc.py", "test_providers.py", "web/providers.js"]
+PEEK_FILES = [
+    "peek/README.md",
+    "peek/browser_test.cjs",
+    "peek/build.sh",
+    "peek/index.html",
+    "peek/package.blood",
+    "peek/peek.css",
+    "peek/peek.js",
+    "peek/view.blood",
+]
+FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + PEEK_FILES)
 
 
 # Curated paths through the code, checked against the selected commit during export.
@@ -90,8 +91,8 @@ ROUTES = {
         (
             "Model",
             "adapters.py",
-            'if worker != "strata"',
-            "Only local Strata can make a real request in this lab. The other providers return simulated responses.",
+            "def completion(worker, data):",
+            "Relay sends the request to the selected provider only. Unconfigured connections simulate a reply.",
         ),
         (
             "Response",
@@ -210,7 +211,7 @@ def extract(repo, revision, paths):
 
 
 def export(repo, revision):
-    data = extract(repo, revision, inventory(revision))
+    data = extract(repo, revision, FILES)
     files = {f["path"]: f["text"] for f in data["files"]}
     data["routes"] = [
         {

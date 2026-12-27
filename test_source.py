@@ -1,5 +1,8 @@
 """The source viewer has no access to a mutable checkout or to worker dispatch."""
 
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,8 +49,9 @@ class Source(unittest.TestCase):
 
     def test_line_anchors(self):
         for body in ("nothing", "match\nmatch"):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as error:
                 source_export.anchor(body, "match")
+            self.assertNotIn("match", str(error.exception))
         self.assertEqual(source_export.anchor("first\nsecond match", "match"), 2)
 
     def test_view_is_separate(self):
@@ -67,3 +71,93 @@ class Source(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     host.change({"op": "add", "project": "Relay", "text": "Do work"})
                 self.assertEqual(host.read("/api/board"), [])
+
+    def test_inventories(self):
+        latest = source_export.inventory("f" * 40)
+        self.assertEqual(len(latest), 39)
+        self.assertIn("web/source.js", latest)
+        self.assertIn("source_ask.py", latest)
+        self.assertEqual(
+            len(source_export.inventory("b364f1b5503e4dd02e3ef99d22c729d9595108c0")), 30
+        )
+        self.assertEqual(
+            len(source_export.inventory("065871f14d012b95d284e115de2afa9e7e7d2f12")), 36
+        )
+        self.assertNotIn("build/tools.json", latest)
+
+    def test_private_preview(self):
+        before = {
+            "name": "Relay",
+            "revision": "a" * 40,
+            "files": [
+                {"path": "host.py", "text": "private previous"},
+                {"path": "source.blood", "text": "private unchanged"},
+                {"path": "web/source.js", "text": "private removed"},
+            ],
+        }
+        now = {
+            "name": "Relay",
+            "revision": "b" * 40,
+            "files": [
+                {"path": "host.py", "text": "private new"},
+                {"path": "source.blood", "text": "private unchanged"},
+                {"path": "source_ask.py", "text": "private added"},
+            ],
+        }
+        summary = source_export.preview(now, before)
+        self.assertIn(before["revision"], summary)
+        self.assertIn(now["revision"], summary)
+        self.assertNotIn("private", summary)
+        for row in [
+            "changed host.py",
+            "unchanged source.blood",
+            "removed web/source.js",
+            "added source_ask.py",
+        ]:
+            self.assertIn(row, summary.splitlines())
+        with self.assertRaises(ValueError):
+            source_export.preview(now, {"name": "Other"})
+        with self.assertRaises(ValueError):
+            source_export.preview(now, {**before, "revision": 10**39})
+        for path in ["host.py", "private/unlisted.py"]:
+            row = {"path": path, "text": "private"}
+            with self.assertRaises(ValueError):
+                source_export.preview(now, {**before, "files": before["files"] + [row]})
+
+    @unittest.skipUnless(
+        (Path(__file__).parent / ".git").exists(), "Needs a Relay checkout"
+    )
+    def test_dry_run_and_export(self):
+        script = Path(source_export.__file__)
+
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, "-B", script, *args],
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=20,
+            )
+
+        revision = git_project.git(script.parent, "rev-parse", "HEAD").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "source.json"
+            self.assertNotEqual(invoke("HEAD", "--dry-run").returncode, 0)
+            self.assertNotEqual(invoke(revision, bundle, "--dry-run").returncode, 0)
+            dry = invoke(revision, "--dry-run")
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn(revision, dry.stdout)
+            self.assertIn("source_ask.py", dry.stdout.splitlines())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            written = invoke(revision, bundle)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
+            original = bundle.read_bytes()
+            self.assertEqual(json.loads(original)["revision"], revision)
+            dry = invoke(revision, "--dry-run", "--previous", bundle)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("unchanged host.py", dry.stdout.splitlines())
+            self.assertNotIn("def ", dry.stdout)
+            self.assertEqual(list(Path(tmp).iterdir()), [bundle])
+            self.assertNotEqual(invoke(revision, bundle).returncode, 0)
+            self.assertEqual(bundle.read_bytes(), original)

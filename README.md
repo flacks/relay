@@ -33,11 +33,19 @@ To run the optional responsive browser test, make Node, Playwright and Chromium 
 
 The optional **Source map** opens a read-only tab. Choose **Worker run**, **Edit & review** or **Learning** and follow the steps to the original lines. The walkthroughs explain the source code using handpicked examples. Each step has a unique source anchor checked at export time. On a narrow screen use **Browse** for the file list and Git history. Press `/` to search file names and code. Select a line number for a direct link. History lists up to eight relevant commits and opens files at the pinned revision.
 
-The operator exports a full commit ID from this repository. Check the explicit inventory in `source_export.py` before using another commit. Only the listed regular Git blobs and selected history fields are included. Symlinks, missing files, ambiguous anchors and oversized exports stop the export. The bundle is private and must stay out of Git and the Nix store.
+Review the file list in `source_export.py` before exporting a new revision. It includes 39 files covering the board, source viewer and Ask. The original `b364f1b` and viewer-only `065871f` revisions retain their 30-file and 36-file lists. The exporter reads only the listed regular Git blobs and selected history fields. Symlinks, missing files, ambiguous anchors and oversized exports stop the export. Keep the private bundle out of Git and the Nix store.
+
+Resolve the candidate to a full commit ID once. Preview it offline with `--dry-run`. Add `--previous /private/path/to/snapshot.json` to label each path added, changed, removed or unchanged. The preview reports revision IDs, paths and totals without printing source text or writing a bundle.
+
+```sh
+revision=$(git rev-parse 'master^{commit}')
+python3 source_export.py "$revision" --dry-run
+```
+
+After checking the list, export to a new file and test it locally. The exporter never overwrites an existing bundle or activates a revision.
 
 ```sh
 mkdir -p build
-revision=$(git rev-parse 'b364f1b^{commit}')
 python3 source_export.py "$revision" "build/$revision.json"
 RELAY_TEST_SOURCE="$PWD/build/$revision.json" python3 browser_test.py
 ```
@@ -48,7 +56,7 @@ For a systemd service, pass the absolute bundle path with `LoadCredential=relay-
 ./relay source
 ./relay source files
 ./relay source search git_project.pin
-./relay source read host.py 368
+./relay source read context.blood 44
 ./relay source history
 ```
 

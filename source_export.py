@@ -1,16 +1,17 @@
 """Offline export of explicitly selected Relay sources. Never run by the server."""
 
+import argparse
 import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 from git_project import GIT_ENV, git, recent_commits
 
 # Review this inventory before exporting another commit. No globs or filesystem walks.
-FILES = [
+LIMIT = 768 * 1024
+BASE_FILES = [
     "AGENTS.md",
     "README.md",
     "adapters.py",
@@ -42,6 +43,28 @@ FILES = [
     "web/style.css",
     "web/theme.js",
 ]
+
+VIEWER_FILES = [
+    "source.blood",
+    "source_export.py",
+    "test_source.py",
+    "web/source.css",
+    "web/source.html",
+    "web/source.js",
+]
+ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
+FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES)
+
+
+def inventory(revision):
+    # Keep the original exports reproducible. A missing file at any other
+    # revision must fail rather than silently falling back to a smaller set.
+    if revision == "b364f1b5503e4dd02e3ef99d22c729d9595108c0":
+        return BASE_FILES
+    if revision == "065871f14d012b95d284e115de2afa9e7e7d2f12":
+        return sorted(BASE_FILES + VIEWER_FILES)
+    return FILES
+
 
 # Curated paths through the code, checked against the selected commit during export.
 ROUTES = {
@@ -144,10 +167,10 @@ ROUTES = {
 }
 
 
-def anchor(text, snippet):
+def anchor(text, snippet, location="walkthrough"):
     hits = [i for i, line in enumerate(text.splitlines(), 1) if snippet in line]
     if len(hits) != 1:
-        raise ValueError("Missing or ambiguous source anchor: " + snippet)
+        raise ValueError("Missing or ambiguous source anchor in " + location)
     return hits[0]
 
 
@@ -187,7 +210,7 @@ def extract(repo, revision, paths):
 
 
 def export(repo, revision):
-    data = extract(repo, revision, FILES)
+    data = extract(repo, revision, inventory(revision))
     files = {f["path"]: f["text"] for f in data["files"]}
     data["routes"] = [
         {
@@ -196,7 +219,7 @@ def export(repo, revision):
                 {
                     "name": label,
                     "path": path,
-                    "line": anchor(files[path], needle),
+                    "line": anchor(files[path], needle, f"{path} ({name}, {label})"),
                     "note": note,
                 }
                 for label, path, needle, note in steps
@@ -207,14 +230,88 @@ def export(repo, revision):
     return data
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: python3 source_export.py FULL_COMMIT NEW_BUNDLE")
-    data = export(Path(__file__).resolve().parent, sys.argv[1])
+def preview(data, previous=None):
+    """Only report source paths from the reviewed inventory, never source text."""
+    new = {f["path"]: f["text"] for f in data["files"]}
+    if previous is None:
+        return "\n".join(sorted(new))
+    if (
+        not isinstance(previous, dict)
+        or previous.get("name") != "Relay"
+        or not isinstance(previous.get("revision"), str)
+        or not re.fullmatch("[0-9a-f]{40}", previous["revision"])
+        or not isinstance(previous.get("files"), list)
+        or not previous["files"]
+    ):
+        raise ValueError("Invalid previous Relay bundle.")
+    old = {}
+    for row in previous["files"]:
+        if (
+            not isinstance(row, dict)
+            or row.get("path") not in FILES
+            or row["path"] in old
+            or not isinstance(row.get("text"), str)
+        ):
+            raise ValueError("Invalid previous file inventory.")
+        old[row["path"]] = row["text"]
+    result = ["Previous " + previous["revision"], "Candidate " + data["revision"]]
+    for name in sorted(old.keys() | new.keys()):
+        if name not in old:
+            status = "added"
+        elif name not in new:
+            status = "removed"
+        elif old[name] != new[name]:
+            status = "changed"
+        else:
+            status = "unchanged"
+        result.append(status + " " + name)
+    return "\n".join(result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("revision", metavar="FULL_COMMIT")
+    parser.add_argument("output", nargs="?", type=Path, metavar="NEW_BUNDLE")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate the snapshot and list paths without writing a bundle.",
+    )
+    parser.add_argument(
+        "--previous",
+        type=Path,
+        help="Compare file contents privately and report path status during a dry run.",
+    )
+    args = parser.parse_args()
+    if args.dry_run == bool(args.output):
+        parser.error("Choose a new bundle path or --dry-run.")
+    if args.previous and not args.dry_run:
+        parser.error("--previous requires --dry-run.")
+    data = export(Path(__file__).resolve().parent, args.revision)
     blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-    if len(blob) > 768 * 1024:
-        raise SystemExit("Snapshot exceeds the lab size limit.")
-    with Path(sys.argv[2]).open("xb") as dest:
-        os.fchmod(dest.fileno(), 0o600)
-        dest.write(blob)
+    if len(blob) > LIMIT:
+        raise ValueError("Snapshot exceeds the lab size limit.")
+    if args.dry_run:
+        previous = None
+        if args.previous:
+            with args.previous.open("rb") as src:
+                raw = src.read(LIMIT + 1)
+            if len(raw) > LIMIT:
+                raise ValueError("Previous snapshot exceeds the lab size limit.")
+            previous = json.loads(raw)
+            if previous is None:
+                raise ValueError("Invalid previous Relay bundle.")
+        print(preview(data, previous))
+    else:
+        with args.output.open("xb") as dest:
+            os.fchmod(dest.fileno(), 0o600)
+            dest.write(blob)
     print(data["revision"], len(data["files"]), "files,", len(blob), "bytes")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from None

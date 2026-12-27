@@ -75,7 +75,7 @@ function render(rows, total, query) {
         query && snippet && snippet !== "---" ? snippet : skill.description,
       ),
     );
-    b.onclick = () => openFile(skill, path, line);
+    b.onclick = () => openFile(skill, path, { line });
     hits.append(b);
   }
   $("#status").textContent = !total
@@ -182,9 +182,10 @@ function display(text, skill, line, last = line) {
   $("#content .match")?.scrollIntoView({ block: "center" });
 }
 
-async function openFile(skill, path, line, last) {
+async function openFile(skill, path, { line, last, lesson } = {}) {
   if (!valid(skill, path)) return;
-  const ticket = ++readId;
+  const ticket = ++readId,
+    searchTicket = searchId;
   selected = { id: skill.id, path };
   $("#file-actions").hidden = true;
   document.body.classList.add("reading");
@@ -210,14 +211,41 @@ async function openFile(skill, path, line, last) {
   message.classList.remove("saved");
   message.textContent = "Opening…";
   try {
-    const data = await request("/read", { id: skill.id, path });
+    const [data, proposal] = await Promise.all([
+      request("/read", { id: skill.id, path }),
+      lesson && request("/lesson", { ...lesson, id: skill.id }),
+    ]);
     if (ticket !== readId) return;
     if (data.id !== skill.id || data.path !== path)
       throw Error("File changed. Reload to retry.");
+    if (lesson) {
+      // A delayed draft must never pull the user away from a new search.
+      if (
+        searchTicket !== searchId ||
+        !document.body.classList.contains("reading")
+      ) {
+        message.textContent = "Draft canceled. Reopen it from Learning.";
+        return;
+      }
+      if (
+        proposal.id !== skill.id ||
+        proposal.accepted !== lesson.accepted ||
+        !Number.isSafeInteger(proposal.line) ||
+        !proposal.text.split("\n")[proposal.line - 1]?.startsWith("- ") ||
+        frontMatter(proposal.text) !== frontMatter(data.text)
+      )
+        throw Error("Draft changed. Choose a skill again in Learning.");
+    }
     message.textContent = "";
     original = data.text;
     $("#file-actions").hidden = !editable;
     display(data.text, skill, line, last);
+    if (lesson)
+      edit(proposal.text, null, {
+        source: lesson,
+        project: proposal.project,
+        line: proposal.line,
+      });
   } catch (e) {
     if (ticket === readId) message.textContent = e.message;
   }
@@ -275,6 +303,24 @@ function updateCatalog(data) {
 request()
   .then((data) => {
     updateCatalog(data);
+    if (location.hash.startsWith("#lesson/")) {
+      const match =
+        /^#lesson\/([1-9]\d*)\/(\d+)\/([1-9]\d*)\/([0-9a-f]{40})\/([^/]+\/[^/]+)$/.exec(
+          location.hash,
+        );
+      if (!match || !match.slice(1, 4).map(Number).every(Number.isSafeInteger))
+        throw Error("Invalid draft. Choose a skill again in Learning.");
+      const [, lesson, rev, accepted, saved, id] = match;
+      if (!editable || saved !== revision || !catalog.has(id))
+        throw Error("Library changed. Choose a skill again in Learning.");
+      return openFile(catalog.get(id), "SKILL.md", {
+        lesson: {
+          lesson: Number(lesson),
+          rev: Number(rev),
+          accepted: Number(accepted),
+        },
+      });
+    }
     const link = /^#guide\/([0-9a-f]{40})\/([^/]+\/[^/]+)\/(\d+)-(\d+)$/.exec(
       location.hash,
     );
@@ -285,7 +331,10 @@ request()
         "Library changed. See the saved excerpt in the task.";
       return;
     }
-    return openFile(catalog.get(id), "SKILL.md", Number(first), Number(last));
+    return openFile(catalog.get(id), "SKILL.md", {
+      line: Number(first),
+      last: Number(last),
+    });
   })
   .catch((e) => {
     $("#status").textContent = e.message;
@@ -297,7 +346,7 @@ const editor = $("#editor"),
   diff = $("#diff"),
   versions = $("#versions"),
   statusLine = $("#edit-status");
-let editable, original, mode, busy, token;
+let editable, original, mode, busy, token, lessonDraft;
 
 function frontMatter(text) {
   if (selected.path !== "SKILL.md") return "";
@@ -327,8 +376,12 @@ function showMode(next) {
   mode = next;
   const [title, hint, buttons] = {
     edit: [
-      "Edit Markdown",
-      frontMatter(original) ? "Edit the body below the metadata block." : "",
+      lessonDraft ? "Draft from Learning" : "Edit Markdown",
+      lessonDraft
+        ? `${lessonDraft.project} · ${count(lessonDraft.source.accepted, "approved review")}. Check that the rule applies beyond this project and remove private details.`
+        : frontMatter(original)
+          ? "Edit the body below the metadata block."
+          : "",
       ["cancel-edit", "preview"],
     ],
     review: [
@@ -370,6 +423,7 @@ function closeEdit() {
   diff.replaceChildren();
   versions.replaceChildren();
   token = null;
+  lessonDraft = null;
 }
 function cancelEdit() {
   if (busy) return;
@@ -407,12 +461,25 @@ async function perform(label, action) {
   }
 }
 
-function edit(text, commit) {
+function edit(text, commit, proposal) {
+  lessonDraft = proposal;
   const meta = frontMatter(original);
   draft.value = meta + text.slice(frontMatter(text).length);
   showMode("edit");
   if (commit) $("#edit-title").textContent = "Restore " + commit.slice(0, 9);
-  draft.setSelectionRange(meta.length, meta.length);
+  if (proposal) {
+    // Measure the wrapped prefix in the actual editor, including on narrow screens.
+    const value = draft.value;
+    const lines = value.split("\n");
+    const i = proposal.line - 1;
+    const start = i ? lines.slice(0, i).join("\n").length + 1 : 0;
+    draft.value = value.slice(0, start);
+    const top = draft.scrollHeight;
+    draft.value = value;
+    draft.setSelectionRange(start, start + lines[i].length);
+    draft.scrollTop =
+      top > draft.clientHeight ? top - draft.clientHeight / 3 : 0;
+  } else draft.setSelectionRange(meta.length, meta.length);
 }
 $("#edit").onclick = () => edit(original);
 $("#history").onclick = () => {
@@ -445,9 +512,12 @@ $("#history").onclick = () => {
   });
 };
 
+function changeRequest() {
+  return { ...selected, text: draft.value, lesson: lessonDraft?.source };
+}
 $("#preview").onclick = () =>
   perform("Preparing diff…", async () => {
-    const data = await request("/preview", { ...selected, text: draft.value });
+    const data = await request("/preview", changeRequest());
     token = data.token;
     // Group adjacent lines so a large deletion stays one selectable block.
     const lines = data.diff.split("\n");
@@ -470,7 +540,7 @@ $("#preview").onclick = () =>
 $("#commit").onclick = () =>
   perform("Committing…", async () => {
     const text = draft.value;
-    const data = await request("/commit", { ...selected, text, token });
+    const data = await request("/commit", { ...changeRequest(), token });
     closeEdit();
     updateCatalog(data);
     original = text;

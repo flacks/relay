@@ -1220,11 +1220,48 @@ def milestone(project, mid=None):
         return project_plan.summary(c, project, mid)
 
 
+def lesson_guides(data, draft=False):
+    extra = {"revision", "id"} if draft else {"query"}
+    if not LIBRARY_EDITOR:
+        raise ValueError("No skill editor available.")
+    if not isinstance(data, dict) or set(data) != {"lesson", "rev", "accepted"} | extra:
+        raise ValueError("Choose a reviewed lesson and a skill.")
+    with transaction() as c:
+        lesson = learning.verified(c, {k: v for k, v in data.items() if k not in extra})
+    refresh_library()
+    current = LIBRARY
+    if not draft:
+        return guides.destinations(current, lesson, data["query"], engine)
+    target = current.read(data["revision"], data["id"])
+    proposal = engine("lesson-draft", rule=lesson["text"], body=target["text"])
+    if proposal["included"]:
+        raise ValueError("This guide already contains that rule.")
+    if len(proposal["text"].encode()) > library.MAX_DOC or library.CONTROL.search(
+        proposal["text"]
+    ):
+        raise ValueError(
+            "This draft exceeds the guide limit or contains control characters."
+        )
+    return {
+        **target,
+        "project": lesson["project"],
+        "accepted": lesson["accepted"],
+        "text": proposal["text"],
+        "line": proposal["line"],
+    }
+
+
 def edit_library(path, data):
     global LIBRARY
     if not LIBRARY_EDITOR or not isinstance(data, dict):
         raise ValueError("No skill editor available.")
     action = path.rsplit("/", 1)[1]
+    data = dict(data)
+    ref = data.pop("lesson", None)
+    if ref is not None and (
+        action not in ("preview", "commit") or data.get("path") != "SKILL.md"
+    ):
+        raise ValueError("Choose a skill guide for this lesson.")
     with LIBRARY_LOCK:
         # In addition to the helper's content check, require a real preview
         # in this process. The board keeps no draft or diff in its database.
@@ -1232,13 +1269,23 @@ def edit_library(path, data):
             proof = data.get("token")
             if not isinstance(proof, str) or proof not in LIBRARY_REVIEWS:
                 raise ValueError("Review this change again before committing.")
-            data = {**data, "token": LIBRARY_REVIEWS.pop(proof)}
-        result = LIBRARY_EDITOR(action, data)
+            token, reviewed = LIBRARY_REVIEWS.pop(proof)
+            if reviewed != ref:
+                raise ValueError("Review the change with its original lesson.")
+            data["token"] = token
+        if ref is None:
+            result = LIBRARY_EDITOR(action, data)
+        else:
+            # Keep the evidence stable through the helper's Git transaction.
+            # Nothing about the task or project is sent to the helper.
+            with transaction(write=action == "commit") as c:
+                learning.verified(c, ref)
+                result = LIBRARY_EDITOR(action, data)
         if action == "preview":
             if len(LIBRARY_REVIEWS) >= 32:
                 LIBRARY_REVIEWS.pop(next(iter(LIBRARY_REVIEWS)))
             proof = secrets.token_urlsafe()
-            LIBRARY_REVIEWS[proof] = result["token"]
+            LIBRARY_REVIEWS[proof] = result["token"], ref
             return {**result, "token": proof}
         if action == "commit":
             LIBRARY = library.Library(result)
@@ -1259,6 +1306,8 @@ def refresh_library():
 
 
 def library_request(path, data=None):
+    if path == "/api/library/lesson":
+        return lesson_guides(data, draft=True)
     if path in EDIT_ROUTES:
         return edit_library(path, data)
     if LIBRARY_EDITOR and path in ("/api/library", "/api/cli"):
@@ -1349,6 +1398,7 @@ def read(path, before=2**63 - 1):
                 "library": {
                     "revision": LIBRARY.revision,
                     "count": len(LIBRARY.catalog["skills"]),
+                    **({"editable": True} if LIBRARY_EDITOR else {}),
                 }
                 if LIBRARY
                 else ({"count": "…"} if LIBRARY_EDITOR else None),
@@ -1455,6 +1505,8 @@ class Browser(BaseHTTPRequestHandler):
                             "/api/action",
                             "/api/cli",
                             "/api/history",
+                            "/api/library/lesson",
+                            "/api/lesson-guides",
                             "/api/library/search",
                             "/api/library/read",
                             "/api/reviews",
@@ -1478,6 +1530,8 @@ class Browser(BaseHTTPRequestHandler):
                     result = library_request(path, data)
                 elif path == "/api/source/ask":
                     result = ask_source(data)
+                elif path == "/api/lesson-guides":
+                    result = lesson_guides(data)
                 elif path == "/api/guides":
                     if not isinstance(data, dict) or set(data) != {
                         "id",

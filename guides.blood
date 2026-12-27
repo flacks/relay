@@ -15,7 +15,7 @@ struct GuideSearch { signals: Vec<Signal>, rows: Vec<GuideMeta>, manual: bool = 
 struct GuideMatch { tier: u64 = 0, reasons: Vec<str> = [], hits: Vec<str> = [] }
 
 fn topic(word: str) -> bool {
-    let weak=" a about add an and api app application apps based build can change changes check checking cli code common configure create custom decision decisions default desktop develop development edit editor example file files fix for from frontend go gui has how improve input install into json lib linux local loop main make manage management md mobile module need new nix nixos on or other program project readme ready release review run service setup should software source src support system task test testing the this through to tools update use using verify web when with work workflow working write writing your "
+    let weak=" a about add an and api app application apps are as at based be before build but by can change changes check checking cli code common configure create custom decision decisions default desktop develop development edit editor example file files fix for from frontend go gui has how improve input in install into is it its json lib linux local loop main make manage management md mobile module need new nix nixos on or other program project readme ready release review run service setup should software source src support system task test testing the this through to tools update use using verify web when will with work workflow working write writing your "
     word.len()>=2 && !weak.contains(" $word ")
 }
 
@@ -28,6 +28,8 @@ fn select_guide(signals: Vec<Signal>, row: GuideMeta, manual: bool) -> GuideMatc
     for signal in signals {
         let found=Vec.new<str>()
         for term in signal.words {
+            // A generic project suffix is not evidence for a particular skill.
+            if signal.label=="Project" && (term=="code" || term=="docs") {continue}
             let named=row.name.contains(term)
             if !named && !row.description.contains(term) {continue}
             if named && !names.contains(term) {names.push(term.clone())}
@@ -105,4 +107,16 @@ test "ordinary review language cannot name a specialty" {
     let title: Vec<Signal>=[Signal{label:"Task",words:["review","change","decision"]}]
     assert select_guide(title,change,false).tier==0
     assert select_guide(title,decision,false).tier==0
+}
+
+test "incidental words in lessons and review titles do not select a specialty" {
+    let signals: Vec<Signal>=[
+        Signal{label:"Project",words:["sample","code"]},
+        Signal{label:"Rule",words:["resolve","exact","paths","before","matching"],supporting:true},
+        Signal{label:"Review",words:["show","its","result"]}
+    ]
+    let unrelated=GuideMeta{name:["requesting","code","review"],description:["before","its"],distinct:["requesting"]}
+    assert select_guide(signals,unrelated,false).tier==0
+    let other=GuideMeta{name:["exact","index","code","review"],description:[],distinct:["exact"]}
+    assert select_guide(signals,other,false).tier==0
 }

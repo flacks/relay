@@ -129,15 +129,15 @@ def check_change(c, engine, row, action, text):
         )
 
 
-def skills(c, project=None):
+def skills(c, project=None, *, lesson=None):
     rows = c.execute(
         """SELECT l.*, k.id active_rule, t.data origin,
         (SELECT count(*) FROM lesson_sources s WHERE s.rule=k.id AND s.accepted IS NOT NULL) accepted
         FROM lessons l LEFT JOIN lesson_keys k ON k.lesson=l.id AND k.current=1
         LEFT JOIN tasks t ON t.id=l.task
-        WHERE l.state!='Dismissed' AND (? IS NULL OR l.project=?)
+        WHERE l.state!='Dismissed' AND (? IS NULL OR l.project=?) AND (? IS NULL OR l.id=?)
         ORDER BY (l.state='Suggested' AND accepted>=2) DESC, (l.state='Suggested') DESC, l.id DESC""",
-        (project, project),
+        (project, project, lesson, lesson),
     )
     result = []
     for row in rows:
@@ -163,3 +163,23 @@ def skills(c, project=None):
             }
         )
     return result
+
+
+def verified(c, ref):
+    # Accepting another review can change the evidence without bumping the
+    # lesson revision. Bind both values to each step of a library edit.
+    if (
+        not isinstance(ref, dict)
+        or set(ref) != {"lesson", "rev", "accepted"}
+        or any(type(n) is not int or not 0 <= n < 2**63 for n in ref.values())
+        or not ref["accepted"]
+    ):
+        raise ValueError("Choose a lesson backed by an accepted review.")
+    rows = skills(c, lesson=ref["lesson"])
+    if (
+        not rows
+        or rows[0]["rev"] != ref["rev"]
+        or rows[0]["accepted"] != ref["accepted"]
+    ):
+        raise ValueError("The rule or its evidence changed. Reopen Learning.")
+    return rows[0]

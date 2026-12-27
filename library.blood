@@ -125,3 +125,104 @@ test "skill history lists the newest revision first" {
     let data=r#"{"revision":"abc","versions":[{"date":"2025-04-09","commit":"new"},{"date":"2025-03-02","commit":"old"}]}"#
     assert library_cli(["library","history","tests/clock"],data)=="2025-04-09  new\n2025-03-02  old\n"
 }
+
+// Build an editable draft from one reviewed rule. Project names, reports,
+// and supporting review titles are deliberately absent from this input.
+@derive(std.Json)
+struct LessonInput { body: str, rule: str, check_only: bool = false }
+@derive(std.Json)
+struct LessonDraft { included: bool = false, text: str = "", line: u64 = 0, error: str = "" }
+
+test "lesson drafts preserve Markdown and reuse the existing section" {
+    let input=LessonInput{body:"# Editing 🎵\n",rule:"Use a fixed clock."}
+    let first=lesson_draft(input)
+    assert first.line==5
+    assert first.text=="# Editing 🎵\n\n## Lessons from reviews\n\n- Use a fixed clock.\n"
+    let second=lesson_draft(LessonInput{body:"${first.text}\n## Related\n",rule:"Check\nthe date."})
+    assert second.line==5
+    assert second.text=="# Editing 🎵\n\n## Lessons from reviews\n\n- Check the date.\n- Use a fixed clock.\n\n## Related\n"
+    assert lesson_draft(LessonInput{body:second.text.clone(),rule:"use fixed clock!"}).included
+    assert !lesson_draft(LessonInput{body:second.text,rule:"Do not use a fixed clock."}).included
+}
+
+test "lesson drafts ignore example code and metadata when checking for duplicates" {
+    let body="---\nname: test\n  Use a fixed clock.\n---\n# Test\n````md\n```\n## Lessons from reviews\n- Use a fixed clock.\n````"
+    let draft=lesson_draft(LessonInput{body:body.clone(),rule:"Use a fixed clock."})
+    assert draft.text=="$body\n\n## Lessons from reviews\n\n- Use a fixed clock.\n"
+    assert draft.line==14
+    assert !lesson_draft(LessonInput{body:"~~~\n",rule:"Test."}).error.is_empty()
+    assert !lesson_draft(LessonInput{body:"---\n",rule:"Test."}).error.is_empty()
+    assert lesson_draft(LessonInput{body:"# Test\nUse `a  b`.",rule:"Use `a  b`."}).included
+    assert !lesson_draft(LessonInput{body:"# Test\nUse `a  b`.",rule:"Use `a b`."}).included
+}
+
+fn lesson_draft(input: LessonInput) -> LessonDraft {
+    let heading="## Lessons from reviews"
+    let rule=input.rule.trim().replace("\r\n"," ").replace("\n"," ")
+    if rule.is_empty() || rule.len()>1200 {return LessonDraft{error:"Choose a short lesson."}}
+    let key=rule_key(rule)
+    let offset:u64=0
+    let insert:u64=0
+    let at:u64=0
+    let marker:u8=0
+    let width:u64=0
+    let metadata=false
+    let lines=input.body.lines()
+    for i in 0..lines.len() {
+        let raw=lines[i]
+        let line=raw.trim()
+        offset=std.num.min(offset+raw.len()+1,input.body.len())
+        if i==0 && line=="---" {metadata=true;continue}
+        if metadata {
+            if line=="---" {metadata=false}
+            continue
+        }
+        if raw.starts_with("    ") || raw.starts_with("\t") || line.starts_with(">") {continue}
+        if width>0 {
+            let count=fence_width(line,marker)
+            if count>=width && count==line.len() {width=0}
+            continue
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            marker=line.byte(0)
+            width=fence_width(line,marker)
+            continue
+        }
+        if line==heading && insert==0 {
+            insert=offset
+            at=i+2
+            continue
+        }
+        if line.is_empty() || line.starts_with("#") || line.len()>2400 {continue}
+        if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+            line=line[2..line.len()].clone()
+        }
+        if rule_key(line)==key {return LessonDraft{included:true}}
+    }
+    if input.check_only {return LessonDraft{}}
+    if metadata || width>0 {
+        return LessonDraft{error:"Close the metadata or code block in this guide first."}
+    }
+    let bullet="- $rule\n"
+    if insert>0 {
+        let before=input.body[0..insert].clone()
+        let after=input.body[insert..input.body.len()].clone()
+        if !before.ends_with("\n") {before.push("\n")}
+        if after.starts_with("\n") {before.push("\n");after=after[1..after.len()].clone();at+=1}
+        if !after.is_empty() && !after.starts_with("\n") && !after.starts_with("- ") {bullet.push("\n")}
+        return LessonDraft{text:"$before$bullet$after",line:at}
+    }
+    let text=input.body.clone()
+    if !text.is_empty() && !text.ends_with("\n") {text.push("\n")}
+    if !text.is_empty() && !text.ends_with("\n\n") {text.push("\n")}
+    let number=text.lines().len()+3
+    text.push("$heading\n\n$bullet")
+    LessonDraft{text,line:number}
+}
+
+test "indented examples and introductory prose stay separate from a new lesson" {
+    let body="# Guide\n\n    ~~~\n\n## Lessons from reviews\n\nKeep examples small.\n"
+    let draft=lesson_draft(LessonInput{body,rule:"Pin the version."})
+    assert draft.line==7
+    assert draft.text=="# Guide\n\n    ~~~\n\n## Lessons from reviews\n\n- Pin the version.\n\nKeep examples small.\n"
+}

@@ -12,6 +12,7 @@ import host
 import library_git
 from git_project import git
 from test_git_review import replay
+from test_retrieval import action, view
 
 os.environ["RELAY_STRATA"] = "mock"
 for key in ("RELAY_CODEX_SOCKET", "RELAY_SUBQ_URL"):
@@ -86,6 +87,15 @@ with tempfile.TemporaryDirectory() as tmp:
         test = ["node", host.ROOT / "browser_test.cjs", str(server.server_port)]
         subprocess.run(test, check=True, timeout=60)
 
+        # The first browser run accepted the original Cadence review.
+        repeat = host.change(
+            {"op": "add", "project": "Cadence", "text": "Check clock units"}
+        )
+        replay(repeat["id"])
+        reviewed = view(repeat)["task"]
+        action(reviewed, "accept", oid=reviewed["commit"])
+        lessons = host.read("/api/settings")["skills"]
+
         repo = Path(tmp) / "skills"
         repo.mkdir()
         git(repo, "init", "-b", "main", "--object-format=sha1")
@@ -111,9 +121,17 @@ with tempfile.TemporaryDirectory() as tmp:
             host, LIBRARY=library, LIBRARY_EDITOR=editor, LIBRARY_REVIEWS={}
         ):
             subprocess.run([*test, library.revision], check=True, timeout=30)
-        assert git(repo, "rev-parse", "HEAD~2").strip() == library.revision
-        assert "Check leap years." in git(repo, "show", "HEAD~:testing/clock/SKILL.md")
-        assert not git(repo, "diff", library.revision)
+        assert git(repo, "rev-parse", "HEAD~3").strip() == library.revision
+        assert "Check leap years." in git(repo, "show", "HEAD~2:testing/clock/SKILL.md")
+        assert not git(repo, "diff", library.revision, "HEAD~")
+        assert git(repo, "diff", "--name-only", "HEAD~", "HEAD").strip() == (
+            "testing/clock/SKILL.md"
+        )
+        assert guide.read_text().strip() == (
+            original.rstrip()
+            + "\n\n## Lessons from reviews\n\n- Check the units before changing a preset."
+        )
+        assert host.read("/api/settings")["skills"] == lessons
         assert not git(repo, "status", "--porcelain")
     finally:
         server.shutdown()

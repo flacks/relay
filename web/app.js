@@ -225,6 +225,56 @@ function skillEvidence(s) {
   );
 }
 
+function bindLessonGuides(s, picker) {
+  const input = picker.querySelector("input");
+  const status = picker.querySelector('[role="status"]');
+  const results = $("#lesson-results");
+  let request = 0;
+  async function search() {
+    const tick = ++request;
+    const query = input.value.trim();
+    results.replaceChildren();
+    status.textContent = "Matching skills locally…";
+    try {
+      const { revision, rows } = await api("lesson-guides", {
+        lesson: s.id,
+        rev: s.rev,
+        accepted: s.accepted,
+        query,
+      });
+      if (tick !== request || !picker.isConnected) return;
+      status.textContent = rows.length
+        ? query
+          ? "Matching skills"
+          : "Suggested for this rule"
+        : query
+          ? "No matching skills."
+          : "No suggestions. Try a skill name or topic.";
+      results.innerHTML = rows
+        .map(({ id, reasons, included }) => {
+          const path = [s.id, s.rev, s.accepted, revision, id].join("/");
+          const action = included
+            ? "<small>Already included</small>"
+            : `<a class="open-source" href="/library/#lesson/${esc(path)}" target="_blank" rel="noopener" title="Open a draft in a new tab">Draft edit</a>`;
+          return `<div class="review-tools"><div><strong>${esc(id)}</strong><small>${esc(reasons.join(" · "))}</small></div>${action}</div>`;
+        })
+        .join("");
+    } catch (e) {
+      if (tick === request) status.textContent = e.message;
+    }
+  }
+  picker.ontoggle = () => {
+    if (picker.open) search();
+  };
+  picker.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    search();
+  };
+  input.oninput = () => {
+    if (!input.value) search();
+  };
+}
+
 function learning() {
   const s = cfg.skills.find((s) => s.id === item?.skill);
   const enabled = s?.state === "Enabled";
@@ -239,15 +289,28 @@ function learning() {
  <label>Rule<textarea id="rule" rows="4" aria-describedby="rule-size rule-hint"></textarea></label>
  <div class="review-tools"><small id="rule-size"></small><strong id="rule-hint" role="status"></strong></div>
  <div class="buttons">${s.state === "Suggested" ? btn("dismiss", "Dismiss") : ""}${btn("save", "Save edit")}${enabled ? btn("disable", "Disable") : btn("enable", "Enable skill", "primary")}</div>
+ ${
+   s.accepted >= 1 && cfg.library?.editable
+     ? `<details id="lesson-guides" class="guide">
+ <summary><strong>Update library</strong></summary>
+ <small>Draft this rule in an existing skill. You can edit it and review the diff before committing locally.</small>
+ <form><input type="search" aria-label="Find a skill or topic" placeholder="Skill or topic" maxlength="120" autocomplete="off"><button>Find skill</button></form>
+ <div role="status"></div><div id="lesson-results"></div>
+ </details>`
+     : ""
+ }
  ${skillEvidence(s)}
  ${enabled ? `<h3>Shared memory</h3><p>Preview only. Nothing is written to shared memory.</p>${btn("memory", "Preview memory-mcp")}<pre id="memory"></pre>` : ""}`
       : "<p>After a review, propose a rule from the task. Enabled rules are included in future work for the same project.</p>") +
     "</article>";
   if (!s) return;
   const input = $("#rule");
+  const picker = $("#lesson-guides");
+  if (picker) bindLessonGuides(s, picker);
   input.defaultValue = s.text.replace(/\r\n?/g, "\n");
   function validate() {
     const changed = input.value !== input.defaultValue;
+    if (picker) picker.hidden = changed;
     const bytes = new TextEncoder().encode(input.value.trim()).length;
     const limit = s.limit ?? 1200;
     $("#rule-size").textContent = `${bytes}/${limit} bytes`;

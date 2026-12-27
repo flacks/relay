@@ -241,3 +241,111 @@ class Learning(unittest.TestCase):
         self.assertEqual(edited["evidence"], [])
         action(edited, "skill", action="save", text=VARIANT)
         self.assertEqual(skills()[0]["accepted"], 2)
+
+    def library_fixture(self):
+        library = host.library.Library(
+            {
+                "revision": "a" * 40,
+                "files": [
+                    {"path": "testing/clock/SKILL.md", "text": "# Clock\n"},
+                    {
+                        "path": "testing/other/SKILL.md",
+                        "text": "# Calendar\n- use fixed clock!\n",
+                    },
+                ],
+            }
+        )
+
+        def editor(action, data):
+            if action == "head":
+                return {"revision": library.revision}
+            if action == "preview":
+                self.assertNotIn("lesson", data)
+                return {"token": "reviewed"}
+            raise AssertionError(action)
+
+        self.enterContext(
+            patch.multiple(
+                host, LIBRARY=library, LIBRARY_EDITOR=editor, LIBRARY_REVIEWS={}
+            )
+        )
+        return {"lesson": 1, "rev": 0, "accepted": 1}, {
+            "revision": library.revision,
+            "id": "testing/clock",
+        }
+
+    def test_only_approved_reviews_can_supply_a_library_draft(self):
+        ref, target = self.library_fixture()
+        review = self.finish(self.new("Private review title"))
+
+        def draft(**overrides):
+            return host.library_request(
+                "/api/library/lesson", {**target, **ref, **overrides}
+            )
+
+        with self.assertRaises(ValueError):
+            draft()
+        action(review, "accept")
+        before = skills()
+        found = host.lesson_guides({**ref, "query": ""})
+        self.assertEqual([row["id"] for row in found["rows"]], ["testing/clock"])
+        self.assertTrue(found["rows"][0]["reasons"])
+        self.assertEqual(found["revision"], target["revision"])
+        proposal = draft()
+        self.assertEqual(
+            proposal["text"],
+            "# Clock\n\n## Lessons from reviews\n\n- Use a fixed clock.\n",
+        )
+        self.assertEqual(proposal["line"], 5)
+        self.assertNotIn("Private", str(proposal))
+        self.assertEqual(before, skills())
+        for changes in (
+            {"lesson": True},
+            {"accepted": False},
+            {"accepted": 0},
+            {"rev": 1},
+            {"revision": "b" * 40},
+            {"text": "Other"},
+            {"id": "testing/other"},
+        ):
+            with self.assertRaises(ValueError):
+                draft(**changes)
+        found = host.lesson_guides({**ref, "query": "testing/other"})
+        self.assertTrue(found["rows"][0]["included"])
+        with patch.object(host, "LIBRARY_EDITOR", None), self.assertRaises(ValueError):
+            draft()
+        action(before[0], "skill", action="save", text=OTHER)
+        with self.assertRaises(ValueError):
+            draft(rev=1)
+        with self.assertRaises(ValueError):
+            host.lesson_guides({**ref, "query": ""})
+
+    def test_reviewed_library_edit_is_bound_to_current_evidence(self):
+        ref, target = self.library_fixture()
+        action(self.finish(self.new("First")), "accept")
+        data = {**target, "lesson": ref, "path": "SKILL.md", "text": "Edited by hand."}
+
+        def preview(**overrides):
+            return host.library_request("/api/library/preview", {**data, **overrides})[
+                "token"
+            ]
+
+        with self.assertRaises(ValueError):
+            preview(path="references/clock.md")
+        token = preview()
+        with self.assertRaises(ValueError):
+            host.library_request(
+                "/api/library/commit",
+                {**target, "text": data["text"], "path": "SKILL.md", "token": token},
+            )
+        token = preview()
+        action(self.finish(self.new("Second"), VARIANT), "accept")
+        with self.assertRaises(ValueError):
+            host.library_request("/api/library/commit", {**data, "token": token})
+        with self.assertRaises(ValueError):
+            preview()
+        latest = {**ref, "accepted": 2}
+        self.assertTrue(preview(lesson=latest))
+        action(skills()[0], "skill", action="dismiss")
+        with self.assertRaises(ValueError):
+            preview(lesson={**latest, "rev": 1})

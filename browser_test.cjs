@@ -17,9 +17,9 @@ const assert = require("node:assert/strict");
   try {
     await p.goto("http://127.0.0.1:" + process.argv[2]);
     await button("Light mode").waitFor();
-    const viewport = async (width, height = 844) => {
-      await p.setViewportSize({ width, height });
-      const over = await p.evaluate(() =>
+    const viewport = async (width, height = 844, page = p) => {
+      await page.setViewportSize({ width, height });
+      const over = await page.evaluate(() =>
         Array.from(
           document.querySelectorAll(
             "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,#guide-picker,#guide-results,details.guide,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
@@ -134,6 +134,62 @@ const assert = require("node:assert/strict");
       assert.doesNotMatch(await content.textContent(), /Check leap years/);
       assert.notEqual(await revision.getAttribute("title"), edited);
       console.log("Skill draft guard, diff, local commit and restore passed");
+
+      const restored = await revision.getAttribute("title");
+      await p.locator('a[href="/"]').click();
+      await p.locator('[data-do="view"][data-id="Learning"]').click();
+      const lesson = p.locator('[data-do="skillview"]').first();
+      assert.match(await lesson.innerText(), /Recurring · 2 accepted reviews/);
+      await lesson.click();
+      const picker = p.locator("#lesson-guides");
+      const rule = p.locator("#rule");
+      const saved = await rule.inputValue();
+      await rule.fill("Unsaved draft");
+      assert.ok(!(await picker.isVisible()));
+      await rule.fill(saved);
+      await picker.locator("summary").click();
+      const search = picker.locator("input");
+      await search.fill("testing/clock");
+      await search.press("Enter");
+      const link = picker.getByRole("link", { name: "Draft edit" });
+      const href = await link.getAttribute("href");
+      assert.match(
+        href,
+        /^\/library\/#lesson\/\d+\/\d+\/2\/[a-f0-9]{40}\/testing\/clock$/,
+      );
+      assert.ok(href.includes(restored));
+      await viewport(320);
+      const [tab] = await Promise.all([p.waitForEvent("popup"), link.click()]);
+      tab.setDefaultTimeout(3800);
+      tab.on("pageerror", (e) => errors.push(e.message));
+      await tab.locator("#draft").waitFor();
+      assert.match(
+        await tab.locator("#edit-hint").innerText(),
+        /Cadence · 2 approved reviews/,
+      );
+      assert.ok(
+        (await tab.locator("#draft").inputValue()).includes("- " + saved),
+      );
+      await viewport(320, 844, tab);
+      await tab.locator("#preview").click();
+      await tab
+        .locator("#diff")
+        .filter({ hasText: "+- " + saved })
+        .waitFor();
+      assert.equal(
+        await tab.locator("#revision").getAttribute("title"),
+        restored,
+      );
+      await viewport(390, 844, tab);
+      await tab.locator("#commit").click();
+      await tab.locator("#reader-error.saved").waitFor();
+      await tab.close();
+      await search.press("Enter");
+      await picker.getByText("Already included").waitFor();
+      assert.equal(await link.count(), 0);
+      console.log(
+        "Recurring lesson, draft handoff, reviewed commit and duplicate check passed",
+      );
       return;
     }
     assert.ok(!(await edit.isVisible()));

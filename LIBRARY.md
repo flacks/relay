@@ -51,6 +51,16 @@ python3 library_export.py --repo "$repo" --revision "$rev" --output "$snapshot"
 
 The export is capped at 4,096 files, 256 KiB per document and 16 MiB total. Keep it outside build inputs, caches and version control. Set `RELAY_LIBRARY` to the read-only file path available to the board process. Restart the idle board to load the snapshot. A service with home directory isolation can bind just the file from a private directory into its mount namespace. No Git login or write access to your checkout is required. Remove the setting and restart to turn the library off.
 
+## Turn a project rule into a library edit
+
+Open **Learning** and select a rule. Recurring suggestions come first. Each needs at least two distinct accepted reviews in that project. You can also open a one-off rule with one accepted review. Check the evidence before applying the rule more widely. A pending review, a dismissed rule or a rewrite without supporting reviews cannot start this flow.
+
+1. Expand **Update library**. Relay uses the rule, project, recent approved task titles and milestones to suggest destinations locally. Use **Find skill** to choose a different guide. **Already included** means a matching line of guidance is present.
+2. Select **Draft edit**. A new tab highlights one proposed bullet under **Lessons from reviews** in the chosen `SKILL.md`. Only the rule is copied. Line breaks become spaces. Remove any private details and adjust project-specific wording in the draft.
+3. Choose **Review diff**. Confirm the file and the full diff before **Commit to main**. If the guide revision, rule or number of approvals changes, copy any edits and reopen the proposal from Learning.
+
+The editor keeps drafts in the current tab. Closing a draft leaves the library alone. A commit changes the shared local skill for agents that read it. The project rule stays as it was. No rule is enabled, pushed or copied to shared memory by this action.
+
 ## Review edits on a local branch
 
 Editing is optional. It requires a dedicated, trusted skills repository with a clean checkout of `main`. Keep the board private to one operator. Anyone who can use the board can edit these files and change instructions that other agents may follow.

@@ -64,6 +64,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
             std.sys.Stdio.write_out(std.json.encode(handoff(std.json.decode<Handoff>(raw)?)))?
             return
         }
+        if args.len()>1 && args[1]=="lesson-draft" {
+            std.sys.Stdio.write_out(std.json.encode(lesson_draft(std.json.decode<LessonInput>(raw)?)))?
+            return
+        }
         if args.len()>1 && args[1]=="guides" {
             std.sys.Stdio.write_out(std.json.encode(guide_matches(std.json.decode<GuideSearch>(raw)?)))?
             return

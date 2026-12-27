@@ -2163,7 +2163,7 @@ article h2 {
   font-weight: 580;
 }
 .review-tools,
-:is(#guide-picker, #review-picker) form {
+:is(#guide-picker, #review-picker, #lesson-guides) form {
   display: flex;
   align-items: center;
   margin-top: 9px;
@@ -2179,13 +2179,13 @@ article h2 {
 #review-picker {
   margin-block: 12px;
 }
-:is(#guide-picker, #review-picker) form {
+:is(#guide-picker, #review-picker, #lesson-guides) form {
   gap: 6px;
 }
-:is(#guide-picker, #review-picker) input {
+:is(#guide-picker, #review-picker, #lesson-guides) input {
   flex: 1;
 }
-:is(#guide-picker, #review-picker) [role="status"] {
+:is(#guide-picker, #review-picker, #lesson-guides) [role="status"] {
   margin-top: 14px;
   color: var(--soft);
   font-size: 13px;
@@ -2211,6 +2211,29 @@ article h2 {
 }
 .learning .review-card .review-tools {
   justify-content: space-between;
+}
+#lesson-guides {
+  margin-top: 18px;
+}
+#lesson-guides[open] {
+  padding-bottom: 12px;
+}
+#lesson-results .review-tools {
+  border-top: 1px solid var(--line);
+  margin-bottom: 0;
+  padding-top: 9px;
+}
+#lesson-results .review-tools div {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+#lesson-results strong {
+  display: block;
+  color: var(--ink);
+  font-size: inherit;
+}
+#lesson-results a {
+  padding-block: 8px;
 }
 .handoff {
   margin: 10px 0;

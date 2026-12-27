@@ -148,9 +148,7 @@ def _best(body, clues, required=frozenset()):
     return None
 
 
-def find(lib, task, paths, milestone, selected, query, engine):
-    if lib is None or task["stage"] != "Ready":
-        raise ValueError("Choose a Ready task with a skill library.")
+def _rank(lib, signals, query, engine):
     if not isinstance(query, str) or len(query) > 120 or library.CONTROL.search(query):
         raise ValueError("Search with up to 120 characters.")
     query = query.strip()
@@ -166,20 +164,13 @@ def find(lib, task, paths, milestone, selected, query, engine):
         )
         if direct:
             query = direct["name"]
-    signals = [
-        ("Task", task["title"]),
-        ("Project", task["project"]),
-        ("Checkpoint", task["brief"]),
-        ("Milestone", milestone),
-    ]
-    signals.extend(("File " + path, path) for path in paths)
     if query:
         signals = [("Search", query)]
     clues = [
         {
             "label": k,
             "words": words(v)[:48],
-            "supporting": k in ("Checkpoint", "Milestone"),
+            "supporting": k in ("Checkpoint", "Milestone", "Rule"),
         }
         for k, v in signals
         if v
@@ -204,12 +195,11 @@ def find(lib, task, paths, milestone, selected, query, engine):
             )
         results = engine("guides", signals=clues, rows=metadata, manual=bool(query))
         for row, match in zip(batch, results, strict=True):
-            if (match["tier"] or query) and row["id"] not in selected:
+            if match["tier"] or query:
                 ranked.append((row, match))
     ranked.sort(
         key=lambda pair: (-pair[1]["tier"], -len(pair[1]["hits"]), pair[0]["id"])
     )
-    out = []
     for row, match in ranked:
         skill = row["id"]
         focus = context - set(names[skill]) - set(words(row["category"]))
@@ -218,14 +208,50 @@ def find(lib, task, paths, milestone, selected, query, engine):
         required = context - set(match["hits"]) if query else set()
         if required:
             match["reasons"] = ["Topic · " + ", ".join(sorted(context)[:4])]
+        yield skill, match["reasons"], focus, required
+
+
+def find(lib, task, paths, milestone, selected, query, engine):
+    if lib is None or task["stage"] != "Ready":
+        raise ValueError("Choose a Ready task with a skill library.")
+    signals = [
+        ("Task", task["title"]),
+        ("Project", task["project"]),
+        ("Checkpoint", task["brief"]),
+        ("Milestone", milestone),
+    ]
+    signals.extend(("File " + path, path) for path in paths)
+    out = []
+    for skill, reasons, focus, required in _rank(lib, signals, query, engine):
+        if skill in selected:
+            continue
         entry = _best(lib.docs[skill, "SKILL.md"], focus, required)
         if entry:
-            out.append(
-                {**excerpt(task, lib, skill, entry), "reasons": match["reasons"]}
-            )
-            if len(out) == (8 if query else 3):
+            out.append({**excerpt(task, lib, skill, entry), "reasons": reasons})
+            if len(out) == (8 if query.strip() else 3):
                 break
     return out
+
+
+def destinations(lib, lesson, query, engine):
+    """A library edit can target a guide even if it has no quotable paragraphs."""
+    signals = [("Rule", lesson["text"]), ("Project", lesson["project"])]
+    for review in lesson["evidence"]:
+        signals.extend(
+            [("Review", review["title"]), ("Milestone", review["milestone"])]
+        )
+    rows = []
+    for skill, reasons, focus, required in _rank(lib, signals, query, engine):
+        body = lib.docs[skill, "SKILL.md"]
+        if required and not _best(body, focus, required):
+            continue
+        proposal = engine(
+            "lesson-draft", rule=lesson["text"], body=body, check_only=True
+        )
+        rows.append({"id": skill, "reasons": reasons, "included": proposal["included"]})
+        if len(rows) == (8 if query.strip() else 3):
+            break
+    return {"revision": lib.revision, "rows": rows}
 
 
 def attached(c, tid):

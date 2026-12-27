@@ -44,6 +44,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
             std.sys.Stdio.write_out(std.json.encode(archive(raw)))?
             return
         }
+        if args.len()>1 && args[1]=="locate" {
+            std.sys.Stdio.write_out(std.json.encode(locate(std.json.decode<Inquiry>(raw)?)))?
+            return
+        }
         let input=std.json.decode<Input>(raw)?
         let out=if input.op=="request" {request(input)} else if input.op=="lesson" {std.json.encode(lesson(input))} else if input.op=="context" { std.json.encode(context(input)) } else { std.json.encode(act(input)) }
         std.sys.Stdio.write_out(out)?

@@ -589,3 +589,119 @@ body.source {
     letter-spacing: 0;
   }
 }
+
+#ask-mobile {
+  display: none;
+}
+.mode button {
+  padding-inline: 6px;
+}
+#inquiry {
+  overflow: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  padding: 4px 3px 24px;
+  overflow-wrap: anywhere;
+}
+#question-form {
+  display: flex;
+  gap: 11px;
+  flex-direction: column;
+}
+#question-form label {
+  font-size: 14px;
+  font-weight: 600;
+}
+#question {
+  width: 100%;
+  font-size: 14px;
+  min-height: 88px;
+  resize: vertical;
+  padding: 10px;
+}
+#question-form #focus-option {
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--soft);
+  gap: 7px;
+  cursor: pointer;
+}
+#focus-line {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin: 0;
+}
+#inquiry small {
+  display: block;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.ask-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#ask-status:not(:empty) {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  margin: 18px 0 8px;
+  font-size: 13px;
+  color: var(--soft);
+}
+#ask-result strong {
+  display: block;
+  font-size: 14px;
+  line-height: 1.45;
+}
+#ask-result section {
+  margin: 12px 0 16px;
+  font-size: 14px;
+  line-height: 1.58;
+}
+.source .citation {
+  display: inline-block;
+  font:
+    12px ui-monospace,
+    monospace;
+  padding: 6px 8px;
+  background: var(--hover);
+  color: var(--mint, #166047);
+  margin: 6px 5px 0 0;
+  border-radius: 6px;
+}
+.source .citation:hover,
+.source .citation[aria-current] {
+  background: var(--tint);
+  color: var(--accent);
+}
+#source > .cited {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+@media (max-width: 875px) {
+  #ask-mobile {
+    display: inline-flex;
+  }
+  .browsing #ask-mobile {
+    visibility: hidden;
+  }
+  #ask-result .citation {
+    padding: 11px 9px;
+  }
+  .mode button {
+    min-height: 39px;
+  }
+}
+@media (max-width: 415px) {
+  #revision {
+    display: none;
+  }
+  #ask-mobile {
+    margin-left: auto;
+  }
+}

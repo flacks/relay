@@ -315,6 +315,75 @@ const assert = require("node:assert/strict");
       assert.equal(await p.locator("#source").textContent(), "");
       await p.locator(".route").first().click();
       await target.waitFor();
+      await p.locator("#ask-mobile").click();
+      await p
+        .locator("#question")
+        .fill(
+          "How does Relay prevent a stopped worker from committing an edit?",
+        );
+      const post = p.waitForResponse((res) =>
+        res.url().endsWith("/api/source/ask"),
+      );
+      await button("Ask Strata").click();
+      const response = await post;
+      const result = await response.json();
+      assert.equal(result.simulated, true);
+      assert.equal(result.revision, snap.revision);
+      const checked = result.sources.some((ref) => {
+        const source = snap.files
+          .find((f) => f.path === ref.path)
+          .text.split("\n")
+          .slice(ref.first - 1, ref.last)
+          .join("\n");
+        return (
+          source.includes("git_project.pin(") &&
+          source.includes("last_start(c, t[") &&
+          source.includes('!= "Working"')
+        );
+      });
+      assert.ok(
+        checked,
+        "Retrieved the commit guard, not just the Stop button",
+      );
+      const cite = p.locator(".citation").first();
+      const ref = result.sources[result.points[0].refs[0] - 1];
+      await cite.click();
+      await p.locator("#source .cited").first().waitFor();
+      assert.equal(await target.getAttribute("data-line"), String(ref.first));
+      assert.equal(
+        await p.locator("#source .cited").count(),
+        ref.last - ref.first,
+      );
+      assert.equal(await p.locator("#path").textContent(), ref.path);
+      await viewport(320);
+      await button("Ask").first().click();
+      await p.locator("#focus-line").check();
+      await p.locator("#question").fill("Explain this line");
+      const focusPost = p.waitForResponse((res) =>
+        res.url().endsWith("/api/source/ask"),
+      );
+      await button("Ask Strata").click();
+      const focused = await (await focusPost).json();
+      assert.equal(focused.sources[0].line, ref.first);
+      assert.equal(focused.sources[0].path, ref.path);
+      await viewport(880);
+      await viewport(1360);
+      await button("Clear").click();
+      assert.equal(await p.locator(".citation").count(), 0);
+      assert.equal(await p.locator("#question").inputValue(), "");
+      await p.locator("#question").fill("explain an_absent_identifier_xyz");
+      await button("Ask Strata").click();
+      await p
+        .locator("#ask-status")
+        .filter({ hasText: "No matching code" })
+        .waitFor();
+      await p.reload();
+      await target.waitFor();
+      assert.equal(await p.locator("#question").inputValue(), "");
+      assert.equal(seen.filter(([method]) => method === "POST").length, 3);
+      console.log(
+        "Question, source range, focused lookup, clear and no-match behavior passed",
+      );
       assert.deepEqual(
         await p.evaluate(async () => await (await fetch("/api/board")).json()),
         before,

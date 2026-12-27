@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import git_project
+import source_ask
 from adapters import (
     MODELS,
     PROJECTS,
@@ -62,9 +63,13 @@ def dump(x):
     return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
 
 
-def engine(**data):
+def ask_source(data):
+    return source_ask.investigate(SOURCE, data, engine, completion)
+
+
+def engine(*mode, **data):
     out = subprocess.run(
-        [ROOT / "relay", "engine"],
+        [ROOT / "relay", "engine", *mode],
         input=dump(data),
         capture_output=True,
         text=True,
@@ -714,14 +719,22 @@ class Browser(BaseHTTPRequestHandler):
             if post:
                 size = int(self.headers.get("Content-Length", "0"))
                 if (
-                    path not in ("/api/action", "/api/cli", "/api/history")
+                    path
+                    not in (
+                        "/api/action",
+                        "/api/cli",
+                        "/api/history",
+                        "/api/source/ask",
+                    )
                     or self.headers.get("X-Relay") != "1"
                     or not 0 < size <= 16384
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.send(400, b"{}")
                 data = json.loads(self.rfile.read(size))
-                if path == "/api/history":
+                if path == "/api/source/ask":
+                    result = ask_source(data)
+                elif path == "/api/history":
                     with transaction() as c:
                         result = matches(c, data["id"], data["phrase"], 20)
                 elif path == "/api/cli" and data[0] in (

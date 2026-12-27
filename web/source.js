@@ -1,5 +1,5 @@
 "use strict";
-// One private download per visit. All navigation and queries stay in this tab.
+// One private download per visit. Browsing and search stay local. Only explicit questions go to Strata.
 const $ = (s) => document.querySelector(s);
 function node(tag, text, cls) {
   const n = document.createElement(tag);
@@ -65,8 +65,11 @@ function show({ revision, files, routes, history: commits }) {
     log = false;
   $("#revision").textContent = revision.slice(0, 9);
   $("#revision").title = revision;
-  $("#toggle").onclick = () =>
-    drawer(!document.body.classList.contains("browsing"));
+  $("#toggle").onclick = () => {
+    const opening = !document.body.classList.contains("browsing");
+    if (opening && !$("#inquiry").hidden) tab(false);
+    drawer(opening);
+  };
 
   function markCurrent() {
     for (const a of items.querySelectorAll("a")) {
@@ -135,11 +138,15 @@ function show({ revision, files, routes, history: commits }) {
     }
     markCurrent();
   }
-  function tab(history) {
+  function tab(history, asking = false) {
     log = history;
-    $("#files").setAttribute("aria-pressed", String(!log));
+    $("#files").setAttribute("aria-pressed", String(!log && !asking));
     $("#log").setAttribute("aria-pressed", String(log));
-    query.hidden = log;
+    $("#ask-tab").setAttribute("aria-pressed", String(asking));
+    $("#inquiry").hidden = !asking;
+    query.hidden = log || asking;
+    items.hidden = asking;
+    if (asking) return;
     list();
     items.scrollTop = 0;
   }
@@ -159,6 +166,7 @@ function show({ revision, files, routes, history: commits }) {
     if (
       e.key === "/" &&
       e.target !== query &&
+      e.target !== question &&
       !e.ctrlKey &&
       !e.metaKey &&
       !e.altKey
@@ -169,6 +177,115 @@ function show({ revision, files, routes, history: commits }) {
       query.focus();
     }
   });
+
+  const form = $("#question-form"),
+    question = $("#question"),
+    status = $("#ask-status"),
+    answer = $("#ask-result"),
+    focus = $("#focus-line");
+  function askTab() {
+    tab(false, true);
+    if (!answer.childNodes.length && !question.disabled) question.focus();
+  }
+  question.oninput = () => {
+    const original = answer.querySelector("strong");
+    if (original)
+      original.hidden = question.value.trim() === original.textContent;
+  };
+  $("#ask-tab").onclick = askTab;
+  $("#ask-mobile").onclick = () => {
+    drawer(true);
+    askTab();
+  };
+  $("#clear-ask").onclick = () => {
+    form.reset();
+    answer.replaceChildren();
+    status.textContent = "";
+    question.focus();
+  };
+  answer.onclick = (e) => {
+    const a = e.target.closest("a");
+    if (a?.hash === location.hash) open();
+    else if (a) drawer(false);
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const text = question.value.trim();
+    if (question.disabled || !text) return;
+    const data = { revision, question: text };
+    if (focus.checked && !$("#focus-option").hidden)
+      Object.assign(data, { path, line });
+    if (new TextEncoder().encode(text).length > 1000) {
+      status.textContent = "Shorten the question to 1,000 bytes.";
+      return;
+    }
+    const lock = (v) => {
+      for (const el of form.elements) el.disabled = v;
+    };
+    lock(true);
+    answer.replaceChildren();
+    status.textContent = "Checking this revision with local Strata…";
+    try {
+      const res = await fetch("/api/source/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Relay": "1" },
+        body: JSON.stringify(data),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        status.textContent = result.error || "No answer received.";
+        return;
+      }
+      if (result.revision !== revision) throw Error();
+      if (!result.points.length) {
+        status.textContent = result.sources.length
+          ? "The excerpts didn’t answer this. Try a function name or include a line."
+          : "No matching code. Try a function name or include a line.";
+        return;
+      }
+      status.textContent =
+        (result.simulated ? "Simulation" : "Strata") +
+        " · " +
+        revision.slice(0, 9);
+      answer.append(node("strong", text));
+      question.oninput();
+      for (const p of result.points) {
+        const block = node("section");
+        const statement = node("p");
+        const tokens = p.text.split("`");
+        if (tokens.length % 2)
+          tokens.forEach((t, i) =>
+            statement.append(i % 2 ? node("code", t) : t),
+          );
+        else statement.textContent = p.text;
+        block.append(statement);
+        for (const id of p.refs) {
+          const ref = result.sources[id - 1];
+          const range =
+            ref.first === ref.last
+              ? String(ref.first)
+              : ref.first + "–" + ref.last;
+          const a = link(
+            ref.path + ":" + range,
+            goto(ref.path, ref.first) + "-" + ref.last,
+            "citation",
+          );
+          a.title = "Inspect the cited source";
+          block.append(a);
+        }
+        answer.append(block);
+      }
+      answer.append(
+        node("small", "Check the cited lines before relying on the answer."),
+      );
+    } catch {
+      status.textContent =
+        "Couldn’t load this answer. Check the connection and retry.";
+    } finally {
+      lock(false);
+    }
+  };
+
   function guide(r, i) {
     const { steps } = routes[r],
       here = steps[i];
@@ -209,18 +326,30 @@ function show({ revision, files, routes, history: commits }) {
     );
     $("#map").hidden = !isGuide;
     $("#notice").hidden = true;
+    let end;
     if (isGuide) ({ path, line } = guide(r, i));
     else {
       path =
         valid && parts[1] === "file"
           ? files.find((f) => encodeURIComponent(f.path) === parts[2])?.path
           : "";
-      line = i + 1;
+      const range = /^([1-9][0-9]*)(?:-([1-9][0-9]*))?$/.exec(parts[3]);
+      line = Number(range?.[1]);
+      end = Number(range?.[2] || line);
     }
     const text = paths.get(path);
     const lines = text?.split("\n") || [];
     if (lines.at(-1) === "") lines.pop();
-    if (!Number.isInteger(line) || line < 1 || line > lines.length) {
+    end ??= line;
+    $("#focus-option").hidden = true;
+    focus.checked = false;
+    if (
+      !Number.isInteger(line) ||
+      line < 1 ||
+      end < line ||
+      end > lines.length ||
+      end - line >= 20
+    ) {
       $("#notice").hidden = false;
       $("#notice").textContent =
         "This link does not match the loaded snapshot. Choose a walkthrough or open a file.";
@@ -231,16 +360,27 @@ function show({ revision, files, routes, history: commits }) {
       markCurrent();
       return;
     }
+    $("#focus-option").hidden = false;
+    $("#focus-label").textContent = "Include " + path + ":" + line;
     $("#path").textContent = path;
     $("#line").href = goto(path, line);
-    $("#line").textContent = "L" + line;
+    $("#line").textContent = "L" + line + (end > line ? "–" + end : "");
+    if (end > line) $("#line").href = goto(path, line) + "-" + end;
+    for (const a of answer.querySelectorAll("a")) {
+      if (a.hash === location.hash) a.setAttribute("aria-current", "location");
+      else a.removeAttribute("aria-current");
+    }
     $("#line").title = "Direct link to this line";
     $("#size").textContent = lines.length + " lines";
-    const q = log || isGuide ? "" : query.value.trim().toLowerCase();
+    const q =
+      log || isGuide || !$("#inquiry").hidden
+        ? ""
+        : query.value.trim().toLowerCase();
     const fragment = document.createDocumentFragment();
     const language = path.match(/\.(blood|py|c?js)$/)?.[1];
     for (const [index, value] of lines.entries()) {
       const row = node("span", null, index + 1 === line ? "target" : "");
+      if (index + 1 > line && index + 1 <= end) row.className = "cited";
       row.dataset.line = index + 1;
       paint(row, value, language, q);
       const gutter = link(null, goto(path, index + 1), "gutter");

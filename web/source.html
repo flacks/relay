@@ -22,7 +22,8 @@
       <span class="crumb">/</span><strong>Source map</strong>
       <code id="revision"></code>
       <small class="readonly">Read only</small>
-      <button id="toggle" aria-controls="library" aria-expanded="false">
+      <button id="ask-mobile">Ask</button
+      ><button id="toggle" aria-controls="library" aria-expanded="false">
         Browse
       </button>
     </header>
@@ -31,6 +32,7 @@
         <div class="mode">
           <button id="files" aria-pressed="true">Files</button
           ><button id="log" aria-pressed="false">History</button>
+          <button id="ask-tab" aria-pressed="false">Ask</button>
         </div>
         <input
           id="query"
@@ -41,6 +43,36 @@
           placeholder="Find a file or code…"
         />
         <div id="items"></div>
+        <section id="inquiry" hidden aria-label="Ask about this code">
+          <form id="question-form">
+            <label for="question">Ask about this code</label>
+            <textarea
+              id="question"
+              rows="4"
+              maxlength="1000"
+              autocomplete="off"
+              required
+              placeholder="What stops a late worker from committing an edit?"
+            ></textarea>
+            <label id="focus-option"
+              ><input type="checkbox" id="focus-line" /><span
+                id="focus-label"
+              ></span
+            ></label>
+            <div class="ask-controls">
+              <button type="button" id="clear-ask">Clear</button
+              ><button type="submit" id="ask-send" class="primary">
+                Ask Strata
+              </button>
+            </div>
+            <small
+              >Local on Racecar · Up to 8 excerpts. Relay keeps this Q&amp;A in
+              this tab only.</small
+            >
+          </form>
+          <p id="ask-status" role="status"></p>
+          <div id="ask-result"></div>
+        </section>
       </section>
       <main id="viewer">
         <div id="guides" aria-label="Code walkthroughs"></div>

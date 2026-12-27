@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark light" />
+    <title>Source map · Relay</title>
+    <link rel="icon" href="/mark.svg" />
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/source.css" />
+    <script src="/source.js" defer></script>
+  </head>
+  <body class="source">
+    <header class="top">
+      <a href="/" aria-label="Relay board" class="home"
+        ><img alt="" src="/mark.svg" />Relay</a
+      >
+      <span class="crumb">/</span><strong>Source map</strong>
+      <code id="revision"></code>
+      <small class="readonly">Read only</small>
+      <button id="toggle" aria-controls="library" aria-expanded="false">
+        Browse
+      </button>
+    </header>
+    <div class="workspace">
+      <section id="library" aria-label="Browse the snapshot">
+        <div class="mode">
+          <button id="files" aria-pressed="true">Files</button
+          ><button id="log" aria-pressed="false">History</button>
+        </div>
+        <input
+          id="query"
+          type="search"
+          maxlength="120"
+          autocomplete="off"
+          aria-label="Find a file or code"
+          placeholder="Find a file or code…"
+        />
+        <div id="items"></div>
+      </section>
+      <main id="viewer">
+        <div id="guides" aria-label="Code walkthroughs"></div>
+        <p id="notice" role="alert" hidden></p>
+        <section id="map" aria-label="Walkthrough" hidden>
+          <div id="stops"></div>
+          <div class="caption">
+            <div aria-live="polite">
+              <strong id="which"></strong><span id="why"></span>
+            </div>
+            <div class="move">
+              <button id="prev" aria-label="Previous step">←</button
+              ><button id="next" aria-label="Next step">→</button>
+            </div>
+          </div>
+        </section>
+        <div class="filename">
+          <strong id="path">Opening snapshot…</strong><a id="line"></a
+          ><small id="size"></small>
+        </div>
+        <pre id="source" tabindex="0" aria-label="Source code"></pre>
+      </main>
+    </div>
+  </body>
+</html>

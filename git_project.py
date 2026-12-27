@@ -99,8 +99,12 @@ def history(state, task):
     tip = task.get("commit") or task["base"]
     if not re.fullmatch("[0-9a-f]{40}", tip):
         raise ValueError("Missing task revision.")
+    return recent_commits(repository(state, project), tip, paths)
+
+
+def recent_commits(repo, tip, paths):
     log = git(
-        repository(state, project),
+        repo,
         "log",
         "-8",
         "--format=%H%x00%s",

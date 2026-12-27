@@ -168,6 +168,7 @@ aside {
   width: 31px;
   height: 31px;
 }
+nav .source-link,
 nav button {
   width: 100%;
   justify-content: flex-start;
@@ -188,6 +189,7 @@ nav button:hover {
 nav button.selected > svg {
   color: #ff9068;
 }
+nav .source-link b,
 nav button b {
   margin-left: auto;
   font-size: 12px;
@@ -1787,4 +1789,15 @@ article h2 {
   .sample-out.wide button {
     width: 100%;
   }
+}
+
+.source-link {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+  border-radius: 8px;
+}
+.source-link:hover {
+  background: #2c3541;
+  color: white;
 }

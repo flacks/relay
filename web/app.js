@@ -107,6 +107,11 @@ function nav() {
         ),
       )
       .join("") +
+    (cfg.source
+      ? '<a class="source-link" href="/source.html" target="_blank" rel="noopener" title="Relay source · read only · opens in a new tab">' +
+        ico("fork") +
+        "Source map <b>↗</b></a>"
+      : "") +
     "<h3>Projects</h3>" +
     cfg.projects
       .map((p) => btn("project", project(p), p === filter ? "selected" : "", p))

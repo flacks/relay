@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -227,6 +227,103 @@ const assert = require("node:assert/strict");
         "Two-file review, directory, source lines, search and history passed",
       );
     }
+
+    const sourceLink = p.locator(".source-link");
+    if (process.env.RELAY_TEST_SOURCE) {
+      await viewport(1330);
+      assert.equal(await sourceLink.getAttribute("href"), "/source.html");
+      const before = await p.evaluate(
+        async () => await (await fetch("/api/board")).json(),
+      );
+      const snap = await p.evaluate(
+        async () => await (await fetch("/api/source")).json(),
+      );
+      const seen = [];
+      p.on("request", (r) => seen.push([r.method(), r.url()]));
+      await p.goto(new URL("/source.html", p.url()).href);
+      const target = p.locator("#source .target");
+      await target.waitFor();
+      assert.equal(
+        await p.locator("#revision").getAttribute("title"),
+        snap.revision,
+      );
+      for (const [index, route] of snap.routes.entries()) {
+        await p.locator(".route").nth(index).click();
+        for (const [i, s] of route.steps.entries()) {
+          if (i) await button("Next step").click();
+          await p.locator("#which").filter({ hasText: s.name }).waitFor();
+          assert.equal(await p.locator("#path").textContent(), s.path);
+          assert.equal(await target.getAttribute("data-line"), String(s.line));
+          const text = snap.files.find((f) => f.path === s.path).text;
+          assert.equal(
+            await p.locator("#source").textContent(),
+            text.replace(/\n$/, ""),
+          );
+          assert.equal(
+            await target.textContent(),
+            text.split("\n")[s.line - 1],
+          );
+        }
+      }
+      await button("Previous step").click();
+      await p.locator("#which").filter({ hasText: "Select" }).waitFor();
+      for (const w of [320, 390, 510, 620, 800, 876, 920, 1220, 1560, 390]) {
+        await viewport(w);
+        await p.waitForFunction(() => {
+          const rect = document
+              .querySelector("#source .target")
+              .getBoundingClientRect(),
+            code = document.querySelector("#source").getBoundingClientRect();
+          return rect.top >= code.top && rect.top < code.bottom;
+        });
+      }
+      await button("Browse").click();
+      await p.locator("#query").fill("git_project.pin");
+      await p.locator(".result").first().click();
+      await p.locator("#source .target mark").waitFor();
+      assert.equal(
+        await p.locator("#source .target mark").textContent(),
+        "git_project.pin",
+      );
+      assert.equal(seen.filter(([, u]) => u.endsWith("/api/source")).length, 1);
+      assert.ok(
+        seen.every(
+          ([method, url]) =>
+            method === "GET" &&
+            !url.includes("git_project.pin") &&
+            new URL(url).origin === new URL(p.url()).origin,
+        ),
+      );
+      const nextLine = Number(await target.getAttribute("data-line")) + 1;
+      await p.locator("#source .gutter[data-line='" + nextLine + "']").click();
+      await p
+        .locator("#source .target[data-line='" + nextLine + "']")
+        .waitFor();
+      await p.goBack();
+      await p.locator("#source .target mark").waitFor();
+      const saved = p.url();
+      await p.reload();
+      await target.waitFor();
+      assert.match(await target.textContent(), /git_project\.pin/);
+      await button("Browse").click();
+      await button("History").click();
+      await p.locator("#items summary").first().click();
+      await p.locator("#items details[open] .filelink").first().click();
+      await p.locator("#source .target").waitFor();
+      await p.goto(saved.replace(snap.revision, "0".repeat(40)));
+      await p.locator("#notice").waitFor();
+      assert.equal(await p.locator("#source").textContent(), "");
+      await p.locator(".route").first().click();
+      await target.waitFor();
+      assert.deepEqual(
+        await p.evaluate(async () => await (await fetch("/api/board")).json()),
+        before,
+      );
+      console.log(
+        "Private snapshot, all map anchors, local search, narrow screens, source fidelity and stale links passed",
+      );
+    } else assert.equal(await sourceLink.count(), 0);
+
     console.log(
       "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",
     );

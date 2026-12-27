@@ -27,6 +27,23 @@ from adapters import (
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
+# The viewer is separate from PROJECTS, task copies and provider requests.
+SOURCE = None
+
+
+def load_source(path):
+    if path.stat().st_size > 768 * 1024:
+        raise ValueError("Oversized snapshot.")
+    data = json.loads(path.read_bytes())
+    if (
+        set(data) != {"name", "files", "revision", "routes", "history"}
+        or data["name"] != "Relay"
+        or not data["files"]
+    ):
+        raise ValueError("Unexpected snapshot format.")
+    return data
+
+
 PUBLIC = {
     "memory",
     "note",
@@ -614,6 +631,10 @@ def cli(args):
 
 
 def read(path, before=2**63 - 1):
+    if path == "/api/source":
+        if SOURCE is None:
+            raise ValueError("No source snapshot loaded.")
+        return SOURCE
     with transaction() as c:
         if path == "/api/board":
             return [
@@ -626,6 +647,7 @@ def read(path, before=2**63 - 1):
             return {
                 "models": MODELS,
                 "projects": list(PROJECTS),
+                "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": [
                     dict(r)
@@ -714,10 +736,15 @@ class Browser(BaseHTTPRequestHandler):
                     )
                 else:
                     result = change(cli(data) if path == "/api/cli" else data)
-            elif path in ("/", "/app.js", "/theme.js", "/style.css", "/mark.svg"):
+            elif path in ("/", "/app.js", "/theme.js", "/style.css", "/mark.svg") or (
+                SOURCE and path in ("/source.html", "/source.js", "/source.css")
+            ):
                 name = "index.html" if path == "/" else path[1:]
                 mime = {
                     "index.html": "text/html",
+                    "source.html": "text/html",
+                    "source.css": "text/css",
+                    "source.js": "text/javascript",
                     "app.js": "text/javascript",
                     "theme.js": "text/javascript",
                     "style.css": "text/css",
@@ -770,6 +797,10 @@ if __name__ == "__main__":
             raise SystemExit(str(exc)) from None
         print("Ready task #" + str(imported["id"]))
         raise SystemExit()
+    if os.environ.get("CREDENTIALS_DIRECTORY"):
+        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "relay-source"
+        if path.is_file():
+            SOURCE = load_source(path)
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)
     server.serve_forever()

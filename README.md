@@ -29,6 +29,32 @@ Writes use the task ID and revision displayed by the CLI. A mismatched revision 
 
 To run the optional responsive browser test, make Node, Playwright and Chromium available and run `python3 browser_test.py`. Set CHROMIUM to the installed browser path if needed. It starts a separate loopback server with a temporary database and simulated providers.
 
+## Browse a committed Relay snapshot
+
+The optional **Source map** opens a read-only tab. Choose **Worker run**, **Edit & review** or **Learning** and follow the steps to the original lines. The walkthroughs explain the source code using handpicked examples. Each step has a unique source anchor checked at export time. On a narrow screen use **Browse** for the file list and Git history. Press `/` to search file names and code. Select a line number for a direct link. History lists up to eight relevant commits and opens files at the pinned revision.
+
+The operator exports a full commit ID from this repository. Check the explicit inventory in `source_export.py` before using another commit. Only the listed regular Git blobs and selected history fields are included. Symlinks, missing files, ambiguous anchors and oversized exports stop the export. The bundle is private and must stay out of Git and the Nix store.
+
+```sh
+mkdir -p build
+revision=$(git rev-parse 'b364f1b^{commit}')
+python3 source_export.py "$revision" "build/$revision.json"
+RELAY_TEST_SOURCE="$PWD/build/$revision.json" python3 browser_test.py
+```
+
+For a systemd service, pass the absolute bundle path with `LoadCredential=relay-source:/private/path/to/snapshot.json`. For a disposable local host, put a copy named `relay-source` in a private directory, then set `CREDENTIALS_DIRECTORY` to that directory when starting the host. The viewer is off when no bundle is supplied. A refresh requires a new export and service restart. Links include the revision and reject mismatches.
+
+```sh
+./relay source
+./relay source files
+./relay source search git_project.pin
+./relay source read host.py 368
+./relay source history
+```
+
+Opening the viewer downloads the selected files into that tab. Treat anyone with access to the loopback service as a reader. Search and line selection run in the browser. The CLI uses the same bundle. The snapshot stays separate from task creation, worker context, lessons and delivery.
+
+
 ## Review an actual Git change
 
 Choose Cadence and create a task called “Fix the 25-minute focus timer”. Choose Start worker, allow edits, then Start. Local Strata can make the fix in the private trial. With simulated providers use the browser test to exercise the fixture. The browser’s task links restore the selected tab without starting work.

@@ -14,6 +14,8 @@ os.environ["RELAY_STRATA"] = "mock"
 with tempfile.TemporaryDirectory() as tmp:
     host.DB = Path(tmp) / "state.sqlite3"
     host.init(seed=True)
+    if os.environ.get("RELAY_TEST_SOURCE"):
+        host.SOURCE = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
     with host.transaction(True) as c:
         t = host.task(c, 1)
         t = host.apply(c, t, "start")["task"]

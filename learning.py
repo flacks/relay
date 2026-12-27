@@ -1,5 +1,6 @@
 """Project-local skill proposals. Only accepted, checked runs supply evidence."""
 
+import hashlib
 import json
 from itertools import batched
 
@@ -7,6 +8,25 @@ import git_project
 
 
 def init(c, engine):
+    # Track only review decisions observed here. Old guide events also include
+    # ordinary steering, retries and copied activity, so never import them.
+    c.execute("""CREATE TABLE IF NOT EXISTS review_corrections(
+        task INTEGER PRIMARY KEY REFERENCES tasks(id), guide INTEGER NOT NULL REFERENCES events(seq),
+        project TEXT NOT NULL, fingerprint BLOB, accepted INTEGER REFERENCES events(seq),
+        rule INTEGER REFERENCES lesson_keys(id), checks INTEGER, passed INTEGER)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS matching_corrections
+        ON review_corrections(project,fingerprint)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS corrections_by_rule
+        ON review_corrections(rule,accepted DESC)""")
+    # A reviewer and a worker can propose the same rule on the same task.
+    # Show the operator's wording in that case and count the task only once.
+    c.execute("""CREATE VIEW IF NOT EXISTS lesson_evidence AS
+        SELECT task,rule,guide suggestion,checks,passed,accepted,1 correction
+        FROM review_corrections WHERE rule IS NOT NULL
+        UNION ALL
+        SELECT task,rule,suggestion,checks,passed,accepted,0 FROM lesson_sources s
+        WHERE accepted IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM review_corrections r WHERE r.task=s.task AND r.rule=s.rule)""")
     # This transaction also creates the tables. An interrupted upgrade retries
     # the import without modifying any existing lessons, tasks or events.
     if c.execute(
@@ -57,18 +77,14 @@ def init(c, engine):
     """)
 
 
-def propose(c, engine, event, task, text, run=None, tests=()):
-    if not text.strip():
-        return
-    project, tid = task["project"], task["id"]
-    (key,) = engine("rules", rules=[text])
+def suggestion(c, tid, project, text, key, reuse):
     found = c.execute(
         """SELECT k.id,k.current,l.state FROM lesson_keys k JOIN lessons l ON l.id=k.lesson
                          WHERE k.project=? AND k.key=?""",
         (project, key),
     ).fetchone()
     if found:
-        if run is None or not found["current"] or found["state"] != "Suggested":
+        if not reuse or not found["current"] or found["state"] != "Suggested":
             return
         rule = found["id"]
     else:
@@ -80,6 +96,79 @@ def propose(c, engine, event, task, text, run=None, tests=()):
             "INSERT INTO lesson_keys(project,key,lesson) VALUES(?,?,?)",
             (project, key, lesson),
         ).lastrowid
+    return rule
+
+
+def direction(c, task, decision, seq):
+    tid = task["id"]
+    # A newer direction replaces the previous one, even if it is ineligible.
+    c.execute(
+        "DELETE FROM review_corrections WHERE task=? AND accepted IS NULL", (tid,)
+    )
+    if decision["correction"]:
+        c.execute(
+            "INSERT INTO review_corrections(task,guide,project) VALUES(?,?,?)",
+            (tid, seq, task["project"]),
+        )
+
+
+def accept(c, engine, task, run, seq):
+    tid, project = task["id"], task["project"]
+    c.execute(
+        "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
+        (seq, tid, run),
+    )
+    pending = c.execute(
+        """SELECT e.text, r.guide, g.result FROM review_corrections r
+           JOIN events e ON e.seq=r.guide JOIN git_reviews g ON g.run=?
+           WHERE r.task=? AND r.accepted IS NULL""",
+        (run, tid),
+    ).fetchone()
+    if not pending:
+        return
+    report = json.loads(pending["result"])
+    if (
+        pending["guide"] >= run
+        or not report["passed"]
+        or report["base"] != task["base"]
+        or report["commit"] != task["commit"]
+    ):
+        c.execute("DELETE FROM review_corrections WHERE task=?", (tid,))
+        return
+    text = pending["text"]
+    (key,) = engine("rules", rules=[text])
+    # Until the second independent acceptance store only a grouping key and
+    # event references. Nothing is added to skills, activity or worker input.
+    fingerprint = hashlib.sha256(key.encode()).digest()
+    tests = report["tests"]
+    c.execute(
+        """UPDATE review_corrections SET fingerprint=?,accepted=?,checks=?,passed=?
+           WHERE task=?""",
+        (fingerprint, seq, len(tests), sum(t["pass"] for t in tests), tid),
+    )
+    if not c.execute(
+        """SELECT 1 FROM review_corrections WHERE project=? AND fingerprint=?
+           AND task!=? LIMIT 1""",
+        (project, fingerprint, tid),
+    ).fetchone():
+        return
+    rule = suggestion(c, tid, project, text, key, reuse=True)
+    if rule:
+        c.execute(
+            """UPDATE review_corrections SET rule=? WHERE project=?
+               AND fingerprint=? AND rule IS NULL""",
+            (rule, project, fingerprint),
+        )
+
+
+def propose(c, engine, event, task, text, run=None, tests=()):
+    if not text.strip():
+        return
+    project, tid = task["project"], task["id"]
+    (key,) = engine("rules", rules=[text])
+    rule = suggestion(c, tid, project, text, key, reuse=run is not None)
+    if rule is None:
+        return
     seq = event(c, tid, "suggestion", text)
     if run is not None:
         c.execute(
@@ -132,11 +221,14 @@ def check_change(c, engine, row, action, text):
 def skills(c, project=None, *, lesson=None):
     rows = c.execute(
         """SELECT l.*, k.id active_rule, t.data origin,
-        (SELECT count(*) FROM lesson_sources s WHERE s.rule=k.id AND s.accepted IS NOT NULL) accepted
+        coalesce(totals.n,0) accepted, coalesce(totals.corrections,0) corrections
         FROM lessons l LEFT JOIN lesson_keys k ON k.lesson=l.id AND k.current=1
+        LEFT JOIN (SELECT rule,count(*) n,sum(correction) corrections
+                   FROM lesson_evidence GROUP BY rule) totals ON totals.rule=k.id
         LEFT JOIN tasks t ON t.id=l.task
         WHERE l.state!='Dismissed' AND (? IS NULL OR l.project=?) AND (? IS NULL OR l.id=?)
-        ORDER BY (l.state='Suggested' AND accepted>=2) DESC, (l.state='Suggested') DESC, l.id DESC""",
+        ORDER BY (l.state='Suggested' AND coalesce(totals.corrections,0)>=2) DESC,
+                 (l.state='Suggested' AND coalesce(totals.n,0)>=2) DESC, (l.state='Suggested') DESC, l.id DESC""",
         (project, project, lesson, lesson),
     )
     result = []
@@ -147,22 +239,44 @@ def skills(c, project=None, *, lesson=None):
             """
             SELECT s.task, json_extract(t.data,'$.title') title, e.text rule,
                    json_extract(t.data,'$.sourceRev') revision,
-                   coalesce(p.title,'') milestone, s.checks, s.passed
-            FROM lesson_sources s JOIN events e ON e.seq=s.suggestion
+                   coalesce(p.title,'') milestone, s.checks, s.passed, s.correction
+            FROM lesson_evidence s JOIN events e ON e.seq=s.suggestion
             JOIN tasks t ON t.id=s.task LEFT JOIN task_plans p ON p.task=s.task
-            WHERE s.rule=? AND s.accepted IS NOT NULL ORDER BY s.accepted DESC LIMIT 6
+            WHERE s.rule=? ORDER BY s.correction DESC, s.accepted DESC LIMIT 6
         """,
             (skill.pop("active_rule"),),
         )
+        evidence = []
+        for source in sources:
+            item = dict(source)
+            if item.pop("correction"):
+                item["correction"] = True
+            evidence.append(item)
         result.append(
             {
                 **skill,
                 "recurring": row["accepted"] >= 2,
                 "limit": limit(origin),
-                "evidence": [dict(r) for r in sources],
+                "evidence": evidence,
             }
         )
     return result
+
+
+def repeated_guides(c, lesson):
+    """A deliberate attachment on two corrected tasks can explain a target."""
+    return dict(
+        c.execute(
+            """
+        SELECT g.skill,count(*) n FROM lesson_keys k
+        JOIN review_corrections r ON r.rule=k.id
+        JOIN task_guides g ON g.task=r.task
+        WHERE k.lesson=? AND k.current=1
+        GROUP BY g.skill HAVING count(*)>=2 ORDER BY n DESC,g.skill
+    """,
+            (lesson,),
+        )
+    )
 
 
 def verified(c, ref):

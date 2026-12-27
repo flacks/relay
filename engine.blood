@@ -59,6 +59,7 @@ struct Decision {
     result: str = ""
     effect: str = ""
     alert: str = ""
+    correction: bool = false
     step: Step = Step {}
     changes: Vec<Snapshot> = []
     opened: Vec<str> = []
@@ -195,7 +196,8 @@ fn act(input: Input) -> Decision {
         if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }
         job.commit = ""
         job.stage = "Ready"
-        return Decision { task: job, kind: "guide", text }
+        return Decision { task: job, kind: "guide", text,
+            correction: input.task.stage=="Review" && !input.task.base.is_empty() && short_direction(text) }
     }
     if op == "accept" && job.stage == "Review" {
         if !job.commit.is_empty() && input.oid!=job.commit {

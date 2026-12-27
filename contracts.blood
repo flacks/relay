@@ -92,3 +92,30 @@ fn rule_key(text: str) -> str {
     let result=std.text.join(terms," ")
     "prose:$result"
 }
+
+test "only concise change requests on checked project reviews can suggest a rule" {
+    let task=Task{stage:"Review",base:"abcdef"}
+    let request=Input{task:task.clone(),op:"revise",text:"Use a fixed clock."}
+    assert act(request.clone()).correction
+    assert !act(Input{op:"guide",..request.clone()}).correction
+    assert !act(Input{task:Task{stage:"Blocked",..task.clone()},..request.clone()}).correction
+    assert !act(Input{task:Task{stage:"Review"},..request.clone()}).correction
+    for text in ["Try again.", "Change it please", "Should we use a fixed clock?","Change this now\nAnd fix a second thing.","Use a\tshort clock here."] {
+        assert !act(Input{text:text.clone(),..request.clone()}).correction
+    }
+}
+
+// Keep questions, quick retries and multi-line review notes out of Learning.
+// Technical instructions still require a literal match through rule_key.
+fn short_direction(text: str) -> bool {
+    if text.len()>360 || text.ends_with("?") {return false}
+    let words: u64=0
+    let space=true
+    for i in 0..text.len() {
+        let b=text.byte(i)
+        if b<32 || b==127 {return false}
+        if b!=32 && space {words+=1}
+        space=b==32
+    }
+    words>=4
+}

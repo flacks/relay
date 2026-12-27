@@ -502,11 +502,10 @@ def apply(c, t, op, **kw):
     seq = event(c, tid, d["kind"], d["text"])
     if op == "revise":
         c.execute("DELETE FROM guide_feedback WHERE task=?", (tid,))
+    if d["kind"] == "guide":
+        learning.direction(c, t, d, seq)
     if d["kind"] == "accepted":
-        c.execute(
-            "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
-            (seq, tid, last_start(c, tid)),
-        )
+        learning.accept(c, engine, t, last_start(c, tid), seq)
     if op == "memory" and d["task"]["recall"]:
         req, _ = memory_search(t["project"], t["title"])
         c.execute(
@@ -1258,6 +1257,8 @@ def lesson_guides(data, draft=False):
         raise ValueError("Choose a reviewed lesson and a skill.")
     with transaction() as c:
         lesson = learning.verified(c, {k: v for k, v in data.items() if k not in extra})
+        if not draft and lesson["corrections"] and not data["query"]:
+            lesson["used"] = learning.repeated_guides(c, lesson["id"])
     refresh_library()
     current = LIBRARY
     if not draft:

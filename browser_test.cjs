@@ -138,9 +138,15 @@ const assert = require("node:assert/strict");
       const restored = await revision.getAttribute("title");
       await p.locator('a[href="/"]').click();
       await p.locator('[data-do="view"][data-id="Learning"]').click();
-      const lesson = p.locator('[data-do="skillview"]').first();
+      const lessons = p.locator('[data-do="skillview"]');
+      const lesson = lessons.filter({
+        hasText: "Check the units before changing a preset.",
+      });
       assert.match(await lesson.innerText(), /Recurring · 2 accepted reviews/);
       await lesson.click();
+      await p
+        .getByRole("heading", { name: "Project skill", exact: true })
+        .waitFor();
       const picker = p.locator("#lesson-guides");
       const rule = p.locator("#rule");
       const saved = await rule.inputValue();
@@ -189,6 +195,62 @@ const assert = require("node:assert/strict");
       assert.equal(await link.count(), 0);
       console.log(
         "Recurring lesson, draft handoff, reviewed commit and duplicate check passed",
+      );
+
+      // Both tasks received the same reviewer direction and a different worker rule.
+      await button("Back").click();
+      const correction = "Check the clock before scheduling reminders.";
+      const proposal = lessons.filter({ hasText: correction });
+      assert.match(await proposal.innerText(), /Repeated correction/);
+      await proposal.click();
+      await p
+        .locator(".learning h2")
+        .filter({ hasText: "Repeated correction" })
+        .waitFor();
+      const sources = p
+        .locator(".learning .review-card")
+        .filter({ hasText: "Your correction" });
+      assert.deepEqual(
+        await sources.locator(".review-quote").allTextContents(),
+        [correction, correction],
+      );
+      assert.match(await sources.first().innerText(), /Check clock units/);
+      assert.match(
+        await sources.last().innerText(),
+        /Fix the 25-minute focus timer/,
+      );
+      // The suggested skill must appear without expanding the picker or searching.
+      await link.waitFor();
+      assert.match(
+        await link.getAttribute("href"),
+        /\/2\/[a-f0-9]{40}\/testing\/clock$/,
+      );
+      await picker
+        .locator(".review-quote")
+        .filter({ hasText: "- " + correction })
+        .waitFor();
+      for (const w of [1280, 390, 320]) await viewport(w);
+      const [preview] = await Promise.all([
+        p.waitForEvent("popup"),
+        link.click(),
+      ]);
+      preview.setDefaultTimeout(3800);
+      preview.on("pageerror", (e) => errors.push(e.message));
+      await preview.locator("#draft").waitFor();
+      assert.deepEqual(
+        (await preview.locator("#draft").inputValue())
+          .split("\n")
+          .filter((line) => line.startsWith("- ")),
+        ["- " + correction, "- " + saved],
+      );
+      await preview.locator("#preview").click();
+      await preview
+        .locator("#diff")
+        .filter({ hasText: "+- " + correction })
+        .waitFor();
+      await preview.close();
+      console.log(
+        "Repeated reviewer correction, automatic match and uncommitted draft passed",
       );
       return;
     }
@@ -376,6 +438,9 @@ const assert = require("node:assert/strict");
       .trim()
       .slice(-40);
     const reviewId = new URL(p.url()).hash.split("/")[1];
+    await button("Request changes").click();
+    assert.match(await p.locator("#fields").innerText(), /Learning/);
+    await button("Cancel").click();
     await button("Accept review").click();
     assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
     await button("Mark done").click();

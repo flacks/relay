@@ -119,7 +119,7 @@ On a Ready task, open **Context → Skill excerpts** to preview local matches an
 
 Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, recurring suggestions from two or more accepted reviews appear first. Review their sources before enabling a rule. Editing an enabled skill returns it to review. Shared memory and Matrix delivery remain local previews.
 
-With an editable skill library, open **Learning → Update library** on a rule backed by an accepted review. Choose an existing guide, edit the proposed bullet and review the Git diff before committing locally.
+Repeat a short **Request changes** instruction on two tasks in one project and accept both after checks pass. **Learning** will suggest a rule with links to your corrections. With an editable skill library, open **Learning → Update library** on a rule backed by an accepted review. Choose an existing guide, edit the proposed bullet and review the Git diff before committing locally.
 
 For a live summary, open **Project handoff** in a plan. Include it via **Context → Preview project handoff** on a Ready task.
 

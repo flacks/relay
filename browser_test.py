@@ -58,9 +58,27 @@ with tempfile.TemporaryDirectory() as tmp:
         host.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):
             host.event(c, archived["id"], "assistant", "Sample text " + str(i))
-    cadence = host.change(
-        {"op": "add", "project": "Cadence", "text": "Fix the 25-minute focus timer"}
-    )
+    correction = "Check the clock before scheduling reminders."
+
+    def request_changes(title):
+        card = host.change({"op": "add", "project": "Cadence", "text": title})
+        replay(card["id"])
+        return action(view(card)["task"], "revise", text=correction)
+
+    def recheck(tid):
+        # The first run's edit is still present. Recheck it in a fresh run.
+        with host.transaction(True) as c:
+            host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
+            run = host.last_start(c, tid)
+        reply = {
+            "action": "finish",
+            "summary": "Verified the clock.",
+            "lesson": "Check the units before changing a preset.",
+        }
+        with patch.object(host, "completion", return_value=json.dumps(reply)):
+            host.work(tid, run)
+
+    cadence = request_changes("Fix the 25-minute focus timer")
     (excerpt,) = host.find_guides(cadence["id"], cadence["rev"], "testing/clock")
     action(
         cadence,
@@ -69,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
         version=excerpt["version"],
         line=excerpt["line"],
     )
-    replay(cadence["id"])
+    recheck(cadence["id"])
     if os.environ.get("RELAY_BUILD_TOOLS"):
         import test_navigation
         from test_isolated_build import exercise
@@ -100,11 +118,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert attached["text"] == excerpt["text"] and not attached["rating"]
 
         # The first browser run accepted the original Cadence review.
-        repeat = host.change(
-            {"op": "add", "project": "Cadence", "text": "Check clock units"}
-        )
-        replay(repeat["id"])
+        repeat = request_changes("Check clock units")
+        recheck(repeat["id"])
         reviewed = view(repeat)["task"]
+        assert all(
+            s["text"] != correction for s in host.read("/api/settings")["skills"]
+        )
         action(reviewed, "accept", oid=reviewed["commit"])
         lessons = host.read("/api/settings")["skills"]
 

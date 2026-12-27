@@ -71,6 +71,14 @@ relay rate-guide ID REV SKILL VERSION not-useful clear
 
 Use the task revision and the included excerpt’s ID, version and current rating from `relay show`. Use `none` for a first rating. Relay checks the previous choice so a stale tab cannot overwrite a different choice.
 
+## Learn from repeated corrections
+
+Use **Request changes** on a project review and give a short instruction such as “Check the clock before scheduling reminders.” Run the revised task and review it. When two different tasks in the same project pass their checks and you accept both, a matching instruction appears first in **Learning** as a **Repeated correction**. A worker repeating your instruction on the same task contributes no extra vote.
+
+Relay starts tracking new requests after the upgrade. Use a single line of at least four words and at most 360 UTF-8 bytes. Avoid questions and private details. Minor differences in plain wording such as an extra “the” can match. Commands, paths and code need identical wording. A new direction replaces the old one. Notes, inherited activity, blocked retries, failed checks and tasks without a Git review are excluded.
+
+Open the suggestion to see the original corrections, check results and a proposed bullet. The six evidence slots show your latest corrections first, followed by worker suggestions. Relay looks for matching skills locally. It also considers guides you attached to at least two of the corrected tasks. **Find skill** searches the library independently. Dismiss a suggestion to keep it from recurring. Enabling a project rule and editing a shared guide are separate decisions. No correction is sent to shared memory.
+
 ## Turn a project rule into a library edit
 
 Open **Learning** and select a rule. Recurring suggestions come first. Each needs at least two distinct accepted reviews in that project. You can also open a one-off rule with one accepted review. Check the evidence before applying the rule more widely. A pending review, a dismissed rule or a rewrite without supporting reviews cannot start this flow.

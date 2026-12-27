@@ -260,19 +260,34 @@ def destinations(lib, lesson, query, engine):
         signals.extend(
             [("Review", review["title"]), ("Milestone", review["milestone"])]
         )
-    rows = []
+    targets = {}
     for skill, match, focus, required in _rank(lib, signals, query, engine):
-        body = lib.docs[skill, "SKILL.md"]
-        if required and not _best(body, focus, required):
+        if required and not _best(lib.docs[skill, "SKILL.md"], focus, required):
             continue
+        targets[skill] = match["reasons"]
+        if query.strip() and len(targets) == 8:
+            break
+    # Keep the catalog order among equally supported matches. An attachment
+    # alone is a fallback when the task uses different words from the guide.
+    if not query.strip():
+        usage = lesson.get("used", {})
+        topical = set(targets)
+        for skill, count in usage.items():
+            if (skill, "SKILL.md") in lib.docs:
+                targets.setdefault(skill, []).append(f"Used on {count} corrected tasks")
+        order = sorted(
+            targets, key=lambda skill: (skill not in topical, -usage.get(skill, 0))
+        )[:3]
+    else:
+        order = list(targets)
+    rows = []
+    for skill in order:
+        reasons = targets[skill]
+        body = lib.docs[skill, "SKILL.md"]
         proposal = engine(
             "lesson-draft", rule=lesson["text"], body=body, check_only=True
         )
-        rows.append(
-            {"id": skill, "reasons": match["reasons"], "included": proposal["included"]}
-        )
-        if len(rows) == (8 if query.strip() else 3):
-            break
+        rows.append({"id": skill, "reasons": reasons, "included": proposal["included"]})
     return {"revision": lib.revision, "rows": rows}
 
 

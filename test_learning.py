@@ -13,6 +13,7 @@ from test_retrieval import PROJECT, action, view
 RULE = "Use a fixed clock."
 VARIANT = "use  a fixed clock"
 OTHER = "Check time zones."
+CORRECTION = "Check the clock before scheduling reminders."
 
 
 def skills():
@@ -52,12 +53,16 @@ class Learning(unittest.TestCase):
     def new(self, title, project=PROJECT, **kw):
         return host.change({**host.cli(["add", project, title]), **kw})
 
-    def finish(self, card, rule=RULE):
-        tid = card["id"]
+    def start(self, card):
         with patch.object(host.threading, "Thread"):
-            host.change(
-                host.cli(["start", str(tid), str(card["rev"]), "--confirm-cloud"])
+            return host.change(
+                host.cli(
+                    ["start", str(card["id"]), str(card["rev"]), "--confirm-cloud"]
+                )
             )
+
+    def finish(self, card, rule=RULE):
+        tid = self.start(card)["id"]
         with host.transaction() as c:
             run = host.last_start(c, tid)
         reply = {"action": "finish", "summary": "Private report", "lesson": rule}
@@ -120,6 +125,86 @@ class Learning(unittest.TestCase):
         )
         self.assertNotIn(RULE, view(self.new("Fresh"))["context"])
         self.assertNotIn("Private", str(skills()))
+
+    def corrected(self, card, text=CORRECTION, worker=""):
+        ready = action(self.finish(card, ""), "revise", text=text)
+        return self.finish(ready, worker)
+
+    def test_only_repeated_accepted_corrections_in_one_project_are_proposed(self):
+        first = action(self.corrected(self.new("Early")), "accept")
+        action(self.corrected(self.new("Separate", "Other")), "accept")
+        host.init()
+        variant = "check  clock before scheduling reminders"
+        second = self.corrected(self.new("Late"), variant, worker=RULE)
+        self.assertEqual([s["text"] for s in skills()], [RULE])
+        action(second, "accept")
+        correction, worker = skills()
+        self.assertEqual(correction["project"], PROJECT)
+        self.assertEqual(correction["state"], "Suggested")
+        self.assertTrue(correction["recurring"])
+        self.assertEqual(correction["accepted"], 2)
+        self.assertEqual(correction["corrections"], 2)
+        self.assertEqual(
+            [(e["task"], e["rule"]) for e in correction["evidence"] if e["correction"]],
+            [(second["id"], variant), (first["id"], CORRECTION)],
+        )
+        self.assertEqual(worker["text"], RULE)
+        self.assertEqual(worker["accepted"], 1)
+        self.assertEqual(worker["evidence"][0]["task"], second["id"])
+        self.assertNotIn(correction["text"], view(self.new("Next"))["context"])
+        action(correction, "skill", action="dismiss")
+        action(self.corrected(self.new("Later")), "accept")
+        self.assertEqual([s["text"] for s in skills()], [RULE])
+
+    def test_same_rule_from_worker_and_reviewer_counts_once_per_task(self):
+        for title in ("First", "Second"):
+            action(self.corrected(self.new(title), worker=CORRECTION), "accept")
+        (proposal,) = skills()
+        self.assertEqual(proposal["accepted"], 2)
+        self.assertEqual(proposal["corrections"], 2)
+        self.assertEqual(len(proposal["evidence"]), 2)
+        self.assertTrue(all(e["correction"] for e in proposal["evidence"]))
+        ref = {"lesson": proposal["id"], "rev": proposal["rev"], "accepted": 2}
+        action(self.corrected(self.new("Third")), "accept")
+        with host.transaction() as c, self.assertRaises(ValueError):
+            host.learning.verified(c, ref)
+
+    def test_recent_worker_repeats_keep_the_original_corrections_visible(self):
+        for title in ("First", "Second"):
+            action(self.corrected(self.new(title)), "accept")
+        for i in range(6):
+            action(self.finish(self.new(f"Worker {i}"), CORRECTION), "accept")
+        (lesson,) = skills()
+        self.assertEqual(lesson["accepted"], 8)
+        self.assertEqual(lesson["corrections"], 2)
+        self.assertEqual(len(lesson["evidence"]), 6)
+        self.assertEqual(
+            [e["title"] for e in lesson["evidence"] if e.get("correction")],
+            ["Second", "First"],
+        )
+
+    def test_corrections_exclude_inherited_superseded_and_unverified_directions(self):
+        first = action(self.corrected(self.new("First")), "accept")
+        child = action(first, "fork", text="Inherited")
+        action(self.finish(child, ""), "accept")
+        for op in ("note", "guide"):
+            card = action(self.new(op), op, text=CORRECTION)
+            action(self.finish(card, ""), "accept")
+        replaced = self.corrected(self.new("Superseded"))
+        ready = action(replaced, "revise", text="Keep dates in local time.")
+        action(self.finish(ready, ""), "accept")
+        original = self.finish(self.new("New direction"), "")
+        ready = action(original, "revise", text=CORRECTION)
+        redirected = action(ready, "guide", text="Use local dates instead.")
+        action(self.finish(redirected, ""), "accept")
+        running = self.start(self.new("Interrupted"))
+        retry = action(action(running, "stop"), "revise", text=CORRECTION)
+        action(self.finish(retry, ""), "accept")
+        host.PROJECT_BUNDLES[PROJECT].update(revision="b" * 40, files={"bad.json": "{"})
+        failed = self.corrected(self.new("Invalid syntax"))
+        self.assertFalse(view(failed)["review"]["passed"])
+        action(failed, "accept")
+        self.assertEqual(skills(), [])
 
     def test_revised_forked_and_failed_runs_do_not_add_evidence(self):
         parent = action(self.finish(self.new("Original")), "accept")
@@ -273,6 +358,29 @@ class Learning(unittest.TestCase):
             "revision": library.revision,
             "id": "testing/clock",
         }
+
+    def test_repeated_attachment_is_an_explained_target_even_without_word_overlap(self):
+        ref, target = self.library_fixture()
+        for title in ("Morning", "Weekend"):
+            card = self.new(title)
+            (row,) = host.find_guides(card["id"], card["rev"], "testing/other")
+            card = action(
+                card,
+                "include-guide",
+                skill=row["id"],
+                version=row["version"],
+                line=row["line"],
+            )
+            action(
+                self.corrected(card, "Always confirm the timezone before publishing."),
+                "accept",
+            )
+        ref["accepted"] = 2
+        (found,) = host.lesson_guides({**ref, "query": ""})["rows"]
+        self.assertEqual(found["id"], "testing/other")
+        self.assertIn("Used on 2 corrected tasks", found["reasons"])
+        (manual,) = host.lesson_guides({**ref, "query": "testing/clock"})["rows"]
+        self.assertEqual(manual["id"], target["id"])
 
     def test_only_approved_reviews_can_supply_a_library_draft(self):
         ref, target = self.library_fixture()

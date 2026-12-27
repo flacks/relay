@@ -164,6 +164,13 @@ function feedbackHistory() {
       .join("")}
   </details>`;
 }
+function recurrence(s) {
+  if (!s.recurring) return "";
+  const label = s.corrections
+    ? `Repeated correction · ${esc(s.corrections)} tasks`
+    : `Recurring · ${esc(s.accepted)} accepted reviews`;
+  return `<span class="worker recurring">${ico("learn")} ${label}</span>`;
+}
 function list() {
   if (mode === "Learning") {
     const hint =
@@ -178,8 +185,7 @@ function list() {
           .map((s) =>
             btn(
               "skillview",
-              `<span class="meta">${project(s.project)} <b>${esc(s.state)}</b></span><strong>${code(s.text)}</strong>
-            ${s.recurring ? `<span class="worker recurring">${ico("learn")} Recurring · ${esc(s.accepted)} accepted reviews</span>` : ""}`,
+              `<span class="meta">${project(s.project)} <b>${esc(s.state)}</b></span><strong>${code(s.text)}</strong>${recurrence(s)}`,
               "row " + (item?.skill === s.id ? "selected" : ""),
               esc(s.id),
             ),
@@ -225,12 +231,15 @@ function skillEvidence(s) {
     return `<div class="review-tools">${btn("source", "Open source task #" + source, "", source)}${s.accepted ? "<small>1 accepted review</small>" : ""}</div>`;
   }
   const latest =
-    s.accepted > s.evidence.length ? ` · latest ${s.evidence.length}` : "";
+    s.accepted > s.evidence.length
+      ? ` · ${s.corrections ? "showing" : "latest"} ${s.evidence.length}`
+      : "";
   return (
     `<h3>Recurring · ${esc(s.accepted)} accepted reviews${latest}</h3>` +
     s.evidence
       .map((e) => {
         const meta = [
+          e.correction ? "Your correction" : "Worker suggestion",
           e.revision && sourceLabel(e.revision),
           e.checks > 0 && `${esc(e.passed)}/${esc(e.checks)} checks passed`,
           esc(e.milestone),
@@ -285,7 +294,7 @@ function bindLessonGuides(s, picker) {
     }
   }
   picker.ontoggle = () => {
-    if (picker.open) search();
+    if (picker.open && picker.isConnected) search();
   };
   picker.querySelector("form").onsubmit = (e) => {
     e.preventDefault();
@@ -302,11 +311,22 @@ function learning() {
   const active = cfg.skills.filter(
     (x) => x.project === s?.project && x.state === "Enabled",
   ).length;
+  // Opening the selected row again on mobile should keep the search and draft.
+  const proposal =
+    s?.corrections && cfg.library?.editable
+      ? [s.id, s.rev, s.accepted, active, cfg.library.revision].join("/")
+      : "";
+  if (proposal && $("#lesson-guides")?.dataset.proposal === proposal) return;
+  const title = s?.corrections
+    ? "Repeated correction"
+    : s
+      ? "Project skill"
+      : "Learn from verified work";
   $("#detail").innerHTML =
-    `<div class="bar">${back()}<div class="meta">${ico("learn")} Learning</div></div><article class="learning"><h2>${s ? "Project skill" : "Learn from verified work"}</h2>` +
+    `<div class="bar">${back()}<div class="meta">${ico("learn")} Learning</div></div><article class="learning"><h2>${title}</h2>` +
     (s
       ? `<p class="meta">${project(s.project)} · ${esc(s.state)} · rev ${esc(s.rev)} · ${active}/3 active</p>
- <p>Future workers on this project receive enabled rules. Evidence stays here.${enabled ? " Saving an edit returns the rule to review." : ""}</p>
+ <p>${s.corrections ? `You requested this change on ${esc(s.corrections)} tasks you accepted. ` : ""}Future workers on this project receive enabled rules. Evidence stays here.${enabled ? " Saving an edit returns the rule to review." : ""}</p>
  <label>Rule<textarea id="rule" rows="4" aria-describedby="rule-size rule-hint"></textarea></label>
  <div class="review-tools"><small id="rule-size"></small><strong id="rule-hint" role="status"></strong></div>
  <div class="buttons">${s.state === "Suggested" ? btn("dismiss", "Dismiss") : ""}${btn("save", "Save edit")}${enabled ? btn("disable", "Disable") : btn("enable", "Enable skill", "primary")}</div>
@@ -314,7 +334,12 @@ function learning() {
    s.accepted >= 1 && cfg.library?.editable
      ? `<details id="lesson-guides" class="guide">
  <summary><strong>Update library</strong></summary>
- <small>Draft this rule in an existing skill. You can edit it and review the diff before committing locally.</small>
+ ${
+   proposal
+     ? `<div class="review-quote">- ${esc(s.text.trim().replace(/\r?\n/g, " "))}</div>
+ <small>Review the diff before adding this lesson to a skill shared across projects.</small>`
+     : "<small>Draft this rule in an existing skill. You can edit it and review the diff before committing locally.</small>"
+ }
  <form><input type="search" aria-label="Find a skill or topic" placeholder="Skill or topic" maxlength="120" autocomplete="off"><button>Find skill</button></form>
  <div role="status"></div><div id="lesson-results"></div>
  </details>`
@@ -327,7 +352,13 @@ function learning() {
   if (!s) return;
   const input = $("#rule");
   const picker = $("#lesson-guides");
-  if (picker) bindLessonGuides(s, picker);
+  if (picker) {
+    bindLessonGuides(s, picker);
+    if (proposal) {
+      picker.dataset.proposal = proposal;
+      picker.open = true;
+    }
+  }
   input.defaultValue = s.text.replace(/\r\n?/g, "\n");
   function validate() {
     const changed = input.value !== input.defaultValue;
@@ -1519,7 +1550,9 @@ function form(op) {
     revise: [
       "What should change?",
       "Return to Ready",
-      "",
+      t?.stage === "Review" && t.base
+        ? "<p>Repeated short corrections can appear in Learning after you accept two tasks that pass checks in this project.</p>"
+        : "",
       "Direction for the next run",
     ],
   };

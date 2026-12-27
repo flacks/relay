@@ -2134,3 +2134,59 @@ article h2 {
     padding: 0;
   }
 }
+
+.prior-head,
+.review-tools {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.prior-head,
+.review-preview {
+  margin: 12px 0;
+}
+.review-card {
+  margin-top: 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 11px 13px;
+  background: var(--paper);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.review-quote {
+  white-space: pre-wrap;
+  color: var(--soft);
+  line-height: 1.6;
+}
+.review-quote::first-line {
+  color: var(--ink);
+  font-weight: 580;
+}
+.review-tools,
+#review-picker form {
+  display: flex;
+  align-items: center;
+  margin-top: 9px;
+}
+.review-tools strong {
+  color: var(--orange);
+  font-size: 12px;
+  font-weight: 580;
+}
+.review-tools button {
+  margin-left: auto;
+}
+#review-picker {
+  margin-block: 12px;
+}
+#review-picker form {
+  gap: 6px;
+}
+#review-picker input {
+  flex: 1;
+}
+#review-picker [role="status"] {
+  margin-top: 14px;
+  color: var(--soft);
+  font-size: 13px;
+}

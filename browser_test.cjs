@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.milestone,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -922,6 +922,102 @@ const assert = require("node:assert/strict");
         );
         await viewport(320);
         console.log("Static file selection and scope disclosure passed");
+        // Exercise selective retrieval offline without sending a real report.
+        const rows = [21, 22].map((key, i) => ({
+          id: key,
+          rev: key + 2,
+          revision: i ? external.revision : "b".repeat(40),
+          text: `#${key} Keep <markup> literal\nReport · ${"界".repeat(120)}`,
+        }));
+        saved.references = [];
+        const searches = [],
+          actions = [];
+        await p.route("**/api/reviews", (call) => {
+          const query = call.request().postDataJSON();
+          searches.push(query);
+          return call.fulfill({ json: query.query ? [] : rows });
+        });
+        await p.route("**/api/action", (call) => {
+          const action = call.request().postDataJSON();
+          actions.push(action);
+          saved.references =
+            action.op === "include-review"
+              ? [...saved.references, rows.find((r) => r.id === action.source)]
+              : saved.references.filter((r) => r.id !== action.source);
+          saved.task.rev++;
+          saved.context = saved.references.map((r) => r.text).join("\n");
+          return call.fulfill({ json: saved.task });
+        });
+        await p.reload();
+        await button("Context").click();
+        await button("Find reviews").waitFor();
+        assert.deepEqual(searches, []);
+        await button("Find reviews").click();
+        const quote = p.locator("article .review-quote");
+        assert.equal(await quote.first().textContent(), rows[0].text);
+        assert.deepEqual(searches, [{ id, query: "" }]);
+        assert.equal(
+          await p.locator(".review-card a").first().getAttribute("href"),
+          "#task/21/activity",
+        );
+        assert.match(
+          await p.locator(".review-card").first().innerText(),
+          /Different revision/,
+        );
+        await viewport(320);
+        const search = p.locator("#review-picker input");
+        await search.fill("sample search");
+        await search.press("Enter");
+        await p.getByText("No matching reviews.").waitFor();
+        assert.deepEqual(searches.at(-1), { id, query: "sample search" });
+        assert.deepEqual(actions, []);
+        await search.fill("");
+        await button("Search").click();
+        const before = saved.task.rev;
+        await button("Include").first().click();
+        await button("Remove").waitFor();
+        assert.deepEqual(actions[0], {
+          op: "include-review",
+          id,
+          rev: before,
+          source: 21,
+          sourceRev: 23,
+        });
+        assert.equal(
+          await p.locator("article pre").textContent(),
+          rows[0].text,
+        );
+        await button("Find reviews").click();
+        await button("Include").click();
+        await p.getByText("Prior reviews · 2/2").waitFor();
+        assert.equal(await button("Find reviews").count(), 0);
+        await button("Start worker").click();
+        const disclosure = p.locator("#fields .review-preview");
+        assert.match(
+          await disclosure.locator("summary").innerText(),
+          /2 prior review excerpts.*Different revision/,
+        );
+        await disclosure.locator("summary").click();
+        assert.equal(
+          await disclosure.locator(".review-quote").first().textContent(),
+          rows[0].text,
+        );
+        assert.equal(await disclosure.locator("button").count(), 0);
+        await viewport(320);
+        await button("Cancel").click();
+        await button("Remove").first().click();
+        await button("Find reviews").waitFor();
+        assert.equal(await quote.textContent(), rows[1].text);
+        assert.equal(actions.at(-1).op, "remove-review");
+        assert.equal(actions.at(-1).source, 21);
+        saved.task.stage = "Review";
+        await p.reload();
+        await quote.waitFor();
+        assert.equal(await button("Find reviews").count(), 0);
+        assert.equal(await button("Remove").count(), 0);
+        console.log(
+          "Prior reviews, exact excerpts, two-item limit and start disclosure passed",
+        );
       }
     } else assert.equal(await sourceLink.count(), 0);
 

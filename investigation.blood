@@ -222,3 +222,66 @@ test "saved investigations have a separate read-only review" {
     assert !act(Input{task:cloud.clone(),rev:1,op:"start",confirm:true,edit:true}).error.is_empty()
     assert !act(Input{task:job.clone(),op:"memory"}).error.is_empty()
 }
+
+// Compare only the accepted, displayable excerpts supplied by the host.
+// An explicit search must have a textual hit. Shared paths help rank suggestions.
+@derive(std.Json)
+struct PriorReview {
+    id: u64
+    title: str
+    text: str
+    milestone: str = ""
+    files: Vec<str> = []
+}
+
+@derive(std.Json)
+struct ReviewSearch {
+    title: str
+    query: str = ""
+    files: Vec<str> = []
+    milestone: str = ""
+    reviews: Vec<PriorReview>
+}
+
+fn review_scores(input: ReviewSearch) -> Vec<u64> {
+    let query=std.text.ascii_lower_str(input.query.trim())
+    let terms=if query.is_empty() { keywords(input.title) } else { keywords(query) }
+    let scores=Vec.new<u64>()
+    for review in input.reviews {
+        let files=std.text.join(review.files," ")
+        let score=4*relevance(review.title,terms)+3*relevance(review.milestone,terms)+
+            2*relevance(files,terms)+relevance(review.text,terms)
+        if query.starts_with("#") {
+            score=if query=="#${review.id}" {1}else{0}
+        } else if !query.is_empty() {
+            let visible=std.text.ascii_lower_str("${review.title}\n${review.milestone}\n$files\n${review.text}")
+            if visible.contains(query) { score+=256 }
+        } else {
+            // Keep recent reviews discoverable when wording changes.
+            score+=1
+            if !input.milestone.is_empty() && input.milestone==review.milestone {score+=36}
+            for path in input.files {
+                if review.files.contains(path) { score+=12 }
+            }
+        }
+        scores.push(score)
+    }
+    scores
+}
+
+test "review search separates related work, literal queries and exact task numbers" {
+    let hits: Vec<PriorReview>=[PriorReview{id:17,title:"Tune fonts",text:"Check type",files:["web/ui.css"]},
+        PriorReview{id:1,title:"Validate flags",text:"Preserve boolean values",milestone:"Routing"}]
+    let search=ReviewSearch{title:"Check flags",files:["web/ui.css"],milestone:"Routing",reviews:hits}
+    let scores=review_scores(search)
+    assert scores[1]>scores[0]
+    search.query="boolean"
+    let explicit=review_scores(search)
+    assert explicit[0]==0 && explicit[1]>0
+    search.query="#1"
+    let exact=review_scores(search)
+    assert exact[0]==0 && exact[1]==1
+    search.query="xyzz"
+    let miss=review_scores(search)
+    assert miss[0]==0 && miss[1]==0
+}

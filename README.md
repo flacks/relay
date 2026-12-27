@@ -119,6 +119,8 @@ For both projects, a fork keeps the files and Activity history. Give it fresh in
 
 Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, review evidence before enabling a suggestion. Editing an enabled skill returns it to review. Shared memory and Matrix delivery remain local previews.
 
+On a Ready code task, **Context → Find reviews** searches accepted work in the same project. Preview and include up to two short excerpts. See `PROJECTS.md` for CLI commands.
+
 To import a disposable Codex JSONL export of up to 7.5 MB, use the same state directory as the server.
 
 ```sh

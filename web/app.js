@@ -249,6 +249,7 @@ function activity(t) {
     report: "Worker report",
     guide: "Direction",
     recall: "Searched history",
+    reference: "Prior review",
     memory: "Memory",
     checkpoint: "Checkpoint",
     fork: "Forked task",
@@ -623,6 +624,84 @@ document.addEventListener("input", (e) => {
   }
 });
 
+function reviewCard(t, row, action) {
+  const other = row.revision !== t.sourceRev;
+  return `<div class="review-card">
+    <div class="review-quote">${esc(row.text)}</div>
+    <div class="review-tools">
+      <a class="open-source" href="#task/${row.id}/activity" target="_blank" rel="noopener" title="Open task #${row.id} in a new tab">View task ↗</a>
+      ${other ? "<strong>Different revision</strong>" : ""}
+      ${action ? btn(action, action === "include-review" ? "Include" : "Remove", "", `${row.id}/${row.rev}`) : ""}
+    </div>
+  </div>`;
+}
+function priorReviews(t, preview = false) {
+  const rows = item?.references;
+  if (!Array.isArray(rows)) return "";
+  const ready = !preview && t.stage === "Ready";
+  if (!ready && !rows.length) return "";
+  const selected = rows
+    .map((row) => reviewCard(t, row, ready && "remove-review"))
+    .join("");
+  if (preview) {
+    const other = rows.some((row) => row.revision !== t.sourceRev);
+    return `<details class="review-preview"><summary>Sending ${rows.length} prior review excerpt${rows.length === 1 ? "" : "s"}${other ? " · Different revision" : ""}</summary>${selected}</details>`;
+  }
+  const find = ready && rows.length < 2;
+  return `<div class="history prior-head"><h3>Prior reviews · ${rows.length}${ready ? "/2" : ""}</h3>
+    ${find ? btn("find-reviews", ico("search") + "Find reviews", "find") : ""}</div>
+    ${selected}${find ? '<div id="review-picker" hidden></div>' : ""}`;
+}
+function findReviews(t, button) {
+  const picker = $("#review-picker");
+  if (!picker.hidden) {
+    picker.hidden = true;
+    picker.replaceChildren();
+    button.innerHTML = ico("search") + "Find reviews";
+    return;
+  }
+  button.textContent = "Close search";
+  picker.hidden = false;
+  picker.innerHTML = `<small>Accepted reviews in ${esc(t.project)}. Only excerpts you include go to the worker.</small>
+    <form><input type="search" autocomplete="off" maxlength="120" aria-label="Search accepted reviews" placeholder="Task, file or keyword"><button>Search</button></form>
+    <div role="status"></div><div class="review-results"></div>`;
+  const input = picker.querySelector("input");
+  const status = picker.querySelector('[role="status"]');
+  const results = picker.querySelector(".review-results");
+  let request = 0;
+  async function search() {
+    const tick = ++request,
+      query = input.value.trim();
+    results.replaceChildren();
+    status.textContent = "Finding reviews…";
+    try {
+      const rows = await api("reviews", { id: t.id, query });
+      if (tick !== request || !results.isConnected) return;
+      const matches = rows.filter(
+        (r) => !item.references.some((s) => s.id === r.id),
+      );
+      status.textContent = matches.length
+        ? query
+          ? "Matching reviews"
+          : "Suggested for this task"
+        : rows.length
+          ? "These reviews are already included."
+          : "No matching reviews.";
+      results.innerHTML = matches
+        .map((row) => reviewCard(t, row, "include-review"))
+        .join("");
+    } catch (e) {
+      if (tick === request) status.textContent = e.message;
+    }
+  }
+  picker.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    search();
+  };
+  input.focus();
+  search();
+}
+
 function panel(t) {
   if (tab === "Files" && (t.base || item.investigation))
     return codeScope(t.sourceRev) + filesPanel(t);
@@ -648,7 +727,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${planSnapshot(item.plan)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${priorReviews(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -1068,7 +1147,7 @@ function form(op) {
         : "") +
         (item?.investigation
           ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-          : `${startNote(t)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
+          : `${startNote(t)}${priorReviews(t, true)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
     ],
     accept: [
       "Accept review",
@@ -1249,6 +1328,23 @@ document.addEventListener("click", async (e) => {
       document.body.classList.add("reading");
       detail();
       bookmark();
+    } else if (action === "find-reviews") {
+      findReviews(t, button);
+    } else if (action === "include-review" || action === "remove-review") {
+      const [source, sourceRev] = id.split("/").map(Number);
+      button.disabled = true;
+      try {
+        await api("action", {
+          op: action,
+          id: t.id,
+          rev: t.rev,
+          source,
+          sourceRev,
+        });
+        if (current()?.id === t.id) await refresh(t.id);
+      } finally {
+        button.disabled = false;
+      }
     } else if (action === "find") {
       searchHistory(t);
     } else if (action === "older") {

@@ -18,6 +18,24 @@ Expand **Summary** in the plan to see counts by status, open work and recent app
 ./relay add "SubQ Proxy" "Validate Responses flags" --plan 1
 ```
 
+## Reuse an accepted review
+
+Open a Ready task in a registered code project and select **Context → Find reviews**. Relay ranks up to eight results from the same project, including closed milestones. The default ordering uses task wording, shared paths and the attached milestone. Search by keyword, file or exact task number such as `#17`. Search runs locally and leaves no saved query.
+
+Read the excerpt and follow **View task** to check its source. Choose **Include** to save a copy with this task. You can attach up to two excerpts of 640 UTF-8 bytes each. An excerpt shows the original source revision, changed paths when present, check totals and part of the worker’s report. **Different revision** means you should verify that the earlier result still applies. An accepted report may describe findings that have since changed.
+
+Only selected excerpts are added to the worker input. Check the preview before starting a cloud worker. A follow-up starts with no selected excerpts. **Remove** takes the excerpt out of future prompts. It cannot recall a previous request or erase information already quoted in a past report. These actions leave shared memory and project skills alone.
+
+```sh
+./relay reviews ID
+./relay reviews ID "routing"
+./relay include-review ID REV SOURCE SOURCE_REV
+./relay show ID
+./relay remove-review ID REV SOURCE SOURCE_REV
+```
+
+Use the Ready task’s numeric ID and latest revision for `ID` and `REV`. Each selection change advances that revision. For `SOURCE` and `SOURCE_REV`, use the numeric `id` and `rev` on the search result or the attached copy.
+
 ## Register a project
 
 Build Relay as described in the README. Set `repo` to the repository root and `revision` to a reviewed full Git commit ID. Use a private directory outside the checkout for `bundles`.

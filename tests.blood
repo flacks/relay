@@ -107,3 +107,34 @@ test "selected source prompts disclose static checks without promising a build" 
     assert prompt.contains("web/Cargo.toml")
     assert !prompt.contains("docs.blood")
 }
+
+test "two selected reviews leave room for the newest direction at full file and title limits" {
+    let chars=""
+    for i in 0..240 { chars.push("🟩") }
+    let texts=Vec.new<Snapshot>()
+    for i in 0..8 {
+        let body=""
+        for j in 0..1621 { body.push("x") }
+        texts.push(Snapshot{path:"$i.md",text:body})
+    }
+    let evidence=""
+    for i in 0..633 { evidence.push("r") }
+    let tail=""
+    for i in 0..893 { tail.push("g") }
+    let job=Task{project:"Demo",scope:"files-0123456789abcdef",title:chars.clone(),
+        sourceRev:"1234567890123456789012345678901234567890",brief:chars.clone()}
+    let input=Input{task:job, snapshots:texts,projectBrief:chars.clone(),milestone:chars.clone(),
+        skills:[chars.clone(),chars.clone(),chars.clone()],references:["one$evidence-END","two$evidence-END"],
+        events:[Event{kind:"guide",text:"${tail}GUIDEND"}]}
+    let prompt=context(input)
+    assert prompt.len()<=20000
+    assert prompt.contains("one$evidence-END")
+    assert prompt.contains("two$evidence-END")
+    assert prompt.contains("GUIDEND")
+    input.events.push(Event{kind:"repair",text:"Check failed $evidence$evidence"})
+    let retry=context(input)
+    assert retry.len()<=20000
+    assert retry.contains("Check failed")
+    assert retry.contains("two$evidence-END")
+    assert retry.contains("GUIDEND")
+}

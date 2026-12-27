@@ -10,6 +10,7 @@ import sys
 import threading
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import batched
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,6 +18,7 @@ import adapters
 import git_project
 import project_bundle
 import project_plan
+import reviews
 import source_ask
 from adapters import (
     PROJECTS,
@@ -136,12 +138,23 @@ def event(c, tid, kind, text):
     ).lastrowid
 
 
-def log(c, tid, before):
+def activity_text(t, event):
+    # Older static reviews used the generic build label. Preserve the stored log.
+    if event["kind"] == "testing" and git_project.selected(t.get("scope")):
+        event["text"] = event["text"].replace(
+            "Building and running isolated checks against ",
+            "Running static file checks against ",
+            1,
+        )
+    return event
+
+
+def log(c, t, before):
     rows = c.execute(
         "SELECT * FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT 61",
-        (tid, before),
+        (t["id"], before),
     ).fetchall()
-    return [dict(e) for e in reversed(rows[:60])], len(rows) > 60
+    return [activity_text(t, dict(e)) for e in reversed(rows[:60])], len(rows) > 60
 
 
 def worker_start(c, t):
@@ -168,7 +181,7 @@ def matches(c, tid, phrase, limit, first=0):
         for r in c.execute(
             """
         SELECT seq,kind,text,at,instr(lower(text),lower(?)) AS idx
-        FROM events WHERE task=? AND seq>=? AND kind NOT IN ('recall','skill','suggestion')
+        FROM events WHERE task=? AND seq>=? AND kind NOT IN ('recall','skill','suggestion','reference')
         AND instr(lower(text),lower(?))>0 ORDER BY seq DESC LIMIT ?
     """,
             (phrase, tid, first, phrase, limit),
@@ -428,6 +441,7 @@ def init(seed=False, recover=True):
             "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
         )
         project_plan.init(c)
+        reviews.init(c)
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(
                 c,
@@ -473,6 +487,43 @@ def apply(c, t, op, **kw):
             (tid, dump(a)),
         )
     return d
+
+
+def find_reviews(tid, query=""):
+    if (
+        type(tid) is not int
+        or not 0 < tid < 2**63
+        or not isinstance(query, str)
+        or len(query) > 120
+    ):
+        raise ValueError("Choose a task and search with up to 120 characters.")
+    with transaction() as c:
+        t = task(c, tid)
+        reviews.ready(t)
+        plan = project_plan.snapshot(c, tid)
+        paths = list(
+            json.loads(
+                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+            )
+        )
+        # Stream only the displayable excerpts to the local Blood ranker.
+        # Stable sorting keeps equal scores in acceptance order across batches.
+        best = []
+        for batch in batched(reviews.candidates(c, t["project"]), 128):
+            scores = engine(
+                "reviews",
+                title=t["title"],
+                query=query,
+                files=paths,
+                milestone=plan["title"] if plan else "",
+                reviews=batch,
+            )
+            best.extend(
+                (score, row) for score, row in zip(scores, batch, strict=True) if score
+            )
+            best.sort(key=lambda entry: entry[0], reverse=True)
+            del best[8:]
+        return [row for _, row in best]
 
 
 def change(data):
@@ -577,6 +628,9 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
+        if op in ("include-review", "remove-review"):
+            reviews.change(c, t, data)
+            return apply(c, t, op, text=str(data["source"]))["task"]
         if op == "fork":
             return new(c, t["project"], data["text"], tid)
         if op == "learn":
@@ -724,7 +778,7 @@ def packet(c, t):
     # UI paging and worker history are independent. Never pipe an entire
     # multi-megabyte thread through the engine just to display the last page.
     first = worker_start(c, t)
-    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND seq>=? AND kind NOT IN ('suggestion','skill')"
+    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND seq>=? AND kind NOT IN ('suggestion','skill','reference')"
 
     def recent(extra, params, limit):
         return c.execute(
@@ -738,7 +792,7 @@ def packet(c, t):
     for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):
         for r in recent(" AND instr(lower(text),?)>0", [word], 12):
             pool[r["seq"]] = dict(r)
-    history = [pool[i] for i in sorted(pool)]
+    history = [activity_text(t, pool[i]) for i in sorted(pool)]
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
     source = {}
@@ -746,6 +800,8 @@ def packet(c, t):
         if not valid_edit(t["project"], files, t.get("scope", "")):
             raise ValueError("Saved task files no longer match the project.")
         source["snapshots"] = snapshots(t, files, set(files))
+        if git_project.is_code(t):
+            source["references"] = [row["text"] for row in reviews.attached(c, t["id"])]
         plan = project_plan.snapshot(c, t["id"])
         if plan:
             source["projectBrief"] = plan["brief"]
@@ -894,18 +950,15 @@ def work(tid, run_id, opened=None):
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "check":
                     if t["base"]:
-                        event(
-                            c,
-                            tid,
-                            "testing",
-                            (
-                                "Building and running isolated checks against "
-                                if t["project"] in git_project.READ_ONLY
-                                or git_project.is_code(t)
-                                else "Checking the detached worktree against "
-                            )
-                            + t["base"][:9],
-                        )
+                        if git_project.selected(t.get("scope")):
+                            status = "Running static file checks"
+                        elif t[
+                            "project"
+                        ] in git_project.READ_ONLY or git_project.is_code(t):
+                            status = "Building and running isolated checks"
+                        else:
+                            status = "Checking the detached worktree"
+                        event(c, tid, "testing", status + " against " + t["base"][:9])
                         break
                     if t["project"] == "Relay":
                         apply(
@@ -979,6 +1032,14 @@ def work(tid, run_id, opened=None):
 
 def cli(args):
     op = args[0]
+    if op in ("include-review", "remove-review") and len(args) == 5:
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "source": int(args[3]),
+            "sourceRev": int(args[4]),
+        }
     if op == "assign" and len(args) in (5, 7):
         mode = {"effort": args[5], "speed": args[6]} if len(args) == 7 else {}
         return dict(
@@ -1122,10 +1183,13 @@ def read(path, before=2**63 - 1):
             tid = int(path.split("/")[-1])
             t = task(c, tid)
             files, params = packet(c, t)
-            events, more = log(c, tid, before)
+            events, more = log(c, t, before)
             return {
                 "task": t,
                 "scope": git_project.scope_info(t, files),
+                "references": reviews.attached(c, tid)
+                if git_project.is_code(t)
+                else None,
                 "plan": project_plan.snapshot(c, tid),
                 "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
                 "investigation": investigation(c, tid)
@@ -1211,6 +1275,7 @@ class Browser(BaseHTTPRequestHandler):
                         "/api/action",
                         "/api/cli",
                         "/api/history",
+                        "/api/reviews",
                         "/api/source/ask",
                     )
                     or self.headers.get("X-Relay") != "1"
@@ -1221,6 +1286,16 @@ class Browser(BaseHTTPRequestHandler):
                 data = json.loads(self.rfile.read(size))
                 if path == "/api/source/ask":
                     result = ask_source(data)
+                elif path == "/api/reviews":
+                    if set(data) != {"id", "query"}:
+                        raise ValueError("Choose a task to search its project.")
+                    result = find_reviews(data["id"], data["query"])
+                elif (
+                    path == "/api/cli" and len(data) in (2, 3) and data[0] == "reviews"
+                ):
+                    result = find_reviews(
+                        int(data[1]), data[2] if len(data) == 3 else ""
+                    )
                 elif path == "/api/history":
                     with transaction() as c:
                         result = matches(c, data["id"], data["phrase"], 20)

@@ -14,6 +14,7 @@ struct Task {
     turn: u64 = 0
     recall: bool = false
     edit: bool = false
+    repair: bool = false
     model: str = ""
     base: str = ""
     commit: str = ""

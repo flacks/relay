@@ -1,4 +1,4 @@
-"""Git adapter for a single disposable project registered by the host."""
+"""Git adapter for disposable projects registered by the host."""
 
 import json
 import os
@@ -6,7 +6,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
+
+import isolated_build as blood
 
 PROJECT = "Cadence"
 FILE = "presets.json"
@@ -17,6 +20,11 @@ INITIAL = """{
   "long_break_seconds": 900
 }
 """
+# Only an operator-provided manifest enables executable builds.
+REGISTERED = {PROJECT: {FILE: INITIAL}}
+if os.environ.get("RELAY_BUILD_TOOLS"):
+    REGISTERED[blood.PROJECT] = {blood.FILE: blood.INITIAL}
+BUILD_SLOT = threading.Lock()
 GIT_ENV = {
     "PATH": os.environ["PATH"],
     "LANG": "C.UTF-8",
@@ -42,25 +50,32 @@ def git(repo, *args, message=None):
     ).stdout
 
 
-def repository(state):
-    return state / "cadence"
+def repository(state, project=PROJECT):
+    if project not in REGISTERED:
+        raise ValueError("Project not registered.")
+    return state / project.lower()
 
 
-def seed(state):
+def seed(state, project):
     """Initialise only under the lab state directory. No discovery or remotes."""
-    repo = repository(state)
+    repo = repository(state, project)
+    sources = REGISTERED[project].copy()
+    if project == blood.PROJECT:
+        sources.update(blood.FIXED)
     if not repo.exists():
         with tempfile.TemporaryDirectory(dir=state) as staging:
-            tmp = Path(staging) / "cadence"
+            tmp = Path(staging) / project.lower()
             tmp.mkdir()
             git(tmp, "init", "-q", "--initial-branch=main", "--object-format=sha1")
-            (tmp / FILE).write_text(INITIAL)
-            git(tmp, "add", "--", FILE)
-            git(tmp, "commit", "-qm", "Set initial timer presets")
+            for name, body in sources.items():
+                (tmp / name).write_text(body)
+            git(tmp, "add", "--", *sources)
+            git(tmp, "commit", "-qm", f"Initial {project} fixture")
             tmp.rename(repo)
     base = git(repo, "rev-parse", "--verify", "refs/heads/main").strip()
-    if git(repo, "show", base + ":" + FILE) != INITIAL:
-        raise ValueError("Cadence seed has changed.")
+    for name, body in sources.items():
+        if git(repo, "show", base + ":" + name) != body:
+            raise ValueError(f"{project} seed has changed.")
     return base
 
 
@@ -84,27 +99,39 @@ def tests(worktree):
 
 def verify(state, task, files):
     """Test a detached checkout. Return a tree ID, never a mutable path."""
-    repo = repository(state)
+    repo = repository(state, task["project"])
+    executable = task["project"] == blood.PROJECT
+    filename = next(iter(REGISTERED[task["project"]]))
+    if executable:
+        with BUILD_SLOT:
+            return compare(repo, task, files, filename, blood.tests, "Blood checks")
+    return compare(repo, task, files, filename, tests, "timer tests")
+
+
+def compare(repo, task, files, filename, suite, suite_name):
     base = task["base"]
-    if not re.fullmatch("[0-9a-f]{40}", base) or set(files) != {FILE}:
+    if not re.fullmatch("[0-9a-f]{40}", base) or set(files) != {filename}:
         raise ValueError("Unregistered snapshot.")
-    with tempfile.TemporaryDirectory(prefix=f"cadence-{task['id']}-") as parent:
+    with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"
         git(repo, "worktree", "add", "--quiet", "--detach", wt, base)
         try:
-            if git(wt, "ls-tree", "HEAD", "--", FILE).split()[:2] != ["100644", "blob"]:
-                raise ValueError("Expected a regular timer configuration file.")
-            before = tests(wt)
-            (wt / FILE).write_bytes(files[FILE].encode())
-            git(wt, "add", "--", FILE)
+            if git(wt, "ls-tree", "HEAD", "--", filename).split()[:2] != [
+                "100644",
+                "blob",
+            ]:
+                raise ValueError("Expected the registered file to be a regular file.")
+            before = suite(wt)
+            (wt / filename).write_bytes(files[filename].encode())
+            git(wt, "add", "--", filename)
             tree = git(wt, "write-tree").strip()
             diff = git(
-                wt, "diff", "--no-ext-diff", "--cached", "--no-color", "--", FILE
+                wt, "diff", "--no-ext-diff", "--cached", "--no-color", "--", filename
             )
-            after = tests(wt)
+            after = suite(wt)
             passed = sum(t["pass"] for t in after)
             ok = passed == len(after)
-            report = f"{passed} of {len(after)} timer tests passed."
+            report = f"{passed} of {len(after)} {suite_name} passed."
             if task["edit"] and not diff:
                 ok = False
                 report += " No changes to review."
@@ -113,6 +140,7 @@ def verify(state, task, files):
                 report += " Pending changes require an edit run."
             return {
                 "base": base,
+                "suite": suite_name,
                 "tree": tree,
                 "diff": diff,
                 "before": before,
@@ -123,7 +151,9 @@ def verify(state, task, files):
             }
         finally:
             # Only our disposable worktree's one registered file can be dirty.
-            git(wt, "restore", "--staged", "--worktree", "--source=HEAD", "--", FILE)
+            git(
+                wt, "restore", "--staged", "--worktree", "--source=HEAD", "--", filename
+            )
             git(repo, "worktree", "remove", wt)
 
 
@@ -139,7 +169,7 @@ def pin(state, task, run, result):
         and result["base"] == task["base"]
     ):
         raise ValueError("Expected a tested edit.")
-    repo = repository(state)
+    repo = repository(state, task["project"])
     title = " ".join(task["title"].split())
     oid = git(
         repo, "commit-tree", result["tree"], "-p", task["base"], message=title + "\n"
@@ -149,7 +179,7 @@ def pin(state, task, run, result):
 
 
 def confirm(state, task, run, result, expected):
-    repo = repository(state)
+    repo = repository(state, task["project"])
     ref = review_ref(task["id"], run)
     if (
         not expected

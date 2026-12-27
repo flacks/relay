@@ -123,6 +123,47 @@ const assert = require("node:assert/strict");
     await p.reload();
     await button("Open menu").click();
     await button("Dark mode").waitFor();
+    if (process.env.RELAY_BUILD_TOOLS) {
+      await button("Dark mode").click();
+      await p.locator('nav [data-id="Folio"]').click();
+      await p
+        .locator(".row")
+        .filter({ hasText: "Count partial pages" })
+        .click();
+      await button("View changes →").click();
+      assert.match(await p.locator(".patch .path").innerText(), /pages\.blood/);
+      assert.equal(await p.locator(".compare .removed").count(), 3);
+      await p.locator(".test-log summary").click();
+      await p
+        .locator(".test-log pre")
+        .filter({ hasText: "Release build succeeded" })
+        .waitFor();
+      for (const width of [320, 390, 790, 920, 1420]) await viewport(width);
+      await p
+        .locator(".row")
+        .filter({ hasText: "Compilation failure" })
+        .click();
+      await button("View changes →").click();
+      await p.locator(".skipped").first().waitFor();
+      assert.equal(await p.locator(".skipped").count(), 5);
+      assert.equal(await button("Accept review").count(), 0);
+      await button("Return to Ready").click();
+      await p.locator("#fields textarea").fill("Test repair controls");
+      await p.locator("#submit").click();
+      await button("Start worker").click();
+      const repair = p.locator('#fields input[name="repair"]');
+      const edit = p.locator('#fields input[name="edit"]');
+      assert.ok(await repair.isDisabled());
+      await edit.check();
+      await repair.check();
+      await edit.uncheck();
+      assert.ok(await repair.isDisabled());
+      assert.ok(!(await repair.isChecked()));
+      await button("Cancel").click();
+      console.log(
+        "Folio release, full-range test, skipped case and failure views passed",
+      );
+    }
     console.log(
       "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",
     );

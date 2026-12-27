@@ -4,7 +4,7 @@ A private, single-operator coding workspace. The board opens on work that needs 
 
 ## Try the lab
 
-The lab uses disposable task copies stored in SQLite. Cadence also has a private test repository managed by the host. Workers only see files registered for the task. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
+The lab uses disposable task copies stored in SQLite. Cadence and Folio each have a private test repository managed by the host. Workers only see files registered for the task. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
 
 Build with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Clang, Python 3.12+, Git and curl. No npm install is needed for the board.
 
@@ -40,6 +40,29 @@ Choose Cadence and create a task called “Fix the 25-minute focus timer”. Cho
 
 New tasks use the original broken preset. This intentionally leaves the lab repeatable. Never point the fixture at a personal repository.
 
+## Run the isolated Blood fixture
+
+Folio tests a function that counts pages of 20 items. Only pages.blood is editable. The host supplies a fixed manifest, entry point, test arguments and expected values. A passing edit creates a local Git review in the same way as Cadence.
+
+On the trial's x86-64 NixOS setup, put Blood, [Bubblewrap](https://github.com/containers/bubblewrap), prlimit and nix-store on PATH. Run the following after building Relay. Regenerate the tool manifest after toolchain changes. It contains host-specific store paths and belongs outside version control.
+
+```sh
+mkdir -p build
+python3 build_tools.py > build/tools.json
+export RELAY_BUILD_TOOLS="$PWD/build/tools.json"
+python3 -m unittest -v
+python3 browser_test.py
+python3 host.py
+```
+
+Without the manifest, new boards omit Folio. There is no execution fallback if sandbox setup fails. Use a dedicated service user with memory and task limits. The private trial has a 1 GiB service limit, 64 tasks and one build slot. Stopping a task discards the pending result. A check in progress can finish inside its time limit.
+
+The compiler gets the three read-only source files, its Nix closure, private scratch space and a temporary output directory. Each program invocation gets a new set of namespaces with the executable, its libc and a single numeric input. Neither receives the checkout, Git metadata, operator home, credential directory or host network. The compiler has a 35-second deadline. Each test has a four-second deadline and an 8 KiB output file limit. The host checks exit status and exact output independently.
+
+In Start worker, allow edits and optionally one repair. After a failing edit, local Strata can use the test feedback to try again if at least two of the six calls remain. Only the final verified edit can produce a commit or a suggested lesson.
+
+This is an experimental lab for a bounded source file. The processes share the Linux kernel. Keep unrelated checkouts, arbitrary build scripts, dependency resolution and untrusted third-party projects outside this trial.
+
 ## What runs
 
 - Blood owns the CLI, transition rules, context selection and budget, request formats, tool validation, file transformations, lesson approval and transcript decoding. The CLI uses curl to talk to the local service.
@@ -64,6 +87,6 @@ This creates a Ready task from visible user and assistant text. The importer rea
 
 ## Before real projects
 
-1. Isolate executable builds from credentials, state, network and the operator’s checkout. The current Git lab only validates data.
+1. Validate the isolation and dependency requirements of each new language and test suite on a disposable repository.
 2. Verify deterministic replay, recovery and attribution on that checkout with local inference.
 3. Add authenticated access and provider-specific consent before changing exposure, sending context to external providers or introducing real Matrix or memory-mcp delivery.

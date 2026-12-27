@@ -56,3 +56,17 @@ test "an edited checkout needs the tested commit at review and acceptance" {
     assert !act(Input{op:"accept",rev:1,task:ready.clone(),oid:"different"}).error.is_empty()
     assert act(Input{op:"accept",rev:1,task:ready,oid}).task.stage=="Done"
 }
+
+test "repair is local, opt-in and cannot exceed the six calls" {
+    let input=Input{task:Task{project:"Folio"},op:"start",edit:true,repair:true}
+    let job=act(input).task
+    assert job.repair
+    let first=act(Input{task:Task{turn:4,..job.clone()},op:"check_failed",rev:1,text:"mismatch"})
+    assert first.effect=="retry"
+    assert first.task.turn==5
+    assert !first.task.repair
+    assert act(Input{task:first.task,op:"check_failed",rev:2}).task.stage=="Blocked"
+    assert act(Input{task:Task{turn:5,..job},op:"check_failed",rev:1}).task.stage=="Blocked"
+    assert !act(Input{task:Task{project:"Folio"},op:"start",edit:true}).task.repair
+    assert !act(Input{task:Task{project:"Folio",worker:"openai"},op:"start",confirm:true,edit:true,repair:true}).task.repair
+}

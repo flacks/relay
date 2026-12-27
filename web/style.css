@@ -1452,3 +1452,16 @@ article h2 {
     grid-template-columns: 1fr 64px 76px;
   }
 }
+
+.Folio {
+  background: #ffe5f1;
+  color: #962d68;
+}
+.compare .skipped {
+  color: var(--muted);
+  font-size: 12px;
+}
+:root:not([data-theme="light"]) .Folio {
+  background: #45273c;
+  color: #ffa5d6;
+}

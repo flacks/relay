@@ -23,7 +23,7 @@ PROJECTS = {
     "Canopy": {
         "layout.css": "/* Mobile layout */\n.card { max-width: 100%; padding: 12px; }\n"
     },
-    git_project.PROJECT: {git_project.FILE: git_project.INITIAL},
+    **git_project.REGISTERED,
 }
 
 

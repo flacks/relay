@@ -5,3 +5,4 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 Rebuild with `blood build --release -o relay` before running `python3 -m unittest`.
 Test browser changes with `python3 browser_test.py` using Playwright and Chromium.
 Use disposable snapshots and mocked providers by default. Keep state, credentials and personal transcripts out of Git.
+For Folio, generate the Nix tool manifest and set `RELAY_BUILD_TOOLS` as described in README.md. Verify both compiler and runtime isolation before running generated edits.

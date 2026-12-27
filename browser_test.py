@@ -30,6 +30,18 @@ with tempfile.TemporaryDirectory() as tmp:
         {"op": "add", "project": "Cadence", "text": "Fix the 25-minute focus timer"}
     )
     replay(cadence["id"])
+    if os.environ.get("RELAY_BUILD_TOOLS"):
+        from test_isolated_build import exercise
+
+        for title, fix in (
+            (
+                "Count partial pages",
+                "if items == 0 { return 0 }\n    1 + (items - 1) / 20",
+            ),
+            ("Compilation failure", "syntax error"),
+        ):
+            folio = host.change({"op": "add", "project": "Folio", "text": title})
+            exercise(folio["id"], fix)
     server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

@@ -155,13 +155,13 @@ def new(c, project, title, parent=0):
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
     base = ""
-    if project == git_project.PROJECT:
+    if project in git_project.REGISTERED:
         if parent and source.get("commit"):
             run = last_start(c, parent)
             base = source["commit"]
             git_project.confirm(DB.parent, source, run, receipt(c, run), base)
         else:
-            base = source["base"] if parent else git_project.seed(DB.parent)
+            base = source["base"] if parent else git_project.seed(DB.parent, project)
     tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
     record = {
         "id": tid,
@@ -251,7 +251,7 @@ def change(data):
     for key in ("text", "project", "worker", "model", "action"):
         if key in data and not isinstance(data[key], str):
             raise ValueError("Expected text.")
-    for key in ("confirm", "edit"):
+    for key in ("confirm", "edit", "repair"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
     with transaction(True) as c:
@@ -314,7 +314,7 @@ def change(data):
             **extra,
             **{
                 k: data[k]
-                for k in ["worker", "model", "confirm", "edit", "text"]
+                for k in ["worker", "model", "confirm", "edit", "repair", "text"]
                 if k in data
             },
         )
@@ -366,23 +366,24 @@ def verify_checkout(t, run_id, files, lesson):
             return
         if result["passed"] and t["edit"]:
             git_project.pin(DB.parent, t, run_id, result)
-        c.execute(
-            "INSERT INTO git_reviews(run,result) VALUES(?,?)", (run_id, dump(result))
-        )
         summary = result["summary"]
         if result["commit"]:
             summary += " Local commit " + result["commit"] + "."
         for check_result in result["tests"]:
-            if not check_result["pass"]:
+            if not check_result["pass"] and not check_result.get("skipped"):
                 summary += (
                     " " + check_result["name"] + " — " + check_result["detail"] + "."
                 )
-        apply(
-            c,
-            t,
-            "passed" if result["passed"] else "failed",
-            text=summary,
-            oid=result["commit"],
+        outcome = (
+            "passed"
+            if result["passed"]
+            else ("check_failed" if result["diff"] else "failed")
+        )
+        decision = apply(c, t, outcome, text=summary[:1800], oid=result["commit"])
+        if decision["effect"] == "retry":
+            return True
+        c.execute(
+            "INSERT INTO git_reviews(run,result) VALUES(?,?)", (run_id, dump(result))
         )
         if result["passed"]:
             suggest(c, t, lesson)
@@ -425,8 +426,9 @@ def packet(c, t):
     }
 
 
-def work(tid, run_id):
-    opened = set()
+def work(tid, run_id, opened=None):
+    if opened is None:
+        opened = set()
     try:
         while True:
             with transaction() as c:
@@ -469,7 +471,12 @@ def work(tid, run_id):
                             c,
                             tid,
                             "testing",
-                            "Checking the detached worktree against " + t["base"][:9],
+                            (
+                                "Building and running isolated checks against "
+                                if t["project"] == "Folio"
+                                else "Checking the detached worktree against "
+                            )
+                            + t["base"][:9],
                         )
                         break
                     ok, report = check(t["project"], files, t["edit"])
@@ -508,7 +515,8 @@ def work(tid, run_id):
                         )
                     )
                 apply(c, t, "observed", text=result)
-        verify_checkout(t, run_id, files, step["lesson"])
+        if verify_checkout(t, run_id, files, step["lesson"]):
+            work(tid, run_id, opened)
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
         with transaction(True) as c:
             t = task(c, tid)

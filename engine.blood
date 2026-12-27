@@ -20,6 +20,7 @@ struct Input {
     oid: str = ""
     confirm: bool = false
     edit: bool = false
+    repair: bool = false
     events: Vec<Event> = []
     skills: Vec<str> = []
     files: Vec<str> = []
@@ -113,6 +114,7 @@ fn act(input: Input) -> Decision {
         job.commit = ""
         job.turn = 1
         job.edit = input.edit
+        job.repair = input.repair && input.edit && job.project=="Folio" && job.worker=="strata"
         return Decision { kind: "started", text: "${job.worker} · ${job.model}", task: job, effect: "generate" }
     }
     if op == "stop" && running {
@@ -123,6 +125,15 @@ fn act(input: Input) -> Decision {
     if op == "observed" && running && job.turn < 6 {
         job.turn += 1
         return Decision { task: job, kind: "evidence", text: input.text.clone(), effect: "generate" }
+    }
+    if op == "check_failed" && running {
+        // One correction has to fit both the edit and final report inside
+        // the original six calls. It cannot start a new run.
+        if !job.repair || job.turn > 4 { return block(job,text) }
+        job.repair=false
+        job.turn+=1
+        return Decision {task:job,kind:"repair",effect:"retry",
+            text:"Checks failed. Correct the edit, then finish again. Test output: $text"}
     }
     if op == "failed" && running { return block(job, text) }
     if op == "passed" && running {

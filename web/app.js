@@ -10,6 +10,7 @@ const esc = (v) =>
   );
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
+  Folio: "M5 3h11v14H5zM9 20h10V7M8 7h5m-5 4h5",
   Cadence:
     "M12 6v6l4 2M9 2h6M12 2v2M19 5l2 2M21 13a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
   commit: "M2 12h6m8 0h6M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z",
@@ -201,6 +202,7 @@ function activity(t) {
     edit: "Edited",
     checks: "Checks passed",
     testing: "Git worktree",
+    repair: "Repair attempt",
     blocked: "Needs you",
     suggestion: "Skill suggested",
     created: "Task created",
@@ -302,7 +304,7 @@ function resultCard(r) {
       : "No commit created";
   return `<div class="checked result ${r.passed ? "" : "failure"}">${ico(r.passed ? "done" : "error")}<div><strong>${esc(r.summary)}</strong>${note}</div>${btn("tab", "View changes →", "", "Changes")}</div>`;
 }
-function gitDiff(diff) {
+function gitDiff(filename, diff) {
   const lines = diff.split("\n").slice(4);
   if (lines.at(-1) === "") lines.pop();
   let minus = 0,
@@ -317,11 +319,12 @@ function gitDiff(diff) {
       return `<span class="${cls}">${esc(line)}</span>`;
     })
     .join("");
-  return `<div class="patch"><div class="path">${ico("file")}presets.json <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
+  return `<div class="patch"><div class="path">${ico("file")}${esc(filename)} <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
 }
 function changes(t) {
   const r = item.review;
-  const snapshot = `<h3>Task copy</h3><pre>${esc(item.files["presets.json"])}</pre>`;
+  const [filename, source] = Object.entries(item.files)[0];
+  const snapshot = `<h3>Task copy · ${esc(filename)}</h3><pre>${esc(source)}</pre>`;
   const refs = `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}<span>Base <code>${shortID(t.base)}</code></span>${r?.commit ? ` → <span>Commit <code>${shortID(r.commit)}</code></span>` : ""}</summary><pre>Base    ${esc(t.base)}${r?.commit ? "\nCommit  " + esc(r.commit) : ""}</pre></details>`;
   if (!r)
     return (
@@ -330,11 +333,13 @@ function changes(t) {
       "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>"
     );
   const verdict = (check) =>
-    `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
+    check.skipped
+      ? '<span class="skipped">Skipped</span>'
+      : `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
   return (
     refs +
-    (r.diff ? gitDiff(r.diff) : snapshot) +
-    `<div class="compare"><h3>Timer tests</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
+    (r.diff ? gitDiff(filename, r.diff) : snapshot) +
+    `<div class="compare"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
  ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
  <details data-seq="test-log" class="test-log"><summary>Test output</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
   );
@@ -409,7 +414,7 @@ function detail() {
  <article>${panel(t)}</article>
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
  <input aria-label="Task note" placeholder="${t.stage === "Working" ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
- <div class="buttons"><small>${t.stage === "Working" ? "Call " + t.turn + " / 6" : t.stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>${footer}</div></footer>`;
+ <div class="buttons"><small>${t.stage === "Working" ? (item.events.at(-1)?.kind === "testing" ? "Running checks…" : "Call " + t.turn + " / 6") : t.stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>${footer}</div></footer>`;
   const note = $("#note input"),
     choice = $("#note select"),
     draft = drafts.get(t.id);
@@ -552,7 +557,7 @@ function form(op) {
     start: [
       "Start worker",
       "Start",
-      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>Relay will check the timer presets against <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>`,
+      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${t.project === "Folio" ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${t?.project === "Folio" && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
     ],
     accept: [
       "Accept review",
@@ -576,6 +581,12 @@ function form(op) {
   const [title, verb, body, label] = forms[op];
   $("#fields").innerHTML =
     `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
+  const repair = $('#fields input[name="repair"]');
+  if (repair)
+    $('#fields input[name="edit"]').onchange = (e) => {
+      repair.disabled = !e.target.checked;
+      if (repair.disabled) repair.checked = false;
+    };
   $("#submit").textContent = verb;
   submit = async (values) => {
     const model = values.model?.split("|");
@@ -588,6 +599,7 @@ function form(op) {
       worker: model?.[0],
       model: model?.[1],
       edit: !!values.edit,
+      repair: !!values.repair,
       confirm: op === "start",
       oid: op === "accept" ? t?.commit : undefined,
     });

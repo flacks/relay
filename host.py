@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import adapters
 import git_project
+import project_bundle
+import project_plan
 import source_ask
 from adapters import (
     PROJECTS,
@@ -29,6 +31,25 @@ ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
 # Set only from an offline, operator-supplied source export.
 SOURCE = None
+PROJECT_BUNDLES = {}
+
+
+def load_projects(directory):
+    """Only operator-installed bundles can register external projects."""
+    bundles = {}
+    reserved = {
+        name.casefold()
+        for name in (*PROJECTS, *git_project.READ_ONLY, *git_project.PINNED, "Relay")
+    }
+    for path in sorted(directory.glob("relay-project-*")):
+        bundle = project_bundle.load(path)
+        name = bundle["project"]
+        key = bundle["profile"]
+        if name.casefold() in reserved or key not in git_project.EXTERNAL:
+            raise ValueError("Duplicate project name or missing project checks.")
+        reserved.add(name.casefold())
+        bundles[name] = bundle
+    return bundles
 
 
 def load_source(path):
@@ -126,7 +147,7 @@ def log(c, tid, before):
 def worker_start(c, t):
     # Activity stays searchable by the operator across forks. A worker on a
     # pinned fork gets the inherited files and its own instructions only.
-    if not t["parent"] or t["project"] not in git_project.PINNED:
+    if not t["parent"] or not git_project.is_pinned(t):
         return 0
     seq = c.execute(
         "SELECT max(seq) FROM events WHERE task=? AND kind='fork'", (t["id"],)
@@ -213,6 +234,31 @@ def available_scopes():
     ]
 
 
+def registered_projects():
+    """The catalog discloses file names and test policy, never source text."""
+    scopes = available_scopes()
+    result = []
+    if scopes:
+        result.append(
+            {
+                "project": git_project.CODE,
+                "revision": SOURCE["revision"],
+                "scopes": scopes,
+            }
+        )
+    if os.environ.get("RELAY_BUILD_TOOLS"):
+        for project, bundle in PROJECT_BUNDLES.items():
+            key = bundle["profile"]
+            result.append(
+                {
+                    "project": project,
+                    "revision": bundle["revision"],
+                    "scopes": [git_project.EXTERNAL[key].describe(key)],
+                }
+            )
+    return result
+
+
 def valid_edit(project, files, scope=""):
     return (
         set(files) == set(git_project.writable(project, scope))
@@ -233,21 +279,31 @@ def new(
     scope="",
 ):
     snapshot = None
-    tracked = project in git_project.PINNED
+    bundle = PROJECT_BUNDLES.get(project)
+    tracked = project in git_project.PINNED or bundle is not None
     pinned = project == "Relay" and (bool(parent) or investigation is not None)
     if (project not in PROJECTS and not pinned and not tracked) or not 1 <= len(
         title.strip()
     ) <= 240:
         raise ValueError("Choose a project and a short task title.")
     files = PROJECTS.get(project)
-    if project == git_project.CODE and not parent:
+    if bundle is not None:
+        if not os.environ.get("RELAY_BUILD_TOOLS"):
+            raise ValueError("Project checks unavailable.")
+        if not parent and (
+            scope != bundle["profile"] or source_rev != bundle["revision"]
+        ):
+            raise ValueError("Project snapshot changed. Refresh the project list.")
+    elif project == git_project.CODE and not parent:
         scope = scope or git_project.DEFAULT_SCOPE
         git_project.code_scope(scope)
     elif scope:
-        raise ValueError("Scope is only available when creating a Relay code task.")
+        raise ValueError("Select a scope only when creating a code task.")
     if tracked and not parent:
-        snapshot = pinned_snapshot(project, scope)
-        if not snapshot or SOURCE["revision"] != source_rev:
+        snapshot = (
+            bundle["files"] if bundle is not None else pinned_snapshot(project, scope)
+        )
+        if not snapshot or (bundle is None and SOURCE["revision"] != source_rev):
             raise ValueError("Source snapshot changed. Reload the board.")
         files = {path: snapshot[path] for path in git_project.writable(project, scope)}
     elif not tracked and source_rev:
@@ -268,8 +324,10 @@ def new(
         if source["stage"] == "Working" or source["project"] != project:
             raise ValueError("Stop the parent first.")
         source_rev = source.get("sourceRev", "")
-        if project == git_project.CODE:
+        if git_project.is_code(source):
             scope = source.get("scope") or git_project.DEFAULT_SCOPE
+            if bundle is not None and bundle["profile"] != scope:
+                raise ValueError("Project policy changed. Start a new task.")
         choice = {k: source[k] for k in adapters.DEFAULT if k in source}
         files = json.loads(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
@@ -286,7 +344,7 @@ def new(
             base = (
                 source["base"]
                 if parent
-                else git_project.seed(DB.parent, project, source_rev, snapshot)
+                else git_project.seed(DB.parent, project, source_rev, snapshot, scope)
             )
     tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
     record = {
@@ -350,6 +408,7 @@ def init(seed=False, recover=True):
         c.execute(
             "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
         )
+        project_plan.init(c)
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(
                 c,
@@ -406,12 +465,15 @@ def change(data):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
     if "scope" in data and (
-        op != "add"
-        or data.get("project") != git_project.CODE
-        or not isinstance(data["scope"], str)
-        or data["scope"] not in git_project.SCOPES
+        op != "add" or not isinstance(data["scope"], str) or not data["scope"]
     ):
-        raise ValueError("Select an available scope when creating a Relay code task.")
+        raise ValueError("Select an available scope when creating a code task.")
+    if "planRev" in data and (op != "add" or type(data["planRev"]) is not int):
+        raise ValueError("Only new tasks can include a saved plan.")
+    if (op in ("plan", "close-milestone") or "planRev" in data) and not any(
+        r["project"] == data["project"] for r in registered_projects()
+    ):
+        raise ValueError("Choose a registered code project.")
     if op == "from-source":
         if (
             set(data) != {"op", "query", "refs", "text", "key"}
@@ -439,6 +501,14 @@ def change(data):
         # A tab from before scopes were introduced describes every code
         # task as docs.blood. It cannot confirm a different set of files.
         scope = git_project.scope_info(current)
+        if scope and current["project"] != git_project.CODE:
+            active = PROJECT_BUNDLES.get(current["project"])
+            if (
+                not active
+                or active["profile"] != scope["id"]
+                or not os.environ.get("RELAY_BUILD_TOOLS")
+            ):
+                raise ValueError("This project is no longer registered.")
         if (
             scope
             and data.get("expectedScope", git_project.DEFAULT_SCOPE) != scope["id"]
@@ -447,14 +517,21 @@ def change(data):
         adapters.selection(current)
         adapters.check_route(current["worker"], data)
     with transaction(True) as c:
+        if op in ("plan", "close-milestone"):
+            return project_plan.change(c, data)
         if op == "add":
-            return new(
+            created = new(
                 c,
                 data["project"],
                 data["text"],
                 source_rev=data.get("sourceRev", ""),
                 scope=data.get("scope", ""),
             )
+            if "planRev" in data:
+                project_plan.attach(
+                    c, created["id"], created["project"], data["planRev"]
+                )
+            return created
         if op == "skill":
             row = c.execute(
                 "SELECT * FROM lessons WHERE id=?", (data["id"],)
@@ -581,7 +658,7 @@ def verify_checkout(t, run_id, files, lesson):
             git_project.pin(DB.parent, t, run_id, result)
         # Without a working baseline a build failure may be a host problem.
         # Keep both reports and leave any follow-up to the operator.
-        failed_base = t["project"] == git_project.CODE and any(
+        failed_base = git_project.is_code(t) and any(
             check["name"] == "Blood build" and not check["pass"]
             for check in result["before"]
         )
@@ -603,7 +680,7 @@ def verify_checkout(t, run_id, files, lesson):
             else ("check_failed" if result["diff"] and not failed_base else "failed")
         )
         if (
-            t["project"] == git_project.CODE
+            git_project.is_code(t)
             and not t["edit"]
             and not result["passed"]
             and not result["diff"]
@@ -653,10 +730,14 @@ def packet(c, t):
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
     source = {}
-    if t["project"] in git_project.PINNED:
+    if git_project.is_pinned(t):
         if not valid_edit(t["project"], files, t.get("scope", "")):
             raise ValueError("Saved task files no longer match the project.")
         source["snapshots"] = snapshots(t, files, set(files))
+        plan = project_plan.snapshot(c, t["id"])
+        if plan:
+            source["projectBrief"] = plan["brief"]
+            source["milestone"] = plan["title"]
     if pinned:
         info = investigation(c, t["id"])
         focus = info.get("focus")
@@ -771,7 +852,7 @@ def work(tid, run_id, opened=None):
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 files, params = packet(c, t)
-                if t["project"] in git_project.PINNED:
+                if git_project.is_pinned(t):
                     opened.update(files)
                 request = engine(op="request", **params)
             raw = completion(t["worker"], request)
@@ -808,7 +889,7 @@ def work(tid, run_id, opened=None):
                             (
                                 "Building and running isolated checks against "
                                 if t["project"] in git_project.READ_ONLY
-                                or t["project"] == git_project.CODE
+                                or git_project.is_code(t)
                                 else "Checking the detached worktree against "
                             )
                             + t["base"][:9],
@@ -852,7 +933,7 @@ def work(tid, run_id, opened=None):
                         if effect == "patch"
                         else [{"path": step["path"], "text": d["result"]}]
                     )
-                    if t["project"] in git_project.PINNED and not valid_edit(
+                    if git_project.is_pinned(t) and not valid_edit(
                         t["project"],
                         {**files, **{row["path"]: row["text"] for row in changes}},
                         t.get("scope", ""),
@@ -917,10 +998,25 @@ def cli(args):
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
     if op == "add":
         result = {"op": op, "project": args[1], "text": args[2]}
-        if len(args) > 3:
-            if args[1] != git_project.CODE or len(args) != 5 or args[3] != "--scope":
-                raise ValueError("Use add 'Relay code' TITLE --scope NAME.")
-            result["scope"] = args[4]
+        options = args[3:]
+        if len(options) % 2:
+            raise ValueError("Use add PROJECT TITLE [--scope NAME] [--plan REV].")
+        for flag, value in zip(options[::2], options[1::2], strict=True):
+            if flag == "--scope" and "scope" not in result:
+                result["scope"] = value
+            elif (
+                flag == "--plan"
+                and "planRev" not in result
+                and isinstance(value, str)
+                and re.fullmatch("[1-9][0-9]{0,17}", value)
+            ):
+                result["planRev"] = int(value)
+            else:
+                raise ValueError("Use add PROJECT TITLE [--scope NAME] [--plan REV].")
+        if args[1] in PROJECT_BUNDLES:
+            bundle = PROJECT_BUNDLES[args[1]]
+            result["sourceRev"] = bundle["revision"]
+            result.setdefault("scope", bundle["profile"])
         if args[1] in git_project.PINNED and pinned_snapshot(
             args[1], result.get("scope", "")
         ):
@@ -966,12 +1062,18 @@ def read(path, before=2**63 - 1):
                 )
             ]
         if path == "/api/settings":
-            scopes = available_scopes()
-            pinned = {}
+            registered = registered_projects()
+            pinned = {row["project"]: row["revision"] for row in registered}
             if pinned_snapshot(git_project.DOCS):
                 pinned[git_project.DOCS] = SOURCE["revision"]
-            if scopes:
-                pinned[git_project.CODE] = SOURCE["revision"]
+            scopes = next(
+                (
+                    row["scopes"]
+                    for row in registered
+                    if row["project"] == git_project.CODE
+                ),
+                [],
+            )
             return {
                 "providers": providers,
                 "peek": (PEEK / "surface.wasm").is_file(),
@@ -979,6 +1081,8 @@ def read(path, before=2**63 - 1):
                 "docs": pinned.get(git_project.DOCS),
                 "code": pinned.get(git_project.CODE),
                 "scopes": scopes,
+                "registered": registered,
+                "plans": [project_plan.read(c, row["project"]) for row in registered],
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": [
@@ -998,6 +1102,7 @@ def read(path, before=2**63 - 1):
             return {
                 "task": t,
                 "scope": git_project.scope_info(t),
+                "plan": project_plan.snapshot(c, tid),
                 "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
                 "investigation": investigation(c, tid)
                 if t["project"] == "Relay"
@@ -1095,6 +1200,13 @@ class Browser(BaseHTTPRequestHandler):
                 elif path == "/api/history":
                     with transaction() as c:
                         result = matches(c, data["id"], data["phrase"], 20)
+                elif path == "/api/cli" and len(data) == 2 and data[0] == "plan":
+                    if not any(r["project"] == data[1] for r in registered_projects()):
+                        raise ValueError("Choose a registered code project.")
+                    with transaction() as c:
+                        result = project_plan.read(c, data[1])
+                elif path == "/api/cli" and data == ["projects"]:
+                    result = registered_projects()
                 elif path == "/api/cli" and data == ["scopes"]:
                     result = available_scopes()
                 elif path == "/api/cli" and data[0] in (
@@ -1195,6 +1307,11 @@ if __name__ == "__main__":
         path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "relay-source"
         if path.is_file():
             SOURCE = load_source(path)
+    directory = os.environ.get("RELAY_PROJECTS_DIR") or os.environ.get(
+        "CREDENTIALS_DIRECTORY"
+    )
+    if directory:
+        PROJECT_BUNDLES = load_projects(Path(directory))
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)
     server.serve_forever()

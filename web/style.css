@@ -282,6 +282,13 @@ header {
 }
 header h1 {
   margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+header button {
+  flex-shrink: 0;
 }
 #filter {
   margin: 0 22px 5px;
@@ -311,6 +318,68 @@ header h1 {
 #list {
   overflow-y: auto;
   padding: 0 14px 22px;
+}
+.plan-button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  text-align: left;
+  width: calc(100% - 16px);
+  margin: 8px 8px 0;
+  gap: 3px 8px;
+  padding: 10px 12px;
+}
+.plan-button span + small + span {
+  grid-column: 1 / -1;
+  font-weight: 450;
+  color: var(--soft);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.plan-field span,
+.milestone-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.plan-field input {
+  font-size: 14px;
+  font-weight: 400;
+}
+.milestone-actions,
+.past-plans,
+.plan-snapshot {
+  margin-top: 10px;
+  font-size: 13px;
+}
+.plan-hint,
+.plan-text,
+.past-plans,
+.plan-error {
+  overflow-wrap: anywhere;
+}
+.plan-error:not(:empty) {
+  margin-top: 10px;
+  color: var(--orange);
+}
+.past-plans div,
+.plan-snapshot[open] {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.past-plans small {
+  display: block;
+}
+.plan-snapshot div:not(.plan-text) {
+  color: var(--soft);
+  margin-top: 8px;
+  font-size: 12px;
+}
+.plan-text {
+  white-space: pre-wrap;
 }
 .group h3 {
   margin: 23px 9px 10px;
@@ -1356,8 +1425,16 @@ article h2 {
   overflow-wrap: anywhere;
 }
 .scope-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
   margin-top: 12px;
   font-size: 13px;
+}
+.scope-title strong {
+  font-weight: 580;
+  color: var(--ink);
 }
 .scope-info {
   display: grid;
@@ -1372,6 +1449,7 @@ article h2 {
   align-items: baseline;
   color: var(--ink);
 }
+#fields select[name="project"],
 #project-source select {
   min-width: 0;
   text-overflow: ellipsis;

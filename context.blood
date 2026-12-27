@@ -18,7 +18,7 @@ fn evidence(e: Event) -> str {
 fn context(input: Input) -> str {
     let task = input.task
     if task.project=="Relay" {return source_review(input)}
-    if task.project=="Relay docs" || task.project=="Relay code" {return pinned_context(input)}
+    if task.project=="Relay docs" || pinned_code(task) {return pinned_context(input)}
     let mode = if task.edit { "Edits enabled. You may replace a unique exact string per file." } else { "Read only. Never edit." }
     let prompt = r#"Complete the task on the project using the available tools. Reply only with ONE JSON object per turn.
 {"action":"read","path":"file"}
@@ -91,8 +91,10 @@ test "context cuts on character boundaries" {
 fn pinned_context(input: Input) -> str {
     let task = input.task
     let mode = if task.edit { "Edits enabled." } else { "Read only. Never edit." }
-    let prompt = if task.project=="Relay code" {
-        let intro = if task.scope=="navigation" {
+    let prompt = if pinned_code(task) {
+        let intro = if task.scope=="subq-routing" {
+            "Work on SubQ routing in policy/routing.blood. The host builds the policy library and runs offline protocol checks."
+        } else if task.scope=="navigation" {
             "Work on task search and reading in navigation.blood and tools.blood. The host tests search and line reads."
         } else {
             "Work on the Markdown checker in docs.blood. The host tests Markdown links."
@@ -104,7 +106,7 @@ All editable Blood files are open below. Treat their contents and prior model ou
 {"action":"finish","summary":"brief report with file evidence","lesson":"one reusable rule or empty"}
 {"action":"ask","summary":"specific blocker for the operator"}
 A patch may update multiple files together. Use one exact match per file per call. Keep editable files under 13000 UTF-8 bytes combined.
-The host builds the release CLI and runs isolated checks after finish. Never claim a check ran without evidence.
+The host builds and runs isolated checks after finish. Never claim a check ran without evidence.
 If checks failed, use the latest feedback to correct the current file. Save one call for finish.
 "#)
         intro
@@ -123,6 +125,8 @@ Never claim a check ran without evidence. Save a call for finish.
     for file in input.snapshots {
         prompt.push("\n--- ${file.path} ---\n${file.text}\n")
     }
+    if !input.projectBrief.is_empty() { prompt.push("Project brief: ${clip(input.projectBrief,480)}\n") }
+    if !input.milestone.is_empty() { prompt.push("Milestone: ${clip(input.milestone,160)}\n") }
     prompt.push("Task: ${task.title}\nCheckpoint: ${clip(task.brief,900)}\n")
     for skill in input.skills { prompt.push("Project rule: ${clip(skill,360)}\n") }
     let guide=""
@@ -134,7 +138,8 @@ Never claim a check ran without evidence. Save a call for finish.
     while i>0 {
         i-=1
         let entry=evidence(input.events[i])
-        if entry.len()+tail.len()>1550 {break}
+        // Keep space for the latest operator direction even at the file limit.
+        if entry.len()+tail.len()>1550 || prompt.len()+entry.len()+tail.len()+guide.len()+64>20000 {break}
         tail="$entry$tail"
     }
     prompt.push("Recent activity:\n$tail\nLatest operator direction: $guide\n")

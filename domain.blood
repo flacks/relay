@@ -23,3 +23,9 @@ struct Task {
     base: str = ""
     commit: str = ""
 }
+
+// The host binds a scope to a pinned project at creation. Relay code tasks
+// created before the picker keep the original Markdown profile.
+fn pinned_code(task: Task) -> bool {
+    task.project=="Relay code" || !task.scope.is_empty()
+}

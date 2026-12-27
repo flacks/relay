@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -609,12 +609,15 @@ const assert = require("node:assert/strict");
       );
       await p.locator("#add").click();
       const project = p.locator('#fields [name="project"]');
-      const { code, projects, scopes } = await p.evaluate(async () =>
+      const settings = await p.evaluate(async () =>
         (await fetch("/api/settings")).json(),
       );
-      assert.equal(projects.includes("Relay code"), !!code);
+      const relayCode = settings.registered.find(
+        (s) => s.project === "Relay code",
+      );
+      assert.equal(settings.projects.includes("Relay code"), !!relayCode);
       const picker = p.locator('#fields [name="scope"]');
-      if (code) await project.selectOption("Relay code");
+      if (relayCode) await project.selectOption("Relay code");
       await project.selectOption("Relay docs");
       assert.equal(await picker.count(), 0);
       const note = p.locator("#project-source");
@@ -643,27 +646,95 @@ const assert = require("node:assert/strict");
       assert.equal(await download.count(), 0);
       await viewport(320);
       console.log("Docs pin, Markdown checks and source revision passed");
-      if (code) {
+      if (relayCode) {
+        const { revision: code, scopes } = relayCode;
         const markdown = scopes.find((scope) => scope.id === "markdown");
         const navigation = scopes.find((scope) => scope.id === "navigation");
         assert.deepEqual(markdown.files, ["docs.blood"]);
         assert.deepEqual(navigation.files, ["navigation.blood", "tools.blood"]);
-        const verifyScope = async (root, scope) => {
+        const verifyScope = async (root, scope, revision = code) => {
           const text = await root.innerText();
-          assert.ok(text.includes(code.slice(0, 9)));
+          assert.ok(text.includes(revision.slice(0, 9)));
           assert.ok(text.includes(scope.checks));
           const files = root.locator(".scope-files code");
           assert.equal(await files.count(), scope.files.length);
           for (const [i, path] of scope.files.entries())
             assert.equal(await files.nth(i).innerText(), path);
           assert.match(text, /only (this file|these files) and task context/);
-          assert.match(text, /Other Blood files stay local/);
+          assert.match(text, /Other project files stay local/);
           assert.match(text, /build and checks in isolation/);
           assert.doesNotMatch(text, /README\.md|timer presets/);
         };
-        await button("Back").click();
+        // Only a task that explicitly opts in receives a saved plan.
+        const plan = p.locator(".plan-button");
+        const brief = p.locator('#fields [name="brief"]');
+        const title = p.locator('#fields [name="title"]');
+        const include = p.locator('#fields [name="plan"]');
+        const description = "Review aliases.\nKeep <local> history.";
+        const milestone = "Route requests";
+        const filtered = p.locator('#nav [data-id="Relay code"]');
+        const closed = () => p.locator("#dialog").waitFor({ state: "hidden" });
+        assert.equal(await plan.count(), 0);
+        await viewport(1280);
+        await filtered.click();
+        await plan.click();
+        await brief.fill("é".repeat(241));
+        assert.ok(await button("Save plan").isDisabled());
+        await brief.fill(description);
+        await title.fill("🍎".repeat(41));
+        assert.ok(await button("Save plan").isDisabled());
+        await title.fill(milestone);
+        await viewport(320);
+        await button("Save plan").click();
+        await closed();
+        assert.match(await plan.innerText(), /0\/0 accepted/);
+        await p.locator("#add").click();
+        assert.ok(!(await include.isChecked()));
+        await p.locator("#fields .plan-snapshot summary").click();
+        const snapshot = p.locator(".plan-snapshot .plan-text");
+        assert.equal(await snapshot.first().textContent(), description);
+        assert.equal(await snapshot.last().textContent(), milestone);
+        await include.check();
+        await viewport(320);
+        await p.locator("#fields textarea").fill("Review the saved brief");
+        const planned = p.waitForRequest("**/api/action");
+        await button("Create task").click();
+        assert.equal((await planned).postDataJSON().planRev, 1);
+        await button("Context").click();
+        await p.locator("article .plan-snapshot summary").click();
+        assert.equal(await snapshot.first().textContent(), description);
+        assert.equal(await snapshot.last().textContent(), milestone);
+        await viewport(1280);
+        await filtered.click();
+        await plan.click();
+        assert.match(
+          await p.locator("#fields").innerText(),
+          /0\/1 reviews accepted/,
+        );
+        await brief.fill("An unsaved edit");
+        assert.ok(await p.locator("#close-milestone").isDisabled());
+        await brief.fill(description);
+        await button("Close milestone…").click();
+        await viewport(320);
+        await button("Confirm close").click();
+        await closed();
+        await plan.click();
+        assert.equal(await brief.inputValue(), description);
+        assert.equal(await title.inputValue(), "");
+        assert.equal(await p.locator(".past-plans[open]").count(), 0);
+        await p.locator(".past-plans summary").click();
+        assert.ok(
+          (await p.locator(".past-plans").innerText()).includes(milestone),
+        );
+        await viewport(320);
+        await button("Cancel").click();
+        console.log(
+          "Project plan byte limits, exact opt-in, progress and milestone history passed",
+        );
+
         await p.locator("#add").click();
         await project.selectOption("Relay code");
+        assert.ok(!(await include.isChecked()));
         assert.equal(await picker.inputValue(), markdown.id);
         await verifyScope(note, markdown);
         await picker.selectOption(navigation.id);
@@ -678,6 +749,7 @@ const assert = require("node:assert/strict");
         assert.equal(request.sourceRev, code);
         assert.equal(request.scope, navigation.id);
         assert.equal(request.expectedScope, undefined);
+        assert.equal(request.planRev, undefined);
         await button("Start worker").click();
         await verifyScope(p.locator("#fields"), navigation);
         assert.ok(
@@ -719,6 +791,76 @@ const assert = require("node:assert/strict");
         await p.locator("#dialog").waitFor({ state: "hidden" });
         console.log(
           "Code pin, isolated checks, scope confirmation and repair consent passed",
+        );
+
+        // Add a separate single-scope project in this browser only.
+        const scope = {
+          id: "fixture-routing",
+          label: "Request routing",
+          files: ["policy/routing.blood"],
+          checks: "Blood build and offline routing checks",
+        };
+        const external = {
+          project: "Proxy fixture",
+          revision: "a".repeat(40),
+          scopes: [scope],
+        };
+        settings.projects.push(external.project);
+        settings.registered.push(external);
+        await p.route("**/api/settings", (call) =>
+          call.fulfill({ json: settings }),
+        );
+        await p.reload();
+        await button("Start worker").waitFor();
+        await p.locator("#add").click();
+        await project.selectOption("Relay code");
+        await picker.selectOption(navigation.id);
+        await project.selectOption(external.project);
+        assert.equal(await picker.count(), 0);
+        assert.ok((await note.innerText()).includes(scope.label));
+        await verifyScope(note, scope, external.revision);
+        await viewport(320);
+        await p.locator("#fields textarea").fill("Review request routing");
+        const saved = await p.evaluate(
+          async (id) => (await fetch("/api/task/" + id)).json(),
+          id,
+        );
+        saved.scope = scope;
+        Object.assign(saved.task, {
+          project: external.project,
+          scope: scope.id,
+          sourceRev: external.revision,
+        });
+        saved.files = { [scope.files[0]]: "namespace fixture" };
+        await p.route("**/api/task/" + id, (call) =>
+          call.fulfill({ json: saved }),
+        );
+        await p.route("**/api/action", (call) =>
+          call.fulfill({ json: { id, stage: "Ready" } }),
+        );
+        const creating = p.waitForRequest("**/api/action");
+        await button("Create task").click();
+        const added = (await creating).postDataJSON();
+        assert.equal(added.project, external.project);
+        assert.equal(added.scope, scope.id);
+        assert.equal(added.sourceRev, external.revision);
+        await button("Start worker").click();
+        await verifyScope(p.locator("#fields"), scope, external.revision);
+        await checkRepairConsent();
+        await viewport(320);
+        const run = p.waitForRequest("**/api/action");
+        await button("Start").click();
+        assert.equal((await run).postDataJSON().expectedScope, scope.id);
+        await p.locator("#dialog").waitFor({ state: "hidden" });
+        // A saved task still discloses its original scope after deregistration.
+        settings.registered.pop();
+        settings.projects.pop();
+        await p.reload();
+        await button("Changes").click();
+        await p.locator(".code-scope summary").click();
+        await verifyScope(p.locator("article"), scope, external.revision);
+        console.log(
+          "Single-scope project, independent revision and retained scope passed",
         );
       }
     } else assert.equal(await sourceLink.count(), 0);

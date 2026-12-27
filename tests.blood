@@ -80,3 +80,21 @@ test "a cloud source repair requires a confirmed edit and explicit opt-in" {
     assert !act(Input { repair: false, ..start.clone() }).task.repair
     assert !act(Input { task: Task { project: "Relay docs", worker: "openai" }, ..start }).task.repair
 }
+
+test "a pinned file at the limit leaves space for the selected plan and latest direction" {
+    let source=""
+    for i in 0..1300 { source.push("0123456789") }
+    let chunk=""
+    for i in 0..359 { chunk.push("x") }
+    let events=Vec.new<Event>()
+    events.push(Event{kind:"guide",text:"$chunk$chunk follow the last instruction"})
+    for i in 0..8 { events.push(Event{kind:"note",text:"$chunk $i"}) }
+    let job=Task{project:"Policy",scope:"subq-routing",brief:"$chunk$chunk",title:"Check flags"}
+    let prompt=context(Input{task:job,events,projectBrief:"$chunk preserve Snap",milestone:"Validate options",
+        snapshots:[Snapshot{path:"policy/routing.blood",text:source}],
+        skills:[chunk.clone(),chunk.clone(),chunk.clone()]})
+    assert prompt.len()<=20000
+    assert prompt.contains("preserve Snap")
+    assert prompt.contains("Milestone: Validate options")
+    assert prompt.contains("follow the last instruction")
+}

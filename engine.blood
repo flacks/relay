@@ -27,6 +27,8 @@ struct Input {
     skills: Vec<str> = []
     files: Vec<str> = []
     snapshots: Vec<Snapshot> = []
+    projectBrief: str = ""
+    milestone: str = ""
     question: str = ""
     focus: str = ""
     revision: str = ""
@@ -111,7 +113,7 @@ fn act(input: Input) -> Decision {
         if op == "checkpoint" { job.brief = text.clone() }
         return Decision { task: job, kind: op.clone(), text }
     }
-    if op=="memory" && (job.project=="Relay docs" || job.project=="Relay code") {
+    if op=="memory" && (job.project=="Relay docs" || pinned_code(job)) {
         return invalid("Pinned tasks use project skills and the selected files.")
     }
     if op == "memory" && job.stage == "Ready" {
@@ -140,7 +142,7 @@ fn act(input: Input) -> Decision {
         job.turn = 1
         job.edit = input.edit
         let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
-        job.repair = input.repair && input.edit && (local_repair || job.project=="Relay code")
+        job.repair = input.repair && input.edit && (local_repair || pinned_code(job))
         return Decision { kind: "started", text: route(job), task: job, effect: "generate" }
     }
     if op == "stop" && running {
@@ -162,7 +164,7 @@ fn act(input: Input) -> Decision {
             text:"Checks failed. Correct the edit, then finish again. Test output: $text"}
     }
     if op == "failed" && running { return block(job, text) }
-    if op=="findings" && running && !job.edit && job.project=="Relay code" {
+    if op=="findings" && running && !job.edit && pinned_code(job) {
         job.stage = "Review"
         return Decision { alert: "Review requested", task: job, kind: "findings", text }
     }

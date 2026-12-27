@@ -152,7 +152,7 @@ function list() {
       '<p class="empty">Suggestions appear here after a verified run.</p>';
     return;
   }
-  $("#list").innerHTML =
+  const groups =
     stages
       .map((stage) => {
         const rows = visible().filter((t) => t.stage === stage);
@@ -173,6 +173,8 @@ function list() {
         );
       })
       .join("") || '<p class="empty">No matching tasks</p>';
+  const plan = projectPlan(filter);
+  $("#list").innerHTML = (plan ? planButton(plan) : "") + groups;
 }
 function showTheme() {
   const light = document.documentElement.dataset.theme === "light";
@@ -471,9 +473,9 @@ function changes(t) {
   const r = item.review;
   const filename = Object.keys(item.files)[0];
   const snapshot = `<p>${btn("tab", "Browse files", "", "Files")}</p>`;
-  const refs = revisions(t, r?.commit) + codeScope(t);
+  const refs = revisions(t, r?.commit) + codeScope();
   if (!r) {
-    if (t.project === "Relay code") return refs + snapshot;
+    if (item.scope) return refs + snapshot;
     const note = t.sourceRev
       ? docsNote(t.sourceRev)
       : "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>";
@@ -618,7 +620,7 @@ document.addEventListener("input", (e) => {
 
 function panel(t) {
   if (tab === "Files" && (t.base || item.investigation))
-    return codeScope(t, t.sourceRev) + filesPanel(t);
+    return codeScope(t.sourceRev) + filesPanel(t);
   if (tab === "Changes") return changes(t);
   if (tab === "Activity") return activity(t);
   if (tab === "Files")
@@ -641,7 +643,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -818,25 +820,130 @@ function scopeInfo(scope) {
   return `<div class="scope-info">
     <div class="scope-files">Editable ${files}</div>
     <div>Checks · ${esc(scope.checks)}</div>
-    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other Blood files stay local. Relay runs the build and checks in isolation.</div>
+    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local. Relay runs the build and checks in isolation.</div>
   </div>`;
 }
-function codeScope(t, rev) {
-  if (t.project !== "Relay code") return "";
+function scopeNote(rev, scope) {
+  return `<div class="scope-title"><strong>${esc(scope.label)}</strong><span>${sourceLabel(rev)}</span></div>${scopeInfo(scope)}`;
+}
+function codeScope(rev) {
+  if (!item.scope) return "";
   const title = rev ? sourceLabel(rev) : "Edit scope";
   return `<details class="code-scope" data-seq="code-scope"><summary>${title} · ${esc(item.scope.label)}</summary>${scopeInfo(item.scope)}</details>`;
 }
-function projectPicker(sources, scopes) {
+const projectPlan = (project) => cfg.plans?.find((p) => p.project === project);
+const progress = (m) => `${m.done}/${m.total} reviews accepted`;
+function planButton({ current }) {
+  return btn(
+    "plan",
+    `<span>Project plan</span>${
+      current
+        ? `<small>${current.done}/${current.total} accepted</small><span title="${esc(current.title)}">${esc(current.title)}</span>`
+        : ico("board")
+    }`,
+    "plan-button",
+  );
+}
+function planSnapshot(plan, preview = false) {
+  if (!plan) return "";
+  const title = preview ? plan.current?.title : plan.title;
+  if (!plan.brief && !title) return "";
+  return `${preview ? '<label class="check"><input type="checkbox" name="plan"> Include project plan</label>' : ""}
+  <details class="plan-snapshot" data-seq="plan"><summary>${preview ? "Preview plan" : "Project plan"} · Revision ${esc(plan.rev)}</summary>
+    ${plan.brief ? `<div>Brief</div><div class="plan-text">${esc(plan.brief)}</div>` : ""}
+    ${title ? `<div>Milestone</div><div class="plan-text">${esc(title)}</div>` : ""}
+  </details>`;
+}
+function editPlan(plan) {
+  const { project, rev, brief, current, history } = plan;
+  const fields = $("#fields"),
+    save = $("#submit");
+  const title = current?.title ?? "";
+  fields.innerHTML = `<h2>Project plan</h2><small class="plan-hint">${esc(project)} · New tasks include this plan only when you choose it.</small>
+    <label class="plan-field"><span>Project brief<small></small></span><textarea rows="4" name="brief"></textarea></label>
+    <label class="plan-field"><span>Current milestone<small></small></span><input type="text" name="title"></label>
+    ${current ? `<div class="milestone-actions"><small>${progress(current)}</small><button type="button" id="close-milestone">Close milestone…</button></div>` : ""}
+    ${
+      history.length
+        ? `<details class="past-plans" data-seq="past"><summary>Past milestones · ${history.length}</summary>
+      ${history.map((m) => `<div>${esc(m.title)}<small>${progress(m)}</small></div>`).join("")}</details>`
+        : ""
+    }
+    <div role="alert" class="plan-error"></div>`;
+  const description = $('#fields [name="brief"]');
+  const milestone = $('#fields [name="title"]');
+  const close = $("#close-milestone");
+  description.value = brief;
+  milestone.value = title;
+  save.textContent = "Save plan";
+  function withinLimit(input, limit) {
+    const bytes = new TextEncoder().encode(input.value).length;
+    const counter = input.closest("label").querySelector("small");
+    counter.textContent = `${bytes}/${limit} bytes`;
+    counter.classList.toggle("removed", bytes > limit);
+    return bytes <= limit;
+  }
+  function validate() {
+    const validBrief = withinLimit(description, 480);
+    const validTitle = withinLimit(milestone, 160);
+    const changed = description.value !== brief || milestone.value !== title;
+    save.disabled =
+      !changed ||
+      !validBrief ||
+      !validTitle ||
+      (current && !milestone.value.trim());
+    if (close) {
+      close.disabled = changed;
+      close.textContent = changed ? "Save before closing" : "Close milestone…";
+    }
+  }
+  description.oninput = milestone.oninput = validate;
+  validate();
+  async function update(op, values) {
+    try {
+      const saved = await api("action", { op, project, rev, ...values });
+      cfg.plans = [...cfg.plans.filter((p) => p.project !== project), saved];
+      list();
+      say(op === "plan" ? "Plan saved" : "Milestone closed");
+    } catch (e) {
+      $("#fields .plan-error").textContent = e.message;
+      return "keep";
+    }
+  }
+  submit = (values) => update("plan", values);
+  if (close)
+    close.onclick = () => {
+      fields.innerHTML = `<h2>Close milestone?</h2><p class="plan-text">${esc(title)}</p>
+      <small>${progress(current)}</small>
+      <p>This moves the milestone into history. The project brief and all tasks stay unchanged.</p>
+      <div role="alert" class="plan-error"></div>`;
+      save.textContent = "Confirm close";
+      save.disabled = false;
+      submit = () => update("close-milestone");
+    };
+  $("#dialog").showModal();
+}
+function projectPicker(sources) {
   const project = $('#fields select[name="project"]');
   const note = $("#project-source");
   project.onchange = () => {
-    const rev = sources.get(project.value);
-    if (project.value !== "Relay code") {
-      note.innerHTML = rev ? docsNote(rev) : "";
+    const source = sources.get(project.value);
+    if (!source) {
+      note.innerHTML = "";
       return;
     }
-    note.innerHTML = `<label>Edit scope<select name="scope" required>${scopes.map((s) => `<option value="${esc(s.id)}" ${s.id === "markdown" ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select></label>
-      <div class="scope-title">${sourceLabel(rev)}</div><div id="scope-preview"></div>`;
+    const { revision, scopes, plan } = source;
+    if (!scopes) {
+      note.innerHTML = docsNote(revision);
+      return;
+    }
+    if (scopes.length === 1) {
+      note.innerHTML =
+        scopeNote(revision, scopes[0]) + planSnapshot(plan, true);
+      return;
+    }
+    note.innerHTML = `<label>Edit scope<select name="scope" required>${scopes.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("")}</select></label>
+      <div class="scope-title"><span>${sourceLabel(revision)}</span></div><div id="scope-preview"></div>${planSnapshot(plan, true)}`;
     const picker = $('#fields select[name="scope"]');
     picker.onchange = () => {
       $("#scope-preview").innerHTML = scopeInfo(
@@ -848,8 +955,7 @@ function projectPicker(sources, scopes) {
   project.onchange();
 }
 function startNote(t) {
-  if (t?.project === "Relay code")
-    return `<div class="scope-title">${sourceLabel(t.sourceRev)} · ${esc(item.scope.label)}</div>${scopeInfo(item.scope)}`;
+  if (item?.scope) return scopeNote(t.sourceRev, item.scope);
   if (t?.sourceRev) return docsNote(t.sourceRev);
   if (!t?.base) return "";
   const check = ["Folio", "Parcel"].includes(t.project)
@@ -861,20 +967,23 @@ let submit;
 function form(op) {
   const t = current();
   const catalog = cfg.providers;
-  const sources = new Map([
-    ["Relay docs", cfg.docs],
-    ["Relay code", cfg.code],
-  ]);
+  const sources = new Map();
+  if (op === "add") {
+    for (const source of cfg.registered)
+      sources.set(source.project, {
+        ...source,
+        plan: projectPlan(source.project),
+      });
+    if (cfg.docs) sources.set("Relay docs", { revision: cfg.docs });
+  }
   // Bind confirmation to the scope shown when this dialog opened.
-  const expectedScope =
-    op === "start" && t?.project === "Relay code" ? item.scope.id : undefined;
+  const expectedScope = op === "start" ? item?.scope?.id : undefined;
   const canRepair =
-    t?.project === "Relay code" ||
+    item?.scope ||
     (["Folio", "Parcel"].includes(t?.project) && t.worker === "strata");
-  const access =
-    t?.project === "Relay code"
-      ? "Task context includes enabled project skills."
-      : "The worker can inspect this snapshot, the context shown in the task and enabled project skills.";
+  const access = item?.scope
+    ? "Task context includes enabled project skills."
+    : "The worker can inspect this snapshot, the context shown in the task and enabled project skills.";
   const forms = {
     add: [
       "New task",
@@ -924,7 +1033,7 @@ function form(op) {
   $("#fields").innerHTML =
     `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
   const repair = $('#fields input[name="repair"]');
-  if (op === "add") projectPicker(sources, cfg.scopes);
+  if (op === "add") projectPicker(sources);
   if (repair)
     $('#fields input[name="edit"]').onchange = (e) => {
       repair.disabled = !e.target.checked;
@@ -948,16 +1057,15 @@ function form(op) {
       t,
     );
   submit = async (values) => {
+    const source = op === "add" ? sources.get(values.project) : undefined;
     const reply = await api("action", {
       op,
       id: t?.id,
       rev: t?.rev,
       project: values.project,
-      sourceRev: sources.get(values.project),
-      scope:
-        op === "add" && values.project === "Relay code"
-          ? values.scope
-          : undefined,
+      sourceRev: source?.revision,
+      planRev: values.plan ? source?.plan?.rev : undefined,
+      scope: source?.scopes?.length === 1 ? source.scopes[0].id : values.scope,
       text: values.text,
       ...selection?.(),
       edit: !!values.edit,
@@ -1046,6 +1154,8 @@ document.addEventListener("click", async (e) => {
       tab = "Activity";
       document.body.classList.add("reading");
       await refresh(+id);
+    } else if (action === "plan") {
+      editPlan(projectPlan(filter));
     } else if (action === "step") {
       chooseCase(Number(id));
     } else if (action === "jump") {

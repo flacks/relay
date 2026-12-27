@@ -47,7 +47,7 @@ Replace the uppercase arguments below. Writes reject stale revisions. Check the 
 ./relay fork ID REV TITLE
 ```
 
-A Git edit requires the full reviewed commit ID from `./relay show ID` for acceptance. Use `./relay files ID`, `./relay read ID PATH`, `./relay search ID TEXT` and `./relay history ID` to inspect a task.
+A Git edit requires the full reviewed commit ID from `./relay show ID` for acceptance. Use `./relay files ID`, `./relay read ID PATH[:LINE]`, `./relay search ID TEXT` and `./relay history ID` to inspect a task. Append a one-based line number for a numbered excerpt.
 
 ## Model connections
 
@@ -106,6 +106,8 @@ python3 browser_test.py
 Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the six-call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
 
 A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** lets you choose an edit scope before starting. **Markdown checker** opens `docs.blood` and checks link handling. **Task search and reading** opens `navigation.blood` and `tools.blood` and checks search results and file reads. Only those files and task context go to the worker. The host compiles the pinned package and tests it in isolation.
+
+See `PROJECTS.md` to register external code and attach a project brief and milestone to selected tasks. Run `./relay projects` to list registered projects, scopes and revisions.
 
 List available scopes with `./relay scopes`. For example, `./relay add "Relay code" "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
 

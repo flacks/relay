@@ -1,4 +1,4 @@
-"""Git adapter for disposable projects registered by the host."""
+"""Detached Git copies for fixtures and operator-registered projects."""
 
 import json
 import os
@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 import isolated_build as blood
 import parcel
+import subq_checks
 
 DOCS = "Relay docs"
 DOC_PATHS = ("README.md", "peek/README.md")
@@ -54,6 +55,26 @@ SCOPES = {
 }
 
 
+# A profile is implemented by the host, never by the submitted snapshot.
+# Keep old profiles available for historical reviews after a pin changes.
+EXTERNAL = {
+    "subq-routing": CodeScope(
+        "Request routing",
+        ("policy/routing.blood",),
+        "Blood build and offline routing checks",
+        lambda tree: subq_checks.tests(tree),
+    ),
+}
+
+
+def is_code(task):
+    return task["project"] == CODE or task.get("scope") in EXTERNAL
+
+
+def is_pinned(task):
+    return task["project"] == DOCS or is_code(task)
+
+
 def code_scope(key):
     if not isinstance(key, str) or (key or DEFAULT_SCOPE) not in SCOPES:
         raise ValueError("Choose a registered Relay code scope.")
@@ -61,10 +82,19 @@ def code_scope(key):
 
 
 def scope_info(task):
-    if task["project"] != CODE:
+    if not is_code(task):
         return None
     key = task.get("scope") or DEFAULT_SCOPE
-    return code_scope(key).describe(key)
+    return task_scope(task).describe(key)
+
+
+def task_scope(task):
+    key = task.get("scope", "")
+    if task["project"] == CODE:
+        return code_scope(key)
+    if key not in EXTERNAL:
+        raise ValueError("No registered checks for this scope.")
+    return EXTERNAL[key]
 
 
 PROJECT = "Cadence"
@@ -108,10 +138,13 @@ def git(repo, *args, message=None):
     ).stdout
 
 
-def repository(state, project=PROJECT, source_rev=""):
-    if project in PINNED:
+def repository(state, project=PROJECT, source_rev="", scope=""):
+    if project in PINNED or scope in EXTERNAL:
         if not re.fullmatch("[0-9a-f]{40}", source_rev):
             raise ValueError("No pinned source revision.")
+        if scope in EXTERNAL:
+            # Never use a display name as a filesystem path.
+            return state / f"project-{project.encode().hex()}-{scope}-{source_rev}"
         return state / (("docs-" if project == DOCS else "code-") + source_rev)
     if project not in REGISTERED:
         raise ValueError("Project not registered.")
@@ -119,7 +152,9 @@ def repository(state, project=PROJECT, source_rev=""):
 
 
 def task_repository(state, task):
-    return repository(state, task["project"], task.get("sourceRev", ""))
+    return repository(
+        state, task["project"], task.get("sourceRev", ""), task.get("scope", "")
+    )
 
 
 def writable(project, scope=""):
@@ -127,27 +162,34 @@ def writable(project, scope=""):
         return code_scope(scope).files
     if project == DOCS:
         return DOC_PATHS
+    if scope in EXTERNAL:
+        return EXTERNAL[scope].files
     return REGISTERED[project].keys()
 
 
-def pinned_inputs(project):
+def pinned_inputs(project, scope=""):
+    if scope in EXTERNAL:
+        from project_bundle import PROFILES
+
+        return PROFILES[scope]
     if project == CODE:
         return blood.RELAY_SOURCES
     return writable(project)
 
 
-def seed(state, project, source_rev="", snapshot=None):
+def seed(state, project, source_rev="", snapshot=None, scope=""):
     """Initialise only under the lab state directory. No discovery or remotes."""
-    repo = repository(state, project, source_rev)
-    if project in PINNED:
-        if not snapshot or set(snapshot) != set(pinned_inputs(project)):
+    repo = repository(state, project, source_rev, scope)
+    pinned = project in PINNED or scope in EXTERNAL
+    if pinned:
+        if not snapshot or set(snapshot) != set(pinned_inputs(project, scope)):
             raise ValueError("Incomplete source snapshot.")
         sources = snapshot
     else:
         sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
     if not repo.exists():
         with tempfile.TemporaryDirectory(dir=state) as staging:
-            tmp = Path(staging) / project.lower()
+            tmp = Path(staging) / "seed"
             tmp.mkdir()
             git(tmp, "init", "-q", "--initial-branch=main", "--object-format=sha1")
             for name, body in sources.items():
@@ -157,7 +199,7 @@ def seed(state, project, source_rev="", snapshot=None):
             git(tmp, "add", "--", *code)
             subject = (
                 f"{project} from {source_rev}"
-                if project in PINNED
+                if pinned
                 else f"Initial {project} fixture"
             )
             git(tmp, "commit", "-qm", subject)
@@ -238,10 +280,13 @@ def verify(state, task, files, docs_suite=None):
         if not docs_suite:
             raise ValueError("No Markdown checks configured.")
         return compare(repo, task, files, docs_suite, "Markdown checks")
-    if project == CODE:
-        scope = code_scope(task.get("scope", ""))
+    if is_code(task):
+        scope = task_scope(task)
+        label = (
+            "isolated Relay checks" if project == CODE else "isolated project checks"
+        )
         with BUILD_SLOT:
-            return compare(repo, task, files, scope.run, "isolated Relay checks")
+            return compare(repo, task, files, scope.run, label)
     if project in READ_ONLY:
         with BUILD_SLOT:
             return compare(
@@ -250,13 +295,13 @@ def verify(state, task, files, docs_suite=None):
     return compare(repo, task, files, tests, "timer tests")
 
 
-def verify_source_base(repo, base, names):
+def verify_source_base(repo, base, names, inputs):
     """Follow-ups may inherit edits, never a new harness or build input."""
     entries = git(repo, "ls-tree", "-r", base).splitlines()
     modes = {line.split("\t", 1)[1]: line.split()[0] for line in entries}
-    if modes != {name: "100644" for name in blood.RELAY_SOURCES}:
-        raise ValueError("Unexpected Relay build files.")
-    fixed = [name for name in blood.RELAY_SOURCES if name not in names]
+    if modes != {name: "100644" for name in inputs}:
+        raise ValueError("Unexpected project build files.")
+    fixed = [name for name in inputs if name not in names]
     if git(repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed):
         raise ValueError("Pinned build inputs changed.")
 
@@ -266,8 +311,10 @@ def compare(repo, task, files, suite, suite_name):
     base = task["base"]
     if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
-    if task["project"] == CODE:
-        verify_source_base(repo, base, names)
+    if is_code(task):
+        verify_source_base(
+            repo, base, names, pinned_inputs(task["project"], task.get("scope", ""))
+        )
     with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"
         git(repo, "worktree", "add", "--quiet", "--detach", wt, base)
@@ -291,7 +338,7 @@ def compare(repo, task, files, suite, suite_name):
                 if patch:
                     patches.append({"path": name, "diff": patch})
             diff = "".join(p["diff"] for p in patches)
-            after = before if not diff and task["project"] == CODE else suite(wt)
+            after = before if not diff and is_code(task) else suite(wt)
             passed = sum(t["pass"] for t in after)
             ok = passed == len(after)
             report = f"{passed} of {len(after)} {suite_name} passed."

@@ -252,3 +252,176 @@ class SourceTask(unittest.TestCase):
         self.assertIn("unchanged source", view["review"]["summary"])
         self.assertFalse(view["task"]["commit"])
         self.assertFalse(any(e["kind"] == "repair" for e in view["events"]))
+
+    def navigation(self):
+        return host.change(
+            host.cli(["add", project.CODE, "Improve search", "--scope", "navigation"])
+        )
+
+    def test_scope_registration_and_disclosure(self):
+        cfg = host.read("/api/settings")
+        self.assertEqual([s["id"] for s in cfg["scopes"]], ["markdown", "navigation"])
+        card = self.navigation()
+        self.assertEqual(card["scope"], "navigation")
+        info = host.read(f"/api/task/{card['id']}")
+        self.assertEqual(info["scope"], cfg["scopes"][1])
+        self.assertEqual(set(info["files"]), {"navigation.blood", "tools.blood"})
+        self.assertIn("Task search and reading", info["scope"]["label"])
+        self.assertNotIn("docs.blood", info["context"])
+        self.assertLessEqual(len(info["context"].encode()), 20000)
+        for body in info["files"].values():
+            self.assertIn(body, info["context"])
+        self.assertNotIn("LOCAL INPUT ONLY", str(info))
+        action = host.cli(["start", str(card["id"]), "0", "--confirm-cloud"])
+        self.assertEqual(action.pop("expectedScope"), "navigation")
+        with patch.object(host.threading, "Thread") as worker:
+            for stale in [action, {**action, "expectedScope": "markdown"}]:
+                with self.assertRaises(ValueError):
+                    host.change(stale)
+            worker.assert_not_called()
+            started = host.change({**action, "expectedScope": "navigation"})
+            worker.assert_called_once()
+            self.assertEqual(started["scope"], "navigation")
+
+    def test_invalid_scope_is_never_a_fallback_or_a_scope_change(self):
+        for invalid in ["", None, ["tools.blood"], "all", "tools.blood"]:
+            with self.assertRaises(ValueError):
+                host.change(
+                    {
+                        "op": "add",
+                        "project": project.CODE,
+                        "sourceRev": "a" * 40,
+                        "text": "Wrong scope",
+                        "scope": invalid,
+                    }
+                )
+        with self.assertRaises(ValueError):
+            host.change(
+                {
+                    "op": "add",
+                    "project": project.PROJECT,
+                    "text": "Wrong project",
+                    "scope": "navigation",
+                }
+            )
+        card = add()
+        for op in ["fork", "assign", "start"]:
+            with self.assertRaises(ValueError):
+                host.change(
+                    {
+                        "op": op,
+                        "id": card["id"],
+                        "rev": 0,
+                        "scope": "navigation",
+                        "text": "Switch scope",
+                    }
+                )
+        self.assertEqual(host.read("/api/board"), [card])
+
+    def test_old_tasks_retain_the_markdown_policy(self):
+        old = add()
+        del old["scope"]
+        with host.transaction(True) as c:
+            c.execute(
+                "UPDATE tasks SET data=? WHERE id=?", (json.dumps(old), old["id"])
+            )
+        with patch.object(host, "SOURCE", None):
+            self.assertEqual(
+                host.read(f"/api/task/{old['id']}")["scope"]["id"], "markdown"
+            )
+            child = host.change(
+                {"op": "fork", "id": old["id"], "rev": 0, "text": "Follow up"}
+            )
+            self.assertEqual(child["scope"], "markdown")
+            self.assertEqual(
+                set(host.read(f"/api/task/{child['id']}")["files"]), {"docs.blood"}
+            )
+
+    def test_scoped_patch_checks_export_and_follow_up(self):
+        card = self.navigation()
+        names = ["navigation.blood", "tools.blood"]
+
+        def check_pair(wt):
+            ok = all("// both changed" in (wt / name).read_text() for name in names)
+            return [
+                {"name": "File pair", "pass": ok, "detail": "Both changes required"}
+            ]
+
+        edits = [
+            {
+                "path": name,
+                "before": "namespace relay",
+                "after": "namespace relay\n// both changed",
+            }
+            for name in names
+        ]
+        with (
+            patch.object(
+                isolated_build, "navigation_tests", side_effect=check_pair
+            ) as check,
+            patch.object(host, "SOURCE", None),
+        ):
+            blocked = self.worker(
+                self.navigation_from_copy(card),
+                [
+                    {
+                        "action": "patch",
+                        "edits": [edits[0], {**edits[1], "path": "docs.blood"}],
+                    },
+                    FINISH,
+                ],
+            )
+            self.assertEqual(blocked["task"]["stage"], "Blocked")
+            self.assertEqual(blocked["files"], {n: self.files[n] for n in names})
+            check.assert_not_called()
+            result = self.worker(card, [{"action": "patch", "edits": edits}, FINISH])
+            self.compiler.assert_not_called()
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(result["task"]["stage"], "Review")
+            self.assertEqual([p["path"] for p in result["review"]["patches"]], names)
+            self.assertFalse(result["review"]["before"][0]["pass"])
+            self.assertTrue(result["review"]["tests"][0]["pass"])
+            t = result["task"]
+            self.assertEqual(t["scope"], "navigation")
+            info = host.read(f"/api/commits/{t['id']}")
+            self.assertTrue(all(set(row["paths"]) == set(names) for row in info))
+            with self.assertRaises(ValueError):
+                host.download(t["id"], t["commit"])
+            done = host.change(
+                {"op": "accept", "id": t["id"], "rev": t["rev"], "oid": t["commit"]}
+            )
+            payload = host.download(done["id"], done["commit"])
+            self.assertEqual(payload, result["review"]["diff"])
+            self.assertEqual(payload.count("diff --git "), 2)
+            child = self.navigation_from_copy(done)
+            self.assertEqual(child["base"], t["commit"])
+            self.assertEqual(child["scope"], "navigation")
+            follow = self.worker(
+                child, [replace("both changed", "both changed again", names[1]), FINISH]
+            )
+            self.assertEqual(follow["task"]["stage"], "Review")
+            self.assertTrue(follow["review"]["before"][0]["pass"])
+            self.assertEqual(
+                [p["path"] for p in follow["review"]["patches"]], [names[1]]
+            )
+
+    def navigation_from_copy(self, parent):
+        return host.change(
+            {
+                "op": "fork",
+                "id": parent["id"],
+                "rev": parent["rev"],
+                "text": "Follow up",
+            }
+        )
+
+    def test_each_scope_must_fit_the_combined_input_budget(self):
+        for row in self.snapshot["files"]:
+            if row["path"] in ["tools.blood", "navigation.blood"]:
+                row["text"] = "🌐" * 1700
+        self.assertEqual(
+            [s["id"] for s in host.read("/api/settings")["scopes"]], ["markdown"]
+        )
+        with self.assertRaises(ValueError):
+            self.navigation()
+        self.assertEqual(add()["scope"], "markdown")

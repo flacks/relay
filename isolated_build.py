@@ -356,7 +356,174 @@ def valid_doc_reply(raw, links_ok):
 
 
 def relay_tests(worktree):
-    """Compile only the pinned package and exercise its public docs protocol."""
+    """Exercise the pinned package's documentation checks."""
+    cases = (
+        (
+            name,
+            {
+                "snapshots": [
+                    {"path": "README.md", "text": f"# Relay\n{body}\n"},
+                    {"path": "peek/README.md", "text": "# Peek\n"},
+                ]
+            },
+            links_ok,
+            "Expected valid links" if links_ok else "Expected broken link detection",
+        )
+        for name, body, links_ok in RELAY_CASES
+    )
+    return run_engine_cases(worktree, ("engine", "docs"), cases, valid_doc_reply)
+
+
+NAV_FILE = "src/demo"
+
+
+def navigation_cases():
+    body = "earlier\n\nCafé NeEdLe here\nlast"
+
+    def case(name, detail, step, match=None, text=body, *, exact=None):
+        editing = step["action"] in ("replace", "patch")
+        payload = {
+            "op": "answer",
+            "task": {"stage": "Working", "edit": editing, "turn": 1},
+            "text": json.dumps(step),
+            "snapshots": [{"path": NAV_FILE, "text": text, "opened": editing}],
+        }
+        if exact:
+            payload["snapshots"].append({"path": exact, "text": "archive"})
+        return name, payload, (step["action"], exact or NAV_FILE, match), detail
+
+    def read(path):
+        return {"action": "read", "path": path}
+
+    yield case(
+        "Plain read",
+        "Keep the original file header and text",
+        read(NAV_FILE),
+        lambda r: r == f"{NAV_FILE}\n{body}",
+    )
+    for name, path in (
+        ("Archived range", f"{NAV_FILE}:12-20"),
+        ("Exact path first", f"{NAV_FILE}:2"),
+    ):
+        yield case(
+            name,
+            "Prefer the exact registered path over a line selector",
+            read(path),
+            lambda r, path=path: r == f"{path}\narchive",
+            exact=path,
+        )
+    yield case(
+        "First line",
+        "Use one-based line numbers",
+        read(f"{NAV_FILE}:1"),
+        lambda r: r.startswith(f"{NAV_FILE}:1: earlier\n"),
+    )
+    yield case(
+        "Numbered excerpt",
+        "Count blank lines and start at line 3",
+        read(f"{NAV_FILE}:3"),
+        lambda r: (
+            r.rstrip("\n") == f"{NAV_FILE}:3: Café NeEdLe here\n{NAV_FILE}:4: last"
+        ),
+    )
+    yield case(
+        "Bounded excerpt",
+        "Keep numbered excerpts within 2400 UTF-8 bytes",
+        read(f"{NAV_FILE}:2"),
+        lambda r: (
+            r.startswith(f"{NAV_FILE}:2: " + "桜" * 32)
+            and "earlier" not in r
+            and len(r.encode()) <= 2400
+        ),
+        "earlier\n" + "桜" * 920,
+    )
+    for name, path in (
+        ("Zero line", f"{NAV_FILE}:0"),
+        ("Invalid number", f"{NAV_FILE}:2x"),
+        ("Overflow", f"{NAV_FILE}:18446744073709551617"),
+        ("Past end", f"{NAV_FILE}:5"),
+        ("Unknown file", "missing:1"),
+    ):
+        yield case(name, "Block a read with an invalid line or path", read(path))
+    edit = {"path": f"{NAV_FILE}:3", "before": "NeEdLe", "after": "changed"}
+    yield case(
+        "Replace alias",
+        "Require exact file paths for replacements",
+        {"action": "replace", **edit},
+    )
+    yield case(
+        "Patch alias",
+        "Require exact file paths in patches",
+        {"action": "patch", "edits": [edit]},
+    )
+    search = {"action": "search", "query": "nEEdle"}
+    yield case(
+        "Ordinary search",
+        "Keep the matching line and original case",
+        search,
+        lambda r: r.rstrip("\n") == f"{NAV_FILE}:3: Café NeEdLe here",
+    )
+    yield case(
+        "Late search match",
+        "Show context around a late match without splitting UTF-8",
+        search,
+        lambda r: (
+            r.startswith(f"{NAV_FILE}:2: ")
+            and "near NeEdLe here" in r
+            and len(r.encode()) <= 980
+        ),
+        "earlier\n" + "桜" * 660 + " near NeEdLe here " + "ø" * 260,
+    )
+
+
+def valid_navigation_reply(raw, expected):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError
+        return data
+
+    action, path, match = expected
+    try:
+        reply = json.loads(raw, object_pairs_hook=unique)
+        if (
+            not isinstance(reply, dict)
+            or reply["error"] != ""
+            or reply["changes"] != []
+            or reply["opened"] != []
+        ):
+            return False
+        result = reply["result"]
+        if not isinstance(result, str) or "\ufffd" in result:
+            return False
+        if match is None:
+            return (
+                reply["task"]["stage"] == "Blocked"
+                and reply["kind"] == "blocked"
+                and reply["effect"] == ""
+                and not result
+            )
+        if reply["task"]["stage"] != "Working" or reply["kind"] != action:
+            return False
+        if action == "read":
+            if reply["effect"] != "read" or reply["step"]["path"] != path:
+                return False
+        elif reply["effect"] != "inspect":
+            return False
+        return match(result)
+    except (KeyError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def navigation_tests(worktree):
+    """Check snapshot-only reads and search through the normal answer path."""
+    return run_engine_cases(
+        worktree, ("engine",), navigation_cases(), valid_navigation_reply
+    )
+
+
+def run_engine_cases(worktree, args, cases, validate):
+    """Compile once, then run each synthetic request in a fresh namespace."""
     config = configuration()
     for name in RELAY_SOURCES:
         if not stat.S_ISREG((worktree / name).lstat().st_mode):
@@ -372,7 +539,7 @@ def relay_tests(worktree):
         if status == -1:
             detail = "Release build timed out"
         checks = [{"name": "Blood build", "pass": compiled, "detail": detail}]
-        for name, body, links_ok in RELAY_CASES:
+        for name, request, expected, detail in cases:
             if not compiled:
                 checks.append(
                     {
@@ -383,23 +550,12 @@ def relay_tests(worktree):
                     }
                 )
                 continue
-            payload = json.dumps(
-                {
-                    "snapshots": [
-                        {"path": "README.md", "text": f"# Relay\n{body}\n"},
-                        {"path": "peek/README.md", "text": "# Peek\n"},
-                    ]
-                },
-                ensure_ascii=False,
-            ).encode()
-            status, out, err = execute(config, exe, "engine", "docs", payload=payload)
-            ok = status == 0 and not err and valid_doc_reply(out, links_ok)
-            detail = (
-                "Expected valid links" if links_ok else "Expected broken link detection"
-            )
+            payload = json.dumps(request, ensure_ascii=False).encode()
+            status, out, err = execute(config, exe, *args, payload=payload)
+            ok = status == 0 and not err and validate(out, expected)
             if status == -1:
-                detail = "Documentation check timed out"
+                detail = "Engine check timed out"
             elif status or err:
-                detail = "Documentation check failed to run"
+                detail = "Engine check failed to run"
             checks.append({"name": name, "pass": ok, "detail": detail})
         return checks

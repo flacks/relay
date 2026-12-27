@@ -475,7 +475,7 @@ function changes(t) {
   if (!r) {
     if (t.project === "Relay code") return refs + snapshot;
     const note = t.sourceRev
-      ? sourceNote(t.project, t.sourceRev)
+      ? docsNote(t.sourceRev)
       : "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>";
     return refs + snapshot + note;
   }
@@ -805,24 +805,52 @@ async function refresh(id, soft = false, linked = "") {
     $(focus).setSelectionRange(pos, pos);
   }
 }
-const codeAccess =
-  "The model sees only this file and task context. The other Blood files stay local. Relay runs the build and checks in isolation.";
 function sourceLabel(rev) {
   return `Source <code title="${esc(rev)}">${shortID(rev)}</code>`;
 }
+function docsNote(rev) {
+  return `<p>${sourceLabel(rev)} · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
+}
+function scopeInfo(scope) {
+  const files = scope.files
+    .map((path) => `<code>${esc(path)}</code>`)
+    .join(" ");
+  return `<div class="scope-info">
+    <div class="scope-files">Editable ${files}</div>
+    <div>Checks · ${esc(scope.checks)}</div>
+    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other Blood files stay local. Relay runs the build and checks in isolation.</div>
+  </div>`;
+}
 function codeScope(t, rev) {
   if (t.project !== "Relay code") return "";
-  return `<details class="code-scope" data-seq="code-scope"><summary>${rev ? sourceLabel(rev) + " · " : ""}Edit scope · <code>docs.blood</code></summary><p>${codeAccess}</p></details>`;
+  const title = rev ? sourceLabel(rev) : "Edit scope";
+  return `<details class="code-scope" data-seq="code-scope"><summary>${title} · ${esc(item.scope.label)}</summary>${scopeInfo(item.scope)}</details>`;
 }
-function sourceNote(project, rev) {
-  const scope =
-    project === "Relay code"
-      ? `<code>docs.blood</code> is the only editable file. ${codeAccess}`
-      : "<code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.";
-  return `<p>${sourceLabel(rev)} · ${scope}</p>`;
+function projectPicker(sources, scopes) {
+  const project = $('#fields select[name="project"]');
+  const note = $("#project-source");
+  project.onchange = () => {
+    const rev = sources.get(project.value);
+    if (project.value !== "Relay code") {
+      note.innerHTML = rev ? docsNote(rev) : "";
+      return;
+    }
+    note.innerHTML = `<label>Edit scope<select name="scope" required>${scopes.map((s) => `<option value="${esc(s.id)}" ${s.id === "markdown" ? "selected" : ""}>${esc(s.label)}</option>`).join("")}</select></label>
+      <div class="scope-title">${sourceLabel(rev)}</div><div id="scope-preview"></div>`;
+    const picker = $('#fields select[name="scope"]');
+    picker.onchange = () => {
+      $("#scope-preview").innerHTML = scopeInfo(
+        scopes.find((s) => s.id === picker.value),
+      );
+    };
+    picker.onchange();
+  };
+  project.onchange();
 }
 function startNote(t) {
-  if (t?.sourceRev) return sourceNote(t.project, t.sourceRev);
+  if (t?.project === "Relay code")
+    return `<div class="scope-title">${sourceLabel(t.sourceRev)} · ${esc(item.scope.label)}</div>${scopeInfo(item.scope)}`;
+  if (t?.sourceRev) return docsNote(t.sourceRev);
   if (!t?.base) return "";
   const check = ["Folio", "Parcel"].includes(t.project)
     ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with"
@@ -837,6 +865,9 @@ function form(op) {
     ["Relay docs", cfg.docs],
     ["Relay code", cfg.code],
   ]);
+  // Bind confirmation to the scope shown when this dialog opened.
+  const expectedScope =
+    op === "start" && t?.project === "Relay code" ? item.scope.id : undefined;
   const canRepair =
     t?.project === "Relay code" ||
     (["Folio", "Parcel"].includes(t?.project) && t.worker === "strata");
@@ -893,14 +924,7 @@ function form(op) {
   $("#fields").innerHTML =
     `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
   const repair = $('#fields input[name="repair"]');
-  if (op === "add") {
-    const select = $('#fields select[name="project"]');
-    select.onchange = () => {
-      const rev = sources.get(select.value);
-      $("#project-source").innerHTML = rev ? sourceNote(select.value, rev) : "";
-    };
-    select.onchange();
-  }
+  if (op === "add") projectPicker(sources, cfg.scopes);
   if (repair)
     $('#fields input[name="edit"]').onchange = (e) => {
       repair.disabled = !e.target.checked;
@@ -930,11 +954,16 @@ function form(op) {
       rev: t?.rev,
       project: values.project,
       sourceRev: sources.get(values.project),
+      scope:
+        op === "add" && values.project === "Relay code"
+          ? values.scope
+          : undefined,
       text: values.text,
       ...selection?.(),
       edit: !!values.edit,
       repair: !!values.repair,
       confirm: op === "start",
+      expectedScope,
       expectedLive:
         op === "start" ? Providers.expectedLive(catalog, t) : undefined,
       oid: op === "accept" ? t?.commit : undefined,

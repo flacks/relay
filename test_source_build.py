@@ -1,4 +1,4 @@
-"""Fixture-only checks for the pinned release build and Markdown protocol."""
+"""Fixture-only checks for the pinned release build and engine protocols."""
 
 import json
 import os
@@ -36,12 +36,13 @@ class SourceBuild(unittest.TestCase):
             patch.object(build, "build", return_value=(1, "private", "private")),
             patch.object(build, "execute") as run,
         ):
-            checks = build.relay_tests(ROOT)
-        run.assert_not_called()
-        self.assertFalse(checks[0]["pass"])
-        self.assertGreater(len(checks), 1)
-        self.assertTrue(all(c["skipped"] and not c["pass"] for c in checks[1:]))
-        self.assertNotIn("private", str(checks))
+            for suite in (build.relay_tests, build.navigation_tests):
+                checks = suite(ROOT)
+                run.assert_not_called()
+                self.assertFalse(checks[0]["pass"])
+                self.assertGreater(len(checks), 1)
+                self.assertTrue(all(c["skipped"] and not c["pass"] for c in checks[1:]))
+                self.assertNotIn("private", str(checks))
 
     def test_protocol_fails_closed(self):
         rows = [
@@ -79,10 +80,11 @@ class SourceBuild(unittest.TestCase):
                 (0, "", "private"),
             ]:
                 run.return_value = response
-                checks = build.relay_tests(ROOT)
-                self.assertTrue(checks[0]["pass"])
-                self.assertTrue(all(not c["pass"] for c in checks[1:]))
-                self.assertNotIn("private", str(checks))
+                for suite in (build.relay_tests, build.navigation_tests):
+                    checks = suite(ROOT)
+                    self.assertTrue(checks[0]["pass"])
+                    self.assertTrue(all(not c["pass"] for c in checks[1:]))
+                    self.assertNotIn("private", str(checks))
 
     def test_disallow_linked_inputs(self):
         with (
@@ -115,3 +117,47 @@ class SourceBuild(unittest.TestCase):
         self.assertIn("Unclosed code span", passed)
         self.assertIn("Fenced example", passed)
         self.assertFalse(any(c.get("skipped") for c in checks))
+
+    def test_navigation_protocol(self):
+        reply = {
+            "task": {"stage": "Working"},
+            "effect": "read",
+            "kind": "read",
+            "step": {"path": "src/demo"},
+            "result": "src/demo:3: OK",
+            "opened": [],
+            "changes": [],
+            "error": "",
+        }
+        expected = ("read", "src/demo", lambda text: text == "src/demo:3: OK")
+        self.assertTrue(build.valid_navigation_reply(json.dumps(reply), expected))
+        for raw in [
+            "null",
+            "[]",
+            "private",
+            json.dumps(reply).replace('"Working"', '"Blocked"'),
+            json.dumps({**reply, "step": {"path": "src/demo:3"}}),
+            json.dumps({**reply, "effect": "replace"}),
+            json.dumps({**reply, "changes": [{"path": "src/demo"}]}),
+            json.dumps({**reply, "result": []}),
+            json.dumps({**reply, "result": "private"}),
+            json.dumps(reply).replace('"Working"', '"Ready", "stage": "Working"'),
+        ]:
+            self.assertFalse(build.valid_navigation_reply(raw, expected))
+
+    @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
+    def test_sandboxed_navigation_protocol(self):
+        checks = build.navigation_tests(ROOT)
+        self.assertEqual(checks[0]["name"], "Blood build")
+        self.assertFalse(any(c.get("skipped") for c in checks))
+        expected = {
+            "First line",
+            "Numbered excerpt",
+            "Bounded excerpt",
+            "Late search match",
+        }
+        self.assertLessEqual(
+            expected | {"Archived range", "Exact path first"},
+            {c["name"] for c in checks},
+        )
+        self.assertLessEqual({c["name"] for c in checks if not c["pass"]}, expected)

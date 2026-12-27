@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -181,7 +181,9 @@ const assert = require("node:assert/strict");
     assert.ok(await usage.isVisible());
     const startRequest = p.waitForRequest("**/api/action");
     await button("Start").click();
-    assert.equal((await startRequest).postDataJSON().expectedLive, false);
+    const clockStart = (await startRequest).postDataJSON();
+    assert.equal(clockStart.expectedLive, false);
+    assert.equal(clockStart.expectedScope, undefined);
     await p.waitForFunction(async () =>
       (await (await fetch("/api/board")).json()).some(
         (t) => t.title === "Investigate narrow clock" && t.stage === "Review",
@@ -607,7 +609,14 @@ const assert = require("node:assert/strict");
       );
       await p.locator("#add").click();
       const project = p.locator('#fields [name="project"]');
+      const { code, projects, scopes } = await p.evaluate(async () =>
+        (await fetch("/api/settings")).json(),
+      );
+      assert.equal(projects.includes("Relay code"), !!code);
+      const picker = p.locator('#fields [name="scope"]');
+      if (code) await project.selectOption("Relay code");
       await project.selectOption("Relay docs");
+      assert.equal(await picker.count(), 0);
       const note = p.locator("#project-source");
       assert.ok((await note.innerText()).includes(snap.revision.slice(0, 9)));
       await project.selectOption("Cadence");
@@ -616,7 +625,9 @@ const assert = require("node:assert/strict");
       await p.locator("#fields textarea").fill("Clarify links in both guides");
       const add = p.waitForRequest("**/api/action");
       await button("Create task").click();
-      assert.equal((await add).postDataJSON().sourceRev, snap.revision);
+      const docsRequest = (await add).postDataJSON();
+      assert.equal(docsRequest.sourceRev, snap.revision);
+      assert.equal(docsRequest.scope, undefined);
       await button("Start worker").click();
       const wording = await p.locator("#fields").innerText();
       assert.ok(wording.includes(snap.revision.slice(0, 9)));
@@ -632,47 +643,82 @@ const assert = require("node:assert/strict");
       assert.equal(await download.count(), 0);
       await viewport(320);
       console.log("Docs pin, Markdown checks and source revision passed");
-      const { code, projects } = await p.evaluate(async () =>
-        (await fetch("/api/settings")).json(),
-      );
-      assert.equal(projects.includes("Relay code"), !!code);
       if (code) {
-        const verifyScope = async (root) => {
+        const markdown = scopes.find((scope) => scope.id === "markdown");
+        const navigation = scopes.find((scope) => scope.id === "navigation");
+        assert.deepEqual(markdown.files, ["docs.blood"]);
+        assert.deepEqual(navigation.files, ["navigation.blood", "tools.blood"]);
+        const verifyScope = async (root, scope) => {
           const text = await root.innerText();
           assert.ok(text.includes(code.slice(0, 9)));
-          assert.match(text, /docs\.blood/);
-          assert.match(text, /only this file and task context/);
-          assert.match(text, /other Blood files stay local/);
+          assert.ok(text.includes(scope.checks));
+          const files = root.locator(".scope-files code");
+          assert.equal(await files.count(), scope.files.length);
+          for (const [i, path] of scope.files.entries())
+            assert.equal(await files.nth(i).innerText(), path);
+          assert.match(text, /only (this file|these files) and task context/);
+          assert.match(text, /Other Blood files stay local/);
           assert.match(text, /build and checks in isolation/);
           assert.doesNotMatch(text, /README\.md|timer presets/);
         };
         await button("Back").click();
         await p.locator("#add").click();
-        await project.selectOption("Relay docs");
         await project.selectOption("Relay code");
-        await verifyScope(note);
+        assert.equal(await picker.inputValue(), markdown.id);
+        await verifyScope(note, markdown);
+        await picker.selectOption(navigation.id);
+        await verifyScope(note, navigation);
         await viewport(320);
-        await p.locator("#fields textarea").fill("Check inline link handling");
+        await p
+          .locator("#fields textarea")
+          .fill("Check reading task search results");
         const pending = p.waitForRequest("**/api/action");
         await button("Create task").click();
-        assert.equal((await pending).postDataJSON().sourceRev, code);
+        const request = (await pending).postDataJSON();
+        assert.equal(request.sourceRev, code);
+        assert.equal(request.scope, navigation.id);
+        assert.equal(request.expectedScope, undefined);
         await button("Start worker").click();
-        await verifyScope(p.locator("#fields"));
+        await verifyScope(p.locator("#fields"), navigation);
+        assert.ok(
+          (await p.locator("#fields").innerText()).includes(navigation.label),
+        );
+        assert.equal(await picker.count(), 0);
         assert.match(await route.innerText(), /OpenAI · Simulation/);
         await checkRepairConsent();
         await viewport(320);
         await button("Cancel").click();
         for (const tab of ["Changes", "Files"]) {
           await button(tab).click();
-          await p.locator(".code-scope summary").click();
-          await verifyScope(p.locator("article"));
+          const summary = p.locator(".code-scope summary");
+          assert.ok((await summary.innerText()).includes(navigation.label));
+          await summary.click();
+          await verifyScope(p.locator("article"), navigation);
           for (const width of [320, 390, 1280]) await viewport(width);
         }
         const files = p.locator("#file-rows .entry");
-        assert.equal(await files.count(), 1);
-        assert.equal(await files.textContent(), "docs.blood");
+        assert.equal(await files.count(), navigation.files.length);
+        for (const [i, path] of navigation.files.entries())
+          assert.equal(await files.nth(i).textContent(), path);
+        // Capture start consent without launching a second isolated build.
+        await button("Start worker").click();
+        const id = Number(new URL(p.url()).hash.split("/")[1]);
+        await p.route(
+          "**/api/action",
+          (call) => call.fulfill({ json: { id, stage: "Ready" } }),
+          { times: 1 },
+        );
+        const starting = p.waitForRequest("**/api/action");
+        await button("Start").click();
+        const start = (await starting).postDataJSON();
+        assert.equal(start.op, "start");
+        assert.equal(start.id, id);
+        assert.equal(start.scope, undefined);
+        assert.equal(start.expectedScope, navigation.id);
+        assert.equal(start.expectedLive, false);
+        await p.locator("#dialog").waitFor({ state: "hidden" });
         console.log(
-          "Code pin, isolated checks, file scope and repair consent passed",
+          "Code pin, isolated checks, scope confirmation and repair consent passed",
         );
       }
     } else assert.equal(await sourceLink.count(), 0);

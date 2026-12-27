@@ -19,6 +19,7 @@ struct Task {
     effort: str = ""
     speed: str = "standard"
     sourceRev: str = ""
+    scope: str = ""
     base: str = ""
     commit: str = ""
 }

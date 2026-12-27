@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import isolated_build as blood
 import parcel
@@ -15,9 +17,56 @@ import parcel
 DOCS = "Relay docs"
 DOC_PATHS = ("README.md", "peek/README.md")
 CODE = "Relay code"
-# Only these files are visible to the worker. The compiler separately
-# receives a closed set of local inputs from the same source revision.
-PINNED = {DOCS: DOC_PATHS, CODE: ("docs.blood",)}
+PINNED = (DOCS, CODE)
+
+
+class CodeScope(NamedTuple):
+    label: str
+    files: tuple[str, ...]
+    checks: str
+    run: Callable
+
+    def describe(self, key):
+        return {
+            "id": key,
+            "label": self.label,
+            "files": self.files,
+            "checks": self.checks,
+        }
+
+
+# Operators pair edit access with a fixed test runner. A client may only
+# select a key. The remaining package files are private compiler inputs.
+DEFAULT_SCOPE = "markdown"
+SCOPES = {
+    DEFAULT_SCOPE: CodeScope(
+        "Markdown checker",
+        ("docs.blood",),
+        "Release build and Markdown link checks",
+        lambda tree: blood.relay_tests(tree),
+    ),
+    "navigation": CodeScope(
+        "Task search and reading",
+        ("navigation.blood", "tools.blood"),
+        "Release build, search results and line reads",
+        lambda tree: blood.navigation_tests(tree),
+    ),
+}
+
+
+def code_scope(key):
+    if not isinstance(key, str) or (key or DEFAULT_SCOPE) not in SCOPES:
+        raise ValueError("Choose a registered Relay code scope.")
+    return SCOPES[key or DEFAULT_SCOPE]
+
+
+def scope_info(task):
+    if task["project"] != CODE:
+        return None
+    key = task.get("scope") or DEFAULT_SCOPE
+    return code_scope(key).describe(key)
+
+
 PROJECT = "Cadence"
 FILE = "presets.json"
 CHECK = Path(__file__).with_name("cadence_check.py").resolve()
@@ -73,16 +122,18 @@ def task_repository(state, task):
     return repository(state, task["project"], task.get("sourceRev", ""))
 
 
-def writable(project):
-    if project in PINNED:
-        return PINNED[project]
+def writable(project, scope=""):
+    if project == CODE:
+        return code_scope(scope).files
+    if project == DOCS:
+        return DOC_PATHS
     return REGISTERED[project].keys()
 
 
 def pinned_inputs(project):
     if project == CODE:
         return blood.RELAY_SOURCES
-    return PINNED[project]
+    return writable(project)
 
 
 def seed(state, project, source_rev="", snapshot=None):
@@ -131,7 +182,9 @@ def history(state, task):
     if not task.get("base"):
         return []
     project = task["project"]
-    paths = sorted([*writable(project), *READ_ONLY.get(project, {})])
+    paths = sorted(
+        [*writable(project, task.get("scope", "")), *READ_ONLY.get(project, {})]
+    )
     tip = task.get("commit") or task["base"]
     if not re.fullmatch("[0-9a-f]{40}", tip):
         raise ValueError("Missing task revision.")
@@ -186,10 +239,9 @@ def verify(state, task, files, docs_suite=None):
             raise ValueError("No Markdown checks configured.")
         return compare(repo, task, files, docs_suite, "Markdown checks")
     if project == CODE:
+        scope = code_scope(task.get("scope", ""))
         with BUILD_SLOT:
-            return compare(
-                repo, task, files, blood.relay_tests, "isolated Relay checks"
-            )
+            return compare(repo, task, files, scope.run, "isolated Relay checks")
     if project in READ_ONLY:
         with BUILD_SLOT:
             return compare(
@@ -198,24 +250,24 @@ def verify(state, task, files, docs_suite=None):
     return compare(repo, task, files, tests, "timer tests")
 
 
-def verify_source_base(repo, base):
+def verify_source_base(repo, base, names):
     """Follow-ups may inherit edits, never a new harness or build input."""
     entries = git(repo, "ls-tree", "-r", base).splitlines()
     modes = {line.split("\t", 1)[1]: line.split()[0] for line in entries}
     if modes != {name: "100644" for name in blood.RELAY_SOURCES}:
         raise ValueError("Unexpected Relay build files.")
-    fixed = [name for name in blood.RELAY_SOURCES if name not in PINNED[CODE]]
+    fixed = [name for name in blood.RELAY_SOURCES if name not in names]
     if git(repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed):
         raise ValueError("Pinned build inputs changed.")
 
 
 def compare(repo, task, files, suite, suite_name):
-    names = sorted(writable(task["project"]))
+    names = sorted(writable(task["project"], task.get("scope", "")))
     base = task["base"]
     if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
     if task["project"] == CODE:
-        verify_source_base(repo, base)
+        verify_source_base(repo, base, names)
     with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"
         git(repo, "worktree", "add", "--quiet", "--detach", wt, base)

@@ -1,0 +1,121 @@
+namespace relay
+
+@derive(std.Json)
+priv struct DocCheck {
+    name: str
+    pass: bool = true
+    detail: str
+}
+
+priv fn reject_doc(mut check: DocCheck, issue: str) {
+    if check.pass {
+        check.pass = false
+        check.detail = issue.clone()
+    }
+}
+
+// Inline links only. Check the known documentation tree without opening paths
+// or requesting URLs. External destinations and fragments are not verified.
+priv fn doc_links(line: str, nested: bool) -> bool {
+    let offset: u64 = 0
+    while offset < line.len() {
+        let at = line.find_from("](", offset) catch { NotFound {} => return true }
+        let start = at + 2
+        let close = line.find_from(")", start) catch { NotFound {} => return false }
+        let target = line[start..close].trim()
+        offset = close + 1
+        if target.starts_with("https://") || target.starts_with("http://") || target.starts_with("#") { continue }
+        let path = target.split("#")[0].clone()
+        if path == "README.md" || path == "./README.md" { continue }
+        if nested {
+            if path != "../README.md" && path != "../LICENSE" { return false }
+        } else if path != "peek/README.md" && path != "./peek/README.md" && path != "LICENSE" && path != "./LICENSE" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fence_width(line: str, marker: u8) -> u64 {
+    let width: u64 = 0
+    while width < line.len() && line.byte(width) == marker { width += 1 }
+    width
+}
+
+fn doc_checks(files: Vec<Snapshot>) -> str {
+    let scope = DocCheck { name: "Documentation files", detail: "Both project READMEs are present." }
+    let titles = DocCheck { name: "Page titles", detail: "Each page starts with one level-one heading." }
+    let fences = DocCheck { name: "Code fences", detail: "All fenced examples are closed." }
+    let links = DocCheck { name: "Local links", detail: "Inline links point to known documents. External URLs and fragments are unchecked." }
+    let spaces = DocCheck { name: "Whitespace", detail: "No trailing spaces or tabs. Both files end with a newline." }
+    let root = false
+    let peek = false
+    for file in files {
+        if file.path == "README.md" { root = true }
+        else if file.path == "peek/README.md" { peek = true }
+        else { continue }
+        let path = file.path
+        let first = true
+        let number: u64 = 0
+        let opening: u64 = 0
+        let marker: u8 = 0
+        let width: u64 = 0
+        for raw in file.text.lines() {
+            number += 1
+            if raw.ends_with(" ") || raw.ends_with("\t") {
+                reject_doc(mut spaces, "$path:$number has trailing whitespace.")
+            }
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let heading = line.starts_with("# ") && !line[2..line.len()].trim().is_empty()
+            if first && !heading { reject_doc(mut titles, "$path must start with a title.") }
+            if width > 0 {
+                let count = fence_width(line, marker)
+                if count >= width && count == line.len() { width = 0 }
+                continue
+            }
+            if line.starts_with("```") || line.starts_with("~~~") {
+                opening = number
+                marker = line.byte(0)
+                width = fence_width(line, marker)
+                continue
+            }
+            if !first && (heading || line == "#") { reject_doc(mut titles, "$path:$number has another level-one heading.") }
+            first = false
+            if !doc_links(line, path == "peek/README.md") {
+                reject_doc(mut links, "$path:$number has a broken or unsupported inline link.")
+            }
+        }
+        if first { reject_doc(mut titles, "$path is empty.") }
+        if width > 0 { reject_doc(mut fences, "$path:$opening opens an unclosed code fence.") }
+        if !file.text.ends_with("\n") { reject_doc(mut spaces, "$path needs a final newline.") }
+    }
+    if !root || !peek || files.len() != 2 {
+        reject_doc(mut scope, "Expected only README.md and peek/README.md.")
+    }
+    let checks: Vec<DocCheck> = [scope, titles, fences, links, spaces]
+    std.json.encode(checks)
+}
+
+test "Relay docs validate both pages without interpreting examples" {
+    let root = Snapshot { path: "README.md", text: "# Relay\n[Peek](peek/README.md) and [MIT](LICENSE)\n" }
+    let peek = Snapshot { path: "peek/README.md", text: "# Übersicht\n[Root](../README.md#cli)\n~~~~sh\n# comment\n[Example](missing.md)\n~~~\n~~~~\n" }
+    let good = std.json.decode<Vec<DocCheck>>(doc_checks([peek.clone(), root.clone()]))?
+    assert good.len() == 5
+    for check in good { assert check.pass }
+    let bad = Snapshot { path: "README.md", text: "# Relay\n# Duplicate\n[Bad](private-target) \n```sh\n~~~\n" }
+    let raw = doc_checks([bad, peek.clone()])
+    assert !raw.contains("private-target")
+    let failures = std.json.decode<Vec<DocCheck>>(raw)?
+    assert failures[0].pass
+    for i in 1..5 { assert !failures[i].pass }
+    assert !std.json.decode<Vec<DocCheck>>(doc_checks([root.clone(), root.clone()]))?[0].pass
+}
+
+test "Relay docs detect a missing title, dangling link and missing newline" {
+    let root = Snapshot { path: "README.md", text: "### Setup\n[one](./README.md) then [two](" }
+    let peek = Snapshot { path: "peek/README.md", text: "# Peek\n" }
+    let checks = std.json.decode<Vec<DocCheck>>(doc_checks([root, peek]))?
+    assert checks[0].pass && !checks[1].pass && checks[2].pass
+    assert !checks[3].pass && !checks[4].pass
+}

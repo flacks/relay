@@ -12,6 +12,8 @@ from pathlib import Path
 import isolated_build as blood
 import parcel
 
+DOCS = "Relay docs"
+DOC_PATHS = ("README.md", "peek/README.md")
 PROJECT = "Cadence"
 FILE = "presets.json"
 CHECK = Path(__file__).with_name("cadence_check.py").resolve()
@@ -53,16 +55,33 @@ def git(repo, *args, message=None):
     ).stdout
 
 
-def repository(state, project=PROJECT):
+def repository(state, project=PROJECT, source_rev=""):
+    if project == DOCS:
+        if not re.fullmatch("[0-9a-f]{40}", source_rev):
+            raise ValueError("No pinned documentation revision.")
+        return state / ("docs-" + source_rev)
     if project not in REGISTERED:
         raise ValueError("Project not registered.")
     return state / project.lower()
 
 
-def seed(state, project):
+def task_repository(state, task):
+    return repository(state, task["project"], task.get("sourceRev", ""))
+
+
+def writable(project):
+    return DOC_PATHS if project == DOCS else REGISTERED[project].keys()
+
+
+def seed(state, project, source_rev="", documents=None):
     """Initialise only under the lab state directory. No discovery or remotes."""
-    repo = repository(state, project)
-    sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
+    repo = repository(state, project, source_rev)
+    if project == DOCS:
+        if not documents or set(documents) != set(DOC_PATHS):
+            raise ValueError("Expected both READMEs.")
+        sources = documents
+    else:
+        sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
     if not repo.exists():
         with tempfile.TemporaryDirectory(dir=state) as staging:
             tmp = Path(staging) / project.lower()
@@ -73,7 +92,12 @@ def seed(state, project):
                 (tmp / name).write_text(body)
             code = [p for p in sources if not p.startswith("docs/")]
             git(tmp, "add", "--", *code)
-            git(tmp, "commit", "-qm", f"Initial {project} fixture")
+            subject = (
+                f"Relay documentation from {source_rev}"
+                if project == DOCS
+                else f"Initial {project} fixture"
+            )
+            git(tmp, "commit", "-qm", subject)
             if project == parcel.PROJECT:
                 git(tmp, "add", "--", "docs/shipping.md")
                 git(
@@ -95,11 +119,11 @@ def history(state, task):
     if not task.get("base"):
         return []
     project = task["project"]
-    paths = sorted({**REGISTERED[project], **READ_ONLY.get(project, {})})
+    paths = sorted([*writable(project), *READ_ONLY.get(project, {})])
     tip = task.get("commit") or task["base"]
     if not re.fullmatch("[0-9a-f]{40}", tip):
         raise ValueError("Missing task revision.")
-    return recent_commits(repository(state, project), tip, paths)
+    return recent_commits(task_repository(state, task), tip, paths)
 
 
 def recent_commits(repo, tip, paths):
@@ -141,10 +165,14 @@ def tests(worktree):
     return checks
 
 
-def verify(state, task, files):
+def verify(state, task, files, docs_suite=None):
     """Test a detached checkout. Return a tree ID, never a mutable path."""
-    repo = repository(state, task["project"])
+    repo = task_repository(state, task)
     project = task["project"]
+    if project == DOCS:
+        if not docs_suite:
+            raise ValueError("No Markdown checks configured.")
+        return compare(repo, task, files, docs_suite, "Markdown checks")
     if project in READ_ONLY:
         with BUILD_SLOT:
             return compare(
@@ -154,7 +182,7 @@ def verify(state, task, files):
 
 
 def compare(repo, task, files, suite, suite_name):
-    names = sorted(REGISTERED[task["project"]])
+    names = sorted(writable(task["project"]))
     base = task["base"]
     if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
@@ -221,7 +249,7 @@ def pin(state, task, run, result):
         and result["base"] == task["base"]
     ):
         raise ValueError("Expected a tested edit.")
-    repo = repository(state, task["project"])
+    repo = task_repository(state, task)
     title = " ".join(task["title"].split())
     oid = git(
         repo, "commit-tree", result["tree"], "-p", task["base"], message=title + "\n"
@@ -231,7 +259,7 @@ def pin(state, task, run, result):
 
 
 def confirm(state, task, run, result, expected):
-    repo = repository(state, task["project"])
+    repo = task_repository(state, task)
     ref = review_ref(task["id"], run)
     if (
         not expected
@@ -246,3 +274,33 @@ def confirm(state, task, run, result, expected):
         resolved = []
     if resolved != [expected, task["base"], result["tree"]]:
         raise ValueError("The reviewed commit has changed or disappeared.")
+
+
+def approved_patch(state, task, run, result, expected):
+    """Derive the download from the exact accepted Git objects."""
+    if (
+        task["stage"] != "Done"
+        or not task.get("edit")
+        or not result
+        or not result["passed"]
+    ):
+        raise ValueError("Accept this tested edit before exporting it.")
+    confirm(state, task, run, result, expected)
+    diff = git(
+        task_repository(state, task),
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        task["base"],
+        expected,
+        "--",
+    )
+    if (
+        not diff
+        or diff != result["diff"]
+        or diff != "".join(row["diff"] for row in result["patches"])
+    ):
+        raise ValueError("Patch differs from the reviewed changes.")
+    return diff

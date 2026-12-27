@@ -1,0 +1,172 @@
+"""Review only the two Markdown files from an exact, offline source export."""
+
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+import git_project
+import host
+
+
+def snapshot(revision="a" * 40):
+    return {
+        "name": "Relay",
+        "revision": revision,
+        "files": [
+            {
+                "path": "README.md",
+                "text": "# Relay\n\n"
+                + "Thorough instructions. " * 180
+                + "See this guide.\n",
+            },
+            {"path": "peek/README.md", "text": "# Peek\n\nOpen the board.\n"},
+            {"path": "host.py", "text": "OUTSIDE THE TASK"},
+        ],
+    }
+
+
+def add():
+    return host.change(host.cli(["add", git_project.DOCS, "Connect the two guides"]))
+
+
+def review(card, link="peek/README.md"):
+    tid = card["id"]
+    with host.transaction(True) as c:
+        host.apply(c, card, "start", edit=True, confirm=True)
+        run = host.last_start(c, tid)
+    replies = [
+        {
+            "action": "patch",
+            "edits": [
+                {
+                    "path": "README.md",
+                    "before": "See this guide.",
+                    "after": f"See [Peek]({link}).",
+                },
+                {
+                    "path": "peek/README.md",
+                    "before": "Open the board.",
+                    "after": "Open [the board](../README.md).",
+                },
+            ],
+        },
+        {"action": "finish", "summary": "Linked both guides."},
+    ]
+    with patch.object(host, "completion", side_effect=map(json.dumps, replies)):
+        host.work(tid, run)
+    return host.read(f"/api/task/{tid}")
+
+
+class Documentation(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(host, "DB", Path(tmp) / "db"))
+        self.enterContext(patch.object(host, "SOURCE", snapshot()))
+        host.init()
+
+    def test_registration(self):
+        stale = host.cli(["add", git_project.DOCS, "Stale"])
+        with (
+            patch.object(host, "SOURCE", snapshot("b" * 40)),
+            self.assertRaises(ValueError),
+        ):
+            host.change(stale)
+        broken = snapshot()
+        broken["files"].append(broken["files"][0])
+        large = snapshot()
+        large["files"][0]["text"] = "🎵" * 3500
+        binary = snapshot()
+        binary["files"][0]["text"] += "\x00"
+        for invalid in [None, broken, large, binary, snapshot("../invalid")]:
+            with patch.object(host, "SOURCE", invalid), self.assertRaises(ValueError):
+                add()
+        self.assertEqual(host.read("/api/board"), [])
+
+    def test_includes_both_documents_and_no_other_source(self):
+        t = add()
+        view = host.read(f"/api/task/{t['id']}")
+        self.assertEqual(set(view["files"]), set(git_project.DOC_PATHS))
+        self.assertEqual(t["sourceRev"], "a" * 40)
+        for text in view["files"].values():
+            self.assertIn(text, view["context"])
+        self.assertNotIn("OUTSIDE THE TASK", str(view))
+        self.assertLessEqual(len(view["context"].encode()), 20000)
+
+    def test_failed_link_remains_blocked(self):
+        failed = review(add(), "missing.md")
+        self.assertEqual(failed["task"]["stage"], "Blocked")
+        self.assertFalse(failed["task"]["commit"])
+        self.assertEqual(
+            [t["name"] for t in failed["review"]["tests"] if not t["pass"]],
+            ["Local links"],
+        )
+
+    def test_accepted_patch_and_snapshot_rotation(self):
+        original = add()
+        with patch.object(host, "SOURCE", snapshot("b" * 40)):
+            other = add()
+            self.assertNotEqual(other["base"], original["base"])
+            view = review(original)
+            t = view["task"]
+            self.assertEqual(t["stage"], "Review")
+            self.assertEqual(t["sourceRev"], "a" * 40)
+            oid = t["commit"]
+            with self.assertRaises(ValueError):
+                host.download(t["id"], oid)
+            action = {"id": t["id"], "rev": t["rev"]}
+            done = host.change({**action, "op": "accept", "oid": oid})
+            with self.assertRaises(ValueError):
+                host.download(t["id"], "c" * 40)
+            payload = host.download(t["id"], oid)
+            self.assertEqual(payload, view["review"]["diff"])
+            self.assertEqual(payload.count("diff --git "), 2)
+            repo = git_project.task_repository(host.DB.parent, done)
+            git_project.git(repo, "apply", "--check", "-", message=payload)
+            self.assertEqual(
+                git_project.git(repo, "rev-parse", "HEAD").strip(), t["base"]
+            )
+            self.assertFalse(git_project.git(repo, "remote"))
+            self.assertEqual(git_project.git(repo, "status", "--porcelain"), "")
+            fork = host.change(
+                {**action, "op": "fork", "text": "Follow up", "rev": done["rev"]}
+            )
+            self.assertEqual(fork["base"], oid)
+            self.assertEqual(fork["sourceRev"], t["sourceRev"])
+            with host.transaction() as c:
+                run = host.last_start(c, t["id"])
+            git_project.git(
+                repo, "update-ref", git_project.review_ref(t["id"], run), t["base"], oid
+            )
+            with self.assertRaises(ValueError):
+                host.download(t["id"], oid)
+
+    def test_patch_http(self):
+        t = review(add())["task"]
+        server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        path = (
+            f"http://127.0.0.1:{server.server_port}/api/patch/{t['id']}/{t['commit']}"
+        )
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            client.open(path)
+        self.assertEqual(err.exception.code, 409)
+        err.exception.close()
+        host.change(
+            {"op": "accept", "id": t["id"], "rev": t["rev"], "oid": t["commit"]}
+        )
+        with client.open(path) as res:
+            self.assertEqual(res.headers.get_content_type(), "text/x-patch")
+            self.assertTrue(
+                res.headers["Content-Disposition"].startswith("attachment;")
+            )
+            self.assertEqual(res.read().decode(), host.download(t["id"], t["commit"]))

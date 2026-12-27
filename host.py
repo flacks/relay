@@ -171,11 +171,42 @@ def import_transcript(project, title, raw):
         return t
 
 
-def new(c, project, title, parent=0, *, investigation=None, assignment=None):
+def documentation():
+    # A trusted offline export supplies the only project files. Neither a
+    # browser request nor a worker may supply checkout names or contents.
+    if not SOURCE or not re.fullmatch("[0-9a-f]{40}", SOURCE["revision"]):
+        return None
+    rows = [f for f in SOURCE.get("files", []) if f["path"] in git_project.DOC_PATHS]
+    files = {row["path"]: row["text"] for row in rows}
+    if len(rows) != 2 or not valid_docs(files):
+        return None
+    return files
+
+
+def valid_docs(files):
+    return (
+        set(files) == set(git_project.DOC_PATHS)
+        and all("\x00" not in v and "\r" not in v for v in files.values())
+        and sum(len(v.encode()) for v in files.values()) <= 13000
+    )
+
+
+def new(
+    c, project, title, parent=0, *, investigation=None, assignment=None, source_rev=""
+):
+    docs = project == git_project.DOCS
     pinned = project == "Relay" and (bool(parent) or investigation is not None)
-    if (project not in PROJECTS and not pinned) or not 1 <= len(title.strip()) <= 240:
+    if (project not in PROJECTS and not pinned and not docs) or not 1 <= len(
+        title.strip()
+    ) <= 240:
         raise ValueError("Choose a project and a short task title.")
     files = PROJECTS.get(project)
+    if docs and not parent:
+        files = documentation()
+        if not files or SOURCE["revision"] != source_rev:
+            raise ValueError("Documentation snapshot changed. Reload the board.")
+    elif not docs and source_rev:
+        raise ValueError("This project has no documentation snapshot.")
     choice = assignment or adapters.DEFAULT
     if investigation:
         info, files, key = investigation
@@ -191,18 +222,25 @@ def new(c, project, title, parent=0, *, investigation=None, assignment=None):
         source = task(c, parent)
         if source["stage"] == "Working" or source["project"] != project:
             raise ValueError("Stop the parent first.")
+        source_rev = source.get("sourceRev", "")
         choice = {k: source[k] for k in adapters.DEFAULT if k in source}
         files = json.loads(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
     base = ""
-    if project in git_project.REGISTERED:
+    if docs or project in git_project.REGISTERED:
         if parent and source.get("commit"):
             run = last_start(c, parent)
             base = source["commit"]
             git_project.confirm(DB.parent, source, run, receipt(c, run), base)
         else:
-            base = source["base"] if parent else git_project.seed(DB.parent, project)
+            base = (
+                source["base"]
+                if parent
+                else git_project.seed(
+                    DB.parent, project, source_rev, files if docs else None
+                )
+            )
     tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
     record = {
         "id": tid,
@@ -210,6 +248,7 @@ def new(c, project, title, parent=0, *, investigation=None, assignment=None):
         "stage": "Ready",
         **choice,
         "project": project,
+        "sourceRev": source_rev,
         "parent": parent,
         "rev": 0,
         "brief": "",
@@ -345,7 +384,9 @@ def change(data):
         adapters.check_route(current["worker"], data)
     with transaction(True) as c:
         if op == "add":
-            return new(c, data["project"], data["text"])
+            return new(
+                c, data["project"], data["text"], source_rev=data.get("sourceRev", "")
+            )
         if op == "skill":
             row = c.execute(
                 "SELECT * FROM lessons WHERE id=?", (data["id"],)
@@ -444,10 +485,18 @@ def receipt(c, run):
     return json.loads(row[0]) if row else None
 
 
+def markdown_checks(wt):
+    docs = [
+        {"path": name, "text": (wt / name).read_text()}
+        for name in git_project.DOC_PATHS
+    ]
+    return engine("docs", snapshots=docs)
+
+
 def verify_checkout(t, run_id, files, lesson):
     # Run the host's fixed suite outside the DB lock. Stop and steering must
     # still work here, and a result can only be pinned for this exact run.
-    result = git_project.verify(DB.parent, t, files)
+    result = git_project.verify(DB.parent, t, files, markdown_checks)
     with transaction(True) as c:
         current = task(c, t["id"])
         if current["stage"] != "Working" or last_start(c, t["id"]) != run_id:
@@ -515,6 +564,8 @@ def packet(c, t):
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
     source = {}
+    if t["project"] == git_project.DOCS:
+        source["snapshots"] = snapshots(t, files, set(files))
     if pinned:
         info = investigation(c, t["id"])
         focus = info.get("focus")
@@ -629,6 +680,8 @@ def work(tid, run_id, opened=None):
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 files, params = packet(c, t)
+                if t["project"] == git_project.DOCS:
+                    opened.update(files)
                 request = engine(op="request", **params)
             raw = completion(t["worker"], request)
             if raw.startswith("~~~json"):
@@ -707,6 +760,16 @@ def work(tid, run_id, opened=None):
                         if effect == "patch"
                         else [{"path": step["path"], "text": d["result"]}]
                     )
+                    if t["project"] == git_project.DOCS and not valid_docs(
+                        {**files, **{row["path"]: row["text"] for row in changes}}
+                    ):
+                        apply(
+                            c,
+                            t,
+                            "failed",
+                            text="Use LF text and keep the two documentation files within 13,000 bytes combined.",
+                        )
+                        return
                     result = update_files(c, tid, files, opened, changes)
                 else:
                     return
@@ -756,13 +819,23 @@ def cli(args):
     if op == "accept" and len(args) == 4:
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
     if op == "add":
-        return {"op": op, "project": args[1], "text": args[2]}
+        result = {"op": op, "project": args[1], "text": args[2]}
+        if args[1] == git_project.DOCS and documentation():
+            result["sourceRev"] = SOURCE["revision"]
+        return result
     return {
         "op": op,
         "id": int(args[1]),
         "rev": int(args[2]),
         "text": args[3] if len(args) > 3 else "",
     }
+
+
+def download(tid, expected):
+    with transaction() as c:
+        t = task(c, tid)
+        run = last_start(c, tid)
+        return git_project.approved_patch(DB.parent, t, run, receipt(c, run), expected)
 
 
 def read(path, before=2**63 - 1):
@@ -790,10 +863,12 @@ def read(path, before=2**63 - 1):
                 )
             ]
         if path == "/api/settings":
+            docs = SOURCE["revision"] if documentation() else None
             return {
                 "providers": providers,
                 "peek": (PEEK / "surface.wasm").is_file(),
-                "projects": list(PROJECTS),
+                "projects": list(PROJECTS) + ([git_project.DOCS] if docs else []),
+                "docs": docs,
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": [
@@ -851,12 +926,16 @@ class Browser(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, code, body, mime="application/json"):
+    def send(self, code, body, mime="application/json", filename=None):
         self.send_response(code)
         self.send_header(
             "Content-Type",
             mime if mime == "application/wasm" else mime + "; charset=utf-8",
         )
+        if filename:
+            self.send_header(
+                "Content-Disposition", f'attachment; filename="{filename}"'
+            )
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -917,6 +996,16 @@ class Browser(BaseHTTPRequestHandler):
                     )
                 else:
                     result = change(cli(data) if path == "/api/cli" else data)
+            elif match := re.fullmatch(
+                r"/api/patch/([1-9][0-9]{0,17})/([a-f0-9]{40})", path
+            ):
+                patch = download(int(match[1]), match[2])
+                return self.send(
+                    200,
+                    patch.encode(),
+                    "text/x-patch",
+                    f"relay-{match[1]}-{match[2][:9]}.patch",
+                )
             elif path.startswith("/peek/"):
                 name = path[6:] or "index.html"
                 if name not in PEEK_ASSETS or not (PEEK / name).is_file():

@@ -18,6 +18,7 @@ struct Task {
     model: str = ""
     effort: str = ""
     speed: str = "standard"
+    sourceRev: str = ""
     base: str = ""
     commit: str = ""
 }

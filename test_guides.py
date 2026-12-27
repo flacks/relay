@@ -194,3 +194,34 @@ class Guides(unittest.TestCase):
             host.engine,
         )
         self.assertIn("src/clock.rs", path_hits[0]["reasons"][0])
+
+    def test_incidental_checkpoint_and_milestone_terms_need_corroboration(self):
+        card = self.new("Check compatibility")
+        host.LIBRARY = library.Library(
+            {
+                "revision": "c" * 40,
+                "files": [
+                    {
+                        "path": "testing/clock-rollover/SKILL.md",
+                        "text": "# Fixed time\n" + RULE,
+                    }
+                ],
+            }
+        )
+
+        def suggest(brief="", milestone="", query=""):
+            return guides.find(
+                host.LIBRARY,
+                dict(card, brief=brief),
+                [],
+                milestone,
+                set(),
+                query,
+                host.engine,
+            )
+
+        self.assertFalse(suggest("Check the clock before signing off"))
+        self.assertFalse(suggest(milestone="Clock updates"))
+        self.assertTrue(suggest("Verify clock rollover"))
+        self.assertTrue(suggest("Verify the clock", "Rollover tests"))
+        self.assertTrue(suggest(query="clock"))

@@ -17,7 +17,7 @@ Commands use the currently loaded snapshot. The browser checks the revision on e
 
 ## Use a skill on one task
 
-Open **Context → Skill excerpts** on a Ready task. Matching runs locally and leaves the task unchanged. Relay compares the title, project, file names, checkpoint and milestone against skill names and descriptions. It shows up to three matches with the words that led to each. Complete names take priority, followed by distinctive name terms and combinations of related terms. Generic wording alone can leave the list empty.
+Open **Context → Skill excerpts** on a Ready task. Matching runs locally and leaves the task unchanged. Relay compares the title, project, file names, checkpoint and milestone against skill names and descriptions. It shows up to three matches with the words that led to each. Complete names take priority, followed by distinctive name terms and combinations of related terms. A partial name in a checkpoint or milestone needs another matching term. Generic wording alone can leave the list empty.
 
 Choose **Find skill** to search for a name or topic. Combine them to narrow the passage. For example, try `clock rollover`. The picker searches guides only. It skips YAML headers, fenced blocks, headings and lines too long for an excerpt. It can match a heading and show the paragraph underneath. Follow the line link to check the source at the displayed Git revision.
 

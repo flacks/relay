@@ -2,7 +2,7 @@ namespace relay
 
 // Evidence is local. The ranker receives words from metadata, never file bodies.
 @derive(std.Json)
-struct Signal { label: str, words: Vec<str> }
+struct Signal { label: str, words: Vec<str>, supporting: bool = false }
 @derive(std.Json)
 struct GuideMeta {
     name: Vec<str>
@@ -15,7 +15,7 @@ struct GuideSearch { signals: Vec<Signal>, rows: Vec<GuideMeta>, manual: bool = 
 struct GuideMatch { tier: u64 = 0, reasons: Vec<str> = [], hits: Vec<str> = [] }
 
 fn topic(word: str) -> bool {
-    let weak=" a about add an and api app application apps based build can changes check checking cli code common configure create custom default desktop develop development edit editor example file files fix for from frontend go gui has how improve input install into json lib linux local loop main make manage management md mobile module need new nix nixos on or other program project readme ready release review run service setup should software source src support system task test testing the this through to tools update use using verify web when with work workflow working write writing your "
+    let weak=" a about add an and api app application apps based build can change changes check checking cli code common configure create custom decision decisions default desktop develop development edit editor example file files fix for from frontend go gui has how improve input install into json lib linux local loop main make manage management md mobile module need new nix nixos on or other program project readme ready release review run service setup should software source src support system task test testing the this through to tools update use using verify web when with work workflow working write writing your "
     word.len()>=2 && !weak.contains(" $word ")
 }
 
@@ -32,7 +32,8 @@ fn select_guide(signals: Vec<Signal>, row: GuideMeta, manual: bool) -> GuideMatc
             if !named && !row.description.contains(term) {continue}
             if named && !names.contains(term) {names.push(term.clone())}
             if topic(term) && !specific.contains(term) {specific.push(term.clone())}
-            if named && row.distinct.contains(term) && topic(term) {distinct=true}
+            // A single name fragment in background prose can be incidental.
+            if !signal.supporting && named && row.distinct.contains(term) && topic(term) {distinct=true}
             if !out.hits.contains(term) {out.hits.push(term.clone())}
             if (manual || topic(term) || named) && found.len()<4 && !found.contains(term) {found.push(term.clone())}
         }
@@ -96,4 +97,12 @@ test "two excerpts leave the newest observation intact in a busy task" {
     let prompt=context(input)
     assert prompt.len()<=20000 && prompt.contains(clip("LATEST $chunk",1000))
     assert prompt.contains("One $passage") && prompt.contains("Two $passage")
+}
+
+test "ordinary review language cannot name a specialty" {
+    let change=GuideMeta{name:["reviewed","change","integration"],description:["review"],distinct:["change"]}
+    let decision=GuideMeta{name:["explainable","decision","scoring"],description:["report"],distinct:["decision"]}
+    let title: Vec<Signal>=[Signal{label:"Task",words:["review","change","decision"]}]
+    assert select_guide(title,change,false).tier==0
+    assert select_guide(title,decision,false).tier==0
 }

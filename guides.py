@@ -175,7 +175,15 @@ def find(lib, task, paths, milestone, selected, query, engine):
     signals.extend(("File " + path, path) for path in paths)
     if query:
         signals = [("Search", query)]
-    clues = [{"label": k, "words": words(v)[:48]} for k, v in signals if v]
+    clues = [
+        {
+            "label": k,
+            "words": words(v)[:48],
+            "supporting": k in ("Checkpoint", "Milestone"),
+        }
+        for k, v in signals
+        if v
+    ]
     context = {w for s in clues for w in s["words"]}
     if not context:
         return []

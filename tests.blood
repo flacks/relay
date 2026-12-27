@@ -204,3 +204,48 @@ test "project handoff protects each kind within one UTF-8 excerpt" {
     assert result.ids.len()<8
     assert result.text.ends_with("…")
 }
+
+test "patch ranges are unique, disjoint, and measured before the first change" {
+    let job=Task{stage:"Working",edit:true,repair:true,turn:1}
+    let files:Vec<Snapshot>=[Snapshot{path:"a",text:"ααα one two",opened:true}, Snapshot{path:"b",text:"old",opened:true}]
+    let one=Edit{path:"a",before:"one",after:"two"}
+    let two=Edit{path:"a",before:" two",after:"!"}
+    let other=Edit{path:"b",before:"old",after:"new"}
+    let ok=patch(job,Step{edits:[two.clone(),other.clone(),one.clone()]},files)
+    assert ok.changes.len()==2
+    assert ok.changes[0].text=="ααα two!"
+    assert ok.changes[1].text=="new"
+    let overlap=Edit{path:"a",before:"ne two",after:"?"}
+    let too_many=Vec.new<Edit>()
+    for key in ["o","n","e","t","w"] {
+        too_many.push(Edit{path:"c",before:key.clone(),after:"!"})
+    }
+    let cap=patch(job,Step{edits:too_many},[Snapshot{path:"c",text:"onetw",opened:true}])
+    assert cap.task.stage=="Blocked" && cap.changes.is_empty()
+    let cases:Vec<Vec<Edit>>=[[one.clone(),overlap], [one.clone(),one.clone()]]
+    for edits in cases {
+        let bad=patch(job,Step{edits:edits.clone()},files)
+        assert bad.task.stage=="Blocked"
+        assert bad.changes.is_empty()
+    }
+    let ambiguous=tool(job,Step{action:"replace",path:"a",before:"αα",after:"x"},files)
+    assert ambiguous.kind=="repair"
+    assert ambiguous.text.contains("ambiguous")
+}
+
+test "a rejected patch must be resubmitted in full before finish within the original budget" {
+    let job=Task{stage:"Working",edit:true,repair:true,turn:4}
+    let files:Vec<Snapshot>=[Snapshot{path:"a",text:"old",opened:true},Snapshot{path:"b",text:"old",opened:true}]
+    let bad=r#"{"action":"patch","edits":[{"path":"a","before":"old","after":"x"},{"path":"b","before":"missing","after":"y"}]}"#
+    let retry=answer(job,bad,files)
+    assert retry.kind=="repair" && retry.task.turn==5 && !retry.task.repair
+    assert retry.changes.is_empty()
+    assert answer(retry.task,bad,files).task.stage=="Blocked"
+    assert answer(retry.task,r#"{"action":"finish","summary":"skip"}"#,files).task.stage=="Blocked"
+    assert answer(retry.task,r#"{"action":"replace","path":"b","before":"old","after":"y"}"#,files).task.stage=="Blocked"
+    assert answer(retry.task,bad.replace("missing","old"),files).changes.len()==2
+    assert answer(Task{turn:5,..job.clone()},bad,files).task.stage=="Blocked"
+    for forbidden in [Snapshot{path:"a"},Snapshot{path:"a",opened:true,writable:false}] {
+        assert answer(job,bad,[forbidden.clone(),files[1].clone()]).task.stage=="Blocked"
+    }
+}

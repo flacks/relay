@@ -72,6 +72,12 @@ Edit a rule, save it and explicitly enable it to use it on future runs. Each pro
 
 Each change requires the skill's current numeric `id` and `rev`. Read the new revision before the next action.
 
+## Review a patch
+
+A worker can submit up to four replacements in one patch. Each must match exactly once in the text as it stood before the patch. Multiple replacements in one file can appear in any order if they do not overlap. Relay applies the whole patch or skips it, preserving earlier edits.
+
+In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two of the six calls left to edit and finish. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
+
 ## Register a project
 
 Build Relay as described in the README. Set `repo` to the repository root and `revision` to a reviewed full Git commit ID. Use a private directory outside the checkout for `bundles`.

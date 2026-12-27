@@ -83,6 +83,42 @@ class Navigation(unittest.TestCase):
         self.assertEqual(host.read("/api/board"), [self.t])
         self.assertEqual(len(host.read(f"/api/task/{self.tid}")["events"]), 1)
 
+    def test_recover_a_stale_checkout_edit_on_the_last_available_attempt(self):
+        tid = self.tid
+        with host.transaction(True) as c:
+            host.apply(c, host.task(c, tid), "assign", **host.adapters.LOCAL)
+            host.apply(c, host.task(c, tid), "start", edit=True, repair=True)
+            run = host.last_start(c, tid)
+
+        def replies():
+            yield {"action": "history"}
+            yield {"action": "search", "query": "shipping_cents"}
+            yield {"action": "read", "path": "src/"}
+            yield {
+                "action": "patch",
+                "edits": [CHANGES[0], {**CHANGES[1], "before": "    amount"}],
+            }
+            inspections.append(host.read(f"/api/task/{tid}"))
+            yield {"action": "patch", "edits": CHANGES}
+            yield {"action": "finish", "summary": "Fix the fee and include it once."}
+
+        inspections = []
+        with patch.object(host, "completion", side_effect=map(json.dumps, replies())):
+            host.work(tid, run)
+        self.assertEqual(len(inspections), 1)
+        before = inspections[0]
+        self.assertEqual(before["task"]["turn"], 5)
+        for path, source in parcel.SOURCES.items():
+            self.assertEqual(before["files"][path], source)
+        self.assertIn("src/checkout.blood", before["events"][-1]["text"])
+        self.assertEqual(before["events"][-1]["kind"], "repair")
+        view = host.read(f"/api/task/{tid}")
+        self.assertEqual(view["task"]["stage"], "Review", view["events"][-1])
+        self.assertEqual(view["task"]["turn"], 6)
+        self.assertEqual(len(view["review"]["patches"]), 2)
+        self.assertTrue(all(row["pass"] for row in view["review"]["tests"]))
+        self.assertTrue(view["task"]["commit"])
+
     def test_atomic_validation(self):
         result = replay(self.tid, [CHANGES[0], {**CHANGES[1], "before": "invalid"}])
         self.assertEqual(result["task"]["stage"], "Blocked")

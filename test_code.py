@@ -130,6 +130,68 @@ class SourceTask(unittest.TestCase):
             self.assertEqual(result["task"]["stage"], "Blocked")
             self.assertFalse(result["task"]["commit"])
 
+    def test_retry_atomic_patch_against_original_text(self):
+        source = "// α one two ββ four\n"
+        for row in self.snapshot["files"]:
+            if row["path"] == "docs.blood":
+                row["text"] = source
+
+        def batch(last):
+            # Applying in request order would introduce a second "one".
+            pairs = [("four", "one"), ("two", "2"), ("α", "final"), (last, "1")]
+            return {
+                "action": "patch",
+                "edits": [
+                    {"path": "docs.blood", "before": a, "after": b} for a, b in pairs
+                ],
+            }
+
+        for stale, reason in [("zero", "not found"), ("β", "ambiguous")]:
+            with self.subTest(stale=stale):
+                view = self.worker(add(), [batch(stale), batch("one"), FINISH], True)
+                self.assertEqual(view["task"]["stage"], "Review")
+                self.assertEqual(len(self.prompts), 3)
+                repairs = [e["text"] for e in view["events"] if e["kind"] == "repair"]
+                self.assertEqual(len(repairs), 1)
+                for hint in ("docs.blood", reason, "No changes"):
+                    self.assertIn(hint, repairs[0])
+                    self.assertIn(hint, self.prompts[1])
+                self.assertIn(source.strip(), self.prompts[1])
+                self.assertEqual(view["files"], {"docs.blood": "// final 1 2 ββ one\n"})
+                self.assertTrue(view["review"]["passed"])
+                self.assertTrue(view["task"]["commit"])
+
+    def test_match_retry_spends_the_only_check_repair(self):
+        stale = replace("missing target", "change")
+        draft = replace("namespace relay", "namespace relay\n// draft")
+        for enabled, calls in [(False, 1), (True, 3)]:
+            view = self.worker(add(), [stale, draft, FINISH], repair=enabled)
+            self.assertEqual(len(self.prompts), calls)
+            self.assertEqual(view["task"]["stage"], "Blocked")
+            self.assertFalse(view["task"]["commit"])
+            if enabled:
+                self.assertFalse(view["review"]["passed"])
+
+    def test_skipping_a_rejected_patch_cannot_commit_an_earlier_edit(self):
+        draft = replace("namespace relay", "namespace relay\n// final")
+        view = self.worker(add(), [draft, replace("missing", "change"), FINISH], True)
+        self.assertIn("// final", view["files"]["docs.blood"])
+        self.assertEqual(view["task"]["stage"], "Blocked")
+        self.assertFalse(view["task"]["commit"])
+        self.compiler.assert_not_called()
+
+    def test_mismatch_cannot_hide_an_out_of_scope_edit(self):
+        edits = [
+            {"path": path, "before": "missing", "after": "new"}
+            for path in ("docs.blood", "main.blood")
+        ]
+        view = self.worker(add(), [{"action": "patch", "edits": edits}], repair=True)
+        self.assertEqual(view["task"]["stage"], "Blocked")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertFalse(any(e["kind"] == "repair" for e in view["events"]))
+        self.assertEqual(view["files"], {"docs.blood": self.files["docs.blood"]})
+        self.compiler.assert_not_called()
+
     def test_repair_review_and_fork_across_snapshot_rotation(self):
         task = add()
         with patch.object(host, "SOURCE", None):

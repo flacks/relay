@@ -1041,6 +1041,8 @@ def work(tid, run_id, opened=None):
                     snapshots=snapshots(t, files, opened),
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
+                if effect == "retry":
+                    continue  # Blood already charged the next call. No edits applied.
                 if effect == "check":
                     if t["base"]:
                         if git_project.selected(t.get("scope")):

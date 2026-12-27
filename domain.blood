@@ -15,6 +15,7 @@ struct Task {
     recall: bool = false
     edit: bool = false
     repair: bool = false
+    retryPaths: Vec<str> = []
     model: str = ""
     effort: str = ""
     speed: str = "standard"

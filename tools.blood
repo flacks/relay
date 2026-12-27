@@ -17,14 +17,12 @@ fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
             return Decision { task: job.clone(), kind: "read", text: step.path.clone(), effect: "read", step: step.clone(),
                 result: "${step.path}\n${clip(file.text,2400)}" }
         }
-        if step.action=="replace" && file.writable && job.edit && !step.before.is_empty() &&
-           step.before!=step.after && step.before.len()+step.after.len()<=8000 {
-            if !file.opened || file.text.split(step.before).len()!=2 {
-                return block(job,"Read the file and match one exact occurrence first.")
-            }
-            let next=file.text.replace(step.before,step.after)
-            if next.len()>32000 {return block(job,"This lab limits each file to 32 KB.")}
-            return Decision { task:job.clone(),kind:"edit",text:step.path.clone(),effect:"replace",step:step.clone(),result:next }
+        if step.action=="replace" {
+            let edit=Edit{path:step.path.clone(),before:step.before.clone(),after:step.after.clone()}
+            let decision=patch(job,Step{edits:[edit]},files)
+            if decision.effect!="patch" {return decision}
+            return Decision{task:decision.task,kind:"edit",text:step.path.clone(),effect:"replace",
+                step:step.clone(),result:decision.changes[0].text.clone()}
         }
         return block(job,"This tool is unavailable in the current task mode.")
     }

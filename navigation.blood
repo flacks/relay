@@ -66,22 +66,74 @@ fn browse(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         step:step.clone(),result:clip(result,980),opened:paths}
 }
 
-// A patch is fully validated before the host receives any replacement.
+// Resolve every range against the same snapshot, including when an earlier
+// replacement creates another occurrence of a later search string.
+struct Hunk { start:u64, end:u64, after:str }
+
 fn patch(job:Task, step:Step, files:Vec<Snapshot>) -> Decision {
     if !job.edit || step.edits.is_empty() || step.edits.len()>4 {
-        return block(job,"A patch needs edit access and one to four files.")
+        return block(job,"A patch needs edit access and one to four replacements.")
     }
+    // Validate every target before offering any match feedback.
     let names=Vec.new<str>()
-    let changes=Vec.new<Snapshot>()
     for edit in step.edits {
-        if names.contains(edit.path){return block(job,"Use one change per file in a patch.")}
-        let request=Step{action:"replace",path:edit.path.clone(),before:edit.before.clone(),after:edit.after.clone()}
-        let d=tool(job,request,files)
-        if d.effect!="replace" {return d}
-        names.push(edit.path.clone())
-        changes.push(Snapshot{path:edit.path.clone(),text:d.result.clone()})
+        if edit.before.is_empty() || edit.before==edit.after || edit.before.len()+edit.after.len()>8000 {
+            return block(job,"Each replacement needs a distinct match and change within 8,000 bytes.")
+        }
+        let allowed=false
+        for file in files {
+            if file.path==edit.path && file.opened && file.writable {allowed=true}
+        }
+        if !allowed {return block(job,"Read each editable project file before changing it.")}
+        if !names.contains(edit.path) {names.push(edit.path.clone())}
     }
-    Decision{task:job.clone(),kind:"edit",text:std.text.join(names,", "),effect:"patch",changes}
+    for path in job.retryPaths {
+        if !names.contains(path) {return block(job,"Resubmit all files in the rejected patch together.")}
+    }
+
+    let changes=Vec.new<Snapshot>()
+    let issue=""
+    let unchanged=""
+    for file in files {
+        if !names.contains(file.path) {continue}
+        let ranges=Vec.new<Hunk>()
+        for i in 0..step.edits.len() {
+            let edit=step.edits[i]
+            if edit.path!=file.path {continue}
+            let label="${file.path}, change ${i+1}"
+            let at=file.text.find(edit.before) catch {
+                NotFound {} => {
+                    issue.push("$label: text not found. ")
+                    continue
+                }
+            }
+            // Advance one character, not one match. "aa" occurs twice in "aaa".
+            let next=at+1
+            while !file.text.is_char_boundary(next) {next+=1}
+            if file.text[next..file.text.len()].contains(edit.before) {
+                issue.push("$label: ambiguous text. ")
+                continue
+            }
+            ranges.push(Hunk{start:at,end:at+edit.before.len(),after:edit.after.clone()})
+        }
+        ranges.sort_by { a, b => a.start.cmp(b.start) }
+        let text=""
+        let cursor:u64=0
+        for hunk in ranges {
+            if hunk.start<cursor {return block(job,"Replacements overlap in ${file.path}.")}
+            text.push(file.text[cursor..hunk.start])
+            text.push(hunk.after)
+            cursor=hunk.end
+        }
+        text.push(file.text[cursor..file.text.len()])
+        if text.len()>32000 {return block(job,"This lab limits each file to 32 KB.")}
+        if text==file.text {unchanged=file.path.clone()}
+        changes.push(Snapshot{path:file.path.clone(),text})
+    }
+    if !issue.is_empty() {return retry_once(job,"No changes from this patch. ${issue.trim()}",names)}
+    if !unchanged.is_empty() {return block(job,"Replacements cancel out in $unchanged.")}
+    Decision{task:Task{retryPaths:[],..job.clone()},kind:"edit",
+        text:std.text.join(names,", "),effect:"patch",changes}
 }
 
 test "directory reads, literal matches and bounded patches use only registered files" {

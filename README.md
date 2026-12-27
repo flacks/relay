@@ -105,11 +105,11 @@ Folio checks page counts. Parcel checks shipping costs across two files. The dia
 
 A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** lets you choose an edit scope before starting. **Markdown checker** opens `docs.blood` and checks link handling. **Task search and reading** opens `navigation.blood` and `tools.blood` and checks search results and file reads. Only those files and task context go to the worker. The host compiles the pinned package and tests it in isolation.
 
-See `PROJECTS.md` to register external code and attach a project brief and milestone to selected tasks. Run `./relay projects` to list registered projects, scopes and revisions.
+See `PROJECTS.md` for registration, plans and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
 List available scopes with `./relay scopes`. For example, `./relay add "Relay code" "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
 
-A read-only task reports existing failures. Edits must pass every check. You can allow one correction within the same six calls, including for cloud workers.
+Edits must pass all checks. Code tasks, local or cloud, allow one optional repair for a text mismatch or failed checks within six calls. Read-only tasks report existing failures.
 
 For both projects, a fork keeps the files and Activity history. Give it fresh instructions before starting.
 

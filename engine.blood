@@ -72,11 +72,26 @@ fn block(job: Task, message: str) -> Decision {
         kind: "blocked", text: message.clone(), alert: "Intervention required" }
 }
 
+// Matching and checks share a single opt-in repair. Both need one call
+// for the corrected edit and one to finish within the original six.
+fn retry_once(job:Task, reason:str, paths:Vec<str>) -> Decision {
+    if !job.repair || job.turn>4 {return block(job,reason)}
+    let next=Task{turn:job.turn+1,repair:false,retryPaths:paths.clone(),..job.clone()}
+    let message=if paths.is_empty() {
+        "Checks failed. Correct the edit, then finish again. Test output: $reason"
+    } else {
+        let targets=std.text.join(paths,", ")
+        "$reason Resubmit together with unique text: $targets."
+    }
+    Decision{task:next,kind:"repair",effect:"retry",text:message}
+}
+
 fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
     let step = std.json.decode<Step>(raw.trim()) catch {
         _ => return block(job, "Invalid tool response. Check the worker and retry.")
     }
     if step.action == "finish" && !step.summary.trim().is_empty() && step.summary.len() <= 6000 && step.lesson.len() <= 1200 {
+        if !job.retryPaths.is_empty() {return block(job,"The rejected patch is still unresolved.")}
         return Decision { task: job.clone(), kind: "report", text: step.summary.clone(), effect: "check", step }
     }
     if step.action == "ask" && !step.summary.trim().is_empty() {
@@ -155,6 +170,7 @@ fn act(input: Input) -> Decision {
         job.stage = "Working"
         job.commit = ""
         job.turn = 1
+        job.retryPaths.clear()
         job.edit = input.edit
         let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
         job.repair = input.repair && input.edit && (local_repair || pinned_code(job))
@@ -170,13 +186,7 @@ fn act(input: Input) -> Decision {
         return Decision { task: job, kind: "evidence", text: input.text.clone(), effect: "generate" }
     }
     if op == "check_failed" && running {
-        // One correction has to fit both the edit and final report inside
-        // the original six calls. It cannot start a new run.
-        if !job.repair || job.turn > 4 { return block(job,text) }
-        job.repair=false
-        job.turn+=1
-        return Decision {task:job,kind:"repair",effect:"retry",
-            text:"Checks failed. Correct the edit, then finish again. Test output: $text"}
+        return retry_once(job,text,[])
     }
     if op == "failed" && running { return block(job, text) }
     if op=="findings" && running && !job.edit && pinned_code(job) {
@@ -196,6 +206,7 @@ fn act(input: Input) -> Decision {
         if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }
         job.commit = ""
         job.stage = "Ready"
+        job.retryPaths.clear()
         return Decision { task: job, kind: "guide", text,
             correction: input.task.stage=="Review" && !input.task.base.is_empty() && short_direction(text) }
     }

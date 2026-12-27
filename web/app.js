@@ -1626,7 +1626,7 @@ function form(op) {
         (t ? skillPanel(t, true) : "") +
         (item?.investigation
           ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-          : `${startNote(t)}${priorReviews(t, true)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
+          : `${startNote(t)}${priorReviews(t, true)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Allow one repair for a text mismatch or failed checks</label>' : ""}`),
     ],
     accept: [
       "Accept review",

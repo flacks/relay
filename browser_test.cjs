@@ -40,7 +40,14 @@ const assert = require("node:assert/strict");
     const effort = p.locator(".provider-picker [name=effort]");
     const speed = p.locator(".provider-picker [name=speed]");
     const checkRepairConsent = async () => {
-      const repair = p.locator('#fields input[name="repair"]');
+      const repair = p.getByRole("checkbox", {
+        name: "Allow one repair for a text mismatch or failed checks",
+        exact: true,
+      });
+      assert.match(
+        await p.locator("#fields").innerText(),
+        /Six model calls maximum/,
+      );
       const edit = p.locator('#fields input[name="edit"]');
       assert.ok(await repair.isDisabled());
       await edit.check();

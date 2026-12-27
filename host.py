@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import adapters
 import git_project
+import learning
 import project_bundle
 import project_plan
 import reviews
@@ -154,7 +155,19 @@ def log(c, t, before):
         "SELECT * FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT 61",
         (t["id"], before),
     ).fetchall()
-    return [activity_text(t, dict(e)) for e in reversed(rows[:60])], len(rows) > 60
+    events = [activity_text(t, dict(e)) for e in reversed(rows[:60])]
+    if any(e["kind"] == "suggestion" for e in events):
+        link = c.execute(
+            """SELECT s.suggestion, k.lesson FROM lesson_sources s
+                        JOIN lesson_keys k ON k.id=s.rule AND k.current=1
+                        WHERE s.task=?""",
+            (t["id"],),
+        ).fetchone()
+        if link:
+            for e in events:
+                if e["seq"] == link["suggestion"]:
+                    e["skill"] = link["lesson"]
+    return events, len(rows) > 60
 
 
 def worker_start(c, t):
@@ -442,6 +455,7 @@ def init(seed=False, recover=True):
         )
         project_plan.init(c)
         reviews.init(c)
+        learning.init(c, engine)
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(
                 c,
@@ -474,6 +488,11 @@ def apply(c, t, op, **kw):
     tid = t["id"]
     c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
     seq = event(c, tid, d["kind"], d["text"])
+    if d["kind"] == "accepted":
+        c.execute(
+            "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
+            (seq, tid, last_start(c, tid)),
+        )
     if op == "memory" and d["task"]["recall"]:
         req, _ = memory_search(t["project"], t["title"])
         c.execute(
@@ -618,6 +637,7 @@ def change(data):
                 action=action,
                 text=data["text"] if action == "save" else row["text"],
             )
+            learning.check_change(c, engine, row, action, out["text"])
             c.execute(
                 "UPDATE lessons SET text=?,state=?,rev=? WHERE id=?",
                 (out["text"], out["state"], out["rev"], row["id"]),
@@ -672,17 +692,8 @@ def change(data):
     return d["task"]
 
 
-def suggest(c, t, text):
-    if not text.strip():
-        return
-    if not c.execute(
-        "SELECT 1 FROM lessons WHERE project=? AND text=?", (t["project"], text)
-    ).fetchone():
-        c.execute(
-            "INSERT INTO lessons(task,project,state,text) VALUES(?,?,'Suggested',?)",
-            (t["id"], t["project"], text),
-        )
-        event(c, t["id"], "suggestion", text)
+def suggest(c, t, text, run=None, tests=()):
+    learning.propose(c, engine, event, t, text, run, tests)
 
 
 def last_start(c, tid):
@@ -761,7 +772,7 @@ def verify_checkout(t, run_id, files, lesson):
             "INSERT INTO git_reviews(run,result) VALUES(?,?)", (run_id, dump(result))
         )
         if result["passed"]:
-            suggest(c, t, lesson)
+            suggest(c, t, lesson, run_id, result["tests"])
 
 
 def packet(c, t):
@@ -1032,6 +1043,19 @@ def work(tid, run_id, opened=None):
 
 def cli(args):
     op = args[0]
+    if op == "skill":
+        if not (
+            (len(args) == 5 and args[3] == "save")
+            or (len(args) == 4 and args[3] in ("enable", "disable", "dismiss"))
+        ):
+            raise ValueError("Choose save TEXT, enable, disable or dismiss.")
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "action": args[3],
+            "text": args[4] if len(args) == 5 else "",
+        }
     if op in ("include-review", "remove-review") and len(args) == 5:
         return {
             "op": op,
@@ -1170,12 +1194,7 @@ def read(path, before=2**63 - 1):
                 "plans": [project_plan.read(c, row["project"]) for row in registered],
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
-                "skills": [
-                    dict(r)
-                    for r in c.execute(
-                        "SELECT * FROM lessons WHERE state!='Dismissed' ORDER BY id DESC"
-                    )
-                ],
+                "skills": learning.skills(c),
             }
         if path.startswith("/api/commits/"):
             return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
@@ -1312,6 +1331,9 @@ class Browser(BaseHTTPRequestHandler):
                     result = milestone(
                         data[1], int(data[2]) if len(data) == 3 else None
                     )
+                elif path == "/api/cli" and len(data) in (1, 2) and data[0] == "skills":
+                    with transaction() as c:
+                        result = learning.skills(c, data[1] if len(data) == 2 else None)
                 elif path == "/api/cli" and data == ["projects"]:
                     result = registered_projects()
                 elif path == "/api/cli" and data == ["scopes"]:

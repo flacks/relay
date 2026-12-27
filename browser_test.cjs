@@ -123,14 +123,20 @@ const assert = require("node:assert/strict");
     await p.locator(".row").filter({ hasText: "Fix clock overflow" }).click();
     await viewport(390);
     await button("Review →").click();
+    await p.locator("#rule").waitFor();
+    assert.equal(await p.locator(".skill-hint").count(), 1);
+    assert.ok(await button("Save edit").isDisabled());
     await button("Enable skill").click();
     await button("Preview memory-mcp").click();
     await p.locator("#memory").filter({ hasText: "store_memory" }).waitFor();
     await p
       .locator("#rule")
       .fill("Match the viewport width to an available parent.");
+    assert.ok(await button("Preview memory-mcp").isDisabled());
+    assert.ok(await button("Disable").isDisabled());
     await button("Save edit").click();
     await button("Enable skill").waitFor();
+    assert.ok(await button("Enable skill").isEnabled());
     await p.getByRole("button", { name: /Open source/ }).click();
     await button("Accept review").click();
     await button("Mark done").click();
@@ -1020,6 +1026,120 @@ const assert = require("node:assert/strict");
         );
       }
     } else assert.equal(await sourceLink.count(), 0);
+
+    // Accepted suggestions stay private until the user enables the saved text.
+    const learning = await p.evaluate(async () =>
+      (await fetch("/api/settings")).json(),
+    );
+    const sample = {
+      project: "Clock",
+      task: 1,
+      id: 100,
+      state: "Suggested",
+      rev: 1,
+      text: "Always use a fixed clock.",
+      recurring: true,
+      accepted: 7,
+      limit: 360,
+      evidence: Array.from({ length: 6 }, (_, i) => ({
+        task: 6 - i,
+        title: "Check <b>time</b> " + "x".repeat(90),
+        rule: "Keep  exact\n<em>spacing</em> & `ticks` " + i,
+        revision: "abcdefabc" + "0".repeat(31),
+        checks: 3,
+        passed: 2,
+        milestone: "Ship <i>clock</i>",
+      })),
+    };
+    const once = {
+      ...sample,
+      id: 101,
+      accepted: 1,
+      recurring: false,
+      evidence: sample.evidence.slice(0, 1),
+      text: "é".repeat(181),
+    };
+    const full = {
+      ...once,
+      project: "Calendar",
+      id: 102,
+      text: "Check daylight saving.",
+    };
+    learning.skills = [
+      sample,
+      once,
+      full,
+      ...[103, 104, 105].map((id) => ({
+        ...full,
+        id,
+        state: "Enabled",
+        text: "Rule " + id,
+      })),
+    ];
+    await p.route("**/api/settings", (call) =>
+      call.fulfill({ json: learning }),
+    );
+    await viewport(1280);
+    await p.reload();
+    await p.locator('[data-do="view"][data-id="Learning"]').click();
+    const suggestions = p.locator('[data-do="skillview"]');
+    await suggestions.first().click();
+    assert.match(
+      await suggestions.first().innerText(),
+      /Recurring · 7 accepted reviews/,
+    );
+    const evidence = p.locator(".learning .review-card");
+    assert.equal(await evidence.count(), 6);
+    assert.match(
+      await p.locator(".learning h3").first().innerText(),
+      /latest 6/i,
+    );
+    const first = evidence.first();
+    assert.equal(
+      await first.locator(".review-quote").textContent(),
+      sample.evidence[0].rule,
+    );
+    assert.equal(
+      await first.locator("a").getAttribute("href"),
+      "#task/6/activity",
+    );
+    assert.equal(await first.locator("a").getAttribute("target"), "_blank");
+    assert.equal(await first.locator("code").textContent(), "abcdefabc");
+    assert.match(
+      await first.innerText(),
+      /2\/3 checks passed · Ship <i>clock<\/i>/,
+    );
+    assert.equal(await evidence.locator("b,em,i").count(), 0);
+    for (const w of [1024, 791, 390, 320]) await viewport(w);
+    const rule = p.locator("#rule");
+    await rule.fill("é".repeat(180));
+    assert.equal(await p.locator("#rule-size").innerText(), "360/360 bytes");
+    assert.ok(await button("Enable skill").isDisabled());
+    assert.ok(await button("Dismiss").isDisabled());
+    assert.ok(await button("Save edit").isEnabled());
+    assert.match(await p.locator("#rule-hint").innerText(), /Save edit first/);
+    await rule.fill("é".repeat(601));
+    assert.ok(await button("Save edit").isDisabled());
+    await rule.fill(sample.text);
+    assert.ok(await button("Enable skill").isEnabled());
+    await button("Back").click();
+    await viewport(320);
+    await suggestions.nth(1).click();
+    await p.getByText("1 accepted review", { exact: true }).waitFor();
+    assert.equal(await evidence.count(), 0);
+    assert.ok(await button("Open source task #6").isVisible());
+    assert.ok(await button("Enable skill").isDisabled());
+    assert.match(await p.locator("#rule-hint").innerText(), /Shorten and save/);
+    await rule.fill("é".repeat(182));
+    assert.ok(await button("Save edit").isEnabled());
+    await button("Back").click();
+    await suggestions.nth(2).click();
+    await p.getByText("Disable a skill in this project first.").waitFor();
+    assert.ok(await button("Enable skill").isDisabled());
+    await viewport(320);
+    console.log(
+      "Recurring review evidence, rule edits and project limits passed",
+    );
 
     console.log(
       "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",

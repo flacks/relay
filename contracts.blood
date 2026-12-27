@@ -50,3 +50,45 @@ test "cloud and local models get their own request shape" {
     assert request(Input {task:Task {worker:"openai"}}).contains(r#""store":false"#)
     assert request(Input {task:Task {worker:"subq"}}).contains(r#""messages":"#)
 }
+
+// Evidence keys only. Keep the original wording for display and for prompts.
+@derive(std.Json)
+struct RuleBatch { rules: Vec<str> }
+
+fn rule_keys(batch: RuleBatch) -> Vec<str> {
+    let keys=Vec.new<str>()
+    for rule in batch.rules {keys.push(rule_key(rule))}
+    keys
+}
+
+fn rule_key(text: str) -> str {
+    // Only fold plain prose. One technical token makes the whole rule literal,
+    // including whitespace in quoted strings and case in paths or identifiers.
+    let body=text.trim()
+    let literal="literal:$body"
+    if body.ends_with(".") || body.ends_with("!") {body=body[0..body.len()-1].clone()}
+    let words=Vec.new<str>()
+    for raw in body.replace("\t"," ").replace("\n"," ").replace("\r"," ").split(" ") {
+        if raw.is_empty() {continue}
+        if raw.starts_with("-") || raw.ends_with("-") || raw.contains("--") {return literal}
+        for word in raw.split("-") {
+            if raw!=word && word.len()<3 {return literal}
+            for i in 0..word.len() {
+                let b=word.byte(i)
+                if i==0 && words.is_empty() && b>=65 && b<=90 {continue}
+                if b<97 || b>122 {return literal}
+            }
+            words.push(std.text.ascii_lower_str(word))
+        }
+    }
+    let terms=Vec.new<str>()
+    for i in 0..words.len() {
+        let word=words[i]
+        // A bare "a" can be a value. Only omit indefinite articles near the start.
+        if i+1<words.len() && (word=="the" || (i<2 && (word=="a" || word=="an"))) {continue}
+        terms.push(word.clone())
+    }
+    if terms.len()<3 {return literal}
+    let result=std.text.join(terms," ")
+    "prose:$result"
+}

@@ -138,3 +138,34 @@ test "two selected reviews leave room for the newest direction at full file and 
     assert retry.contains("two$evidence-END")
     assert retry.contains("GUIDEND")
 }
+
+test "lesson evidence groups cosmetic prose variants in batch order" {
+    let first="Run the narrow-screen tests before shipping."
+    let other="Never run narrow screen tests before shipping."
+    let keys=rule_keys(RuleBatch {rules:[first.clone(),other.clone()," run narrow  screen\ttests before shipping "]})
+    assert keys.len()==3
+    assert keys[0]==rule_key(first)
+    assert keys[1]==rule_key(other)
+    assert keys[0]==keys[2]
+    assert keys[0]!=keys[1]
+    assert rule_keys(RuleBatch {rules:[]}).is_empty()
+    assert rule_key("Use a narrow viewport!") == rule_key("Use narrow viewport")
+    assert rule_key("Show an error on failure.") == rule_key("Show error on failure")
+}
+
+test "lesson evidence retains conditions, literal values and technical tokens" {
+    assert rule_key("Do not run tests before shipping")!=rule_key("Do run tests before shipping")
+    assert rule_key("Run tests before shipping")!=rule_key("Before shipping run tests")
+    assert rule_key("Limit to 1 request")!=rule_key("Limit to 10 requests")
+    assert rule_key("Use version 1.5")!=rule_key("Use version 15")
+    assert rule_key("Check src/Main")!=rule_key("Check src/main")
+    assert rule_key("Check buildPath before shipping")!=rule_key("Check buildpath before shipping")
+    assert rule_key("Check build_path before shipping")!=rule_key("Check build path before shipping")
+    assert rule_key("Run --no-cache before shipping")!=rule_key("Run no cache before shipping")
+    assert rule_key("Use limit < 10")!=rule_key("Use limit <= 10")
+    assert rule_key("Use value `a  b`")!=rule_key("Use value `a b`")
+    assert rule_key("Use value `off`")!=rule_key("Use value off")
+    assert rule_key("Use value A here")!=rule_key("Use value a here")
+    assert rule_key("Use value a here")!=rule_key("Use value here")
+    assert rule_key("Use --strict before shipping")!=rule_key("Use strict before shipping")
+}

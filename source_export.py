@@ -37,6 +37,8 @@ BASE_FILES = [
     "parcel.py",
     "project_bundle.py",
     "project_plan.py",
+    "learning.py",
+    "test_learning.py",
     "reviews.py",
     "test_reviews.py",
     "test_retrieval.py",
@@ -152,14 +154,14 @@ ROUTES = {
         (
             "Evidence",
             "host.py",
-            "suggest(c, t, lesson)",
+            "suggest(c, t, lesson, run_id",
             "A passing Git review can supply a lesson. Failed checks skip this step.",
         ),
         (
             "Suggest",
-            "host.py",
-            "def suggest(",
-            "Relay records a new suggestion unless the project already has that exact lesson.",
+            "learning.py",
+            "def propose(",
+            "Matching proposals share a project skill. Only accepted runs count as evidence.",
         ),
         (
             "Review",

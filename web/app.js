@@ -138,17 +138,24 @@ function visible() {
 }
 function list() {
   if (mode === "Learning") {
+    const hint =
+      cfg.skills.some((s) => s.state === "Suggested") &&
+      !cfg.skills.some((s) => s.recurring)
+        ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
+        : "";
     $("#list").innerHTML =
-      cfg.skills
-        .map((s) =>
-          btn(
-            "skillview",
-            `<span class="meta">${project(s.project)} <b>${s.state}</b></span><strong>${code(s.text)}</strong>`,
-            "row " + (item?.skill === s.id ? "selected" : ""),
-            s.id,
-          ),
-        )
-        .join("") ||
+      hint +
+        cfg.skills
+          .map((s) =>
+            btn(
+              "skillview",
+              `<span class="meta">${project(s.project)} <b>${esc(s.state)}</b></span><strong>${code(s.text)}</strong>
+            ${s.recurring ? `<span class="worker recurring">${ico("learn")} Recurring · ${esc(s.accepted)} accepted reviews</span>` : ""}`,
+              "row " + (item?.skill === s.id ? "selected" : ""),
+              esc(s.id),
+            ),
+          )
+          .join("") ||
       '<p class="empty">Suggestions appear here after a verified run.</p>';
     return;
   }
@@ -183,20 +190,79 @@ function showTheme() {
 }
 showTheme();
 const back = () => btn("back", ico("back") + "Back", "mobile");
+function skillEvidence(s) {
+  if (!s.recurring) {
+    const source = esc(s.evidence?.[0]?.task ?? s.task);
+    return `<div class="review-tools">${btn("source", "Open source task #" + source, "", source)}${s.accepted ? "<small>1 accepted review</small>" : ""}</div>`;
+  }
+  const latest =
+    s.accepted > s.evidence.length ? ` · latest ${s.evidence.length}` : "";
+  return (
+    `<h3>Recurring · ${esc(s.accepted)} accepted reviews${latest}</h3>` +
+    s.evidence
+      .map((e) => {
+        const meta = [
+          e.revision && sourceLabel(e.revision),
+          e.checks > 0 && `${esc(e.passed)}/${esc(e.checks)} checks passed`,
+          esc(e.milestone),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<div class="review-card">
+        <div class="review-quote">${esc(e.rule)}</div>
+        <div class="review-tools"><a class="open-source" href="#task/${Number(e.task)}/activity" target="_blank" rel="noopener">#${esc(e.task)} · ${esc(e.title)} ↗</a>
+        ${meta ? `<small>${meta}</small>` : ""}</div></div>`;
+      })
+      .join("")
+  );
+}
+
 function learning() {
   const s = cfg.skills.find((s) => s.id === item?.skill);
+  const enabled = s?.state === "Enabled";
+  const active = cfg.skills.filter(
+    (x) => x.project === s?.project && x.state === "Enabled",
+  ).length;
   $("#detail").innerHTML =
-    `<div class="bar">${back()}<div class="meta">${ico("learn")} Learning</div></div><article><h2>${s ? "Project skill" : "Learn from verified work"}</h2>` +
+    `<div class="bar">${back()}<div class="meta">${ico("learn")} Learning</div></div><article class="learning"><h2>${s ? "Project skill" : "Learn from verified work"}</h2>` +
     (s
-      ? `<p class="meta">${project(s.project)} · ${s.state} · revision ${s.rev}</p>
- <p>Suggestions stay inactive until enabled. Editing an enabled rule returns it to review.</p>
- <label>Rule<textarea id="rule" rows="6">${esc(s.text)}</textarea></label>
- <div class="buttons">${s.state === "Suggested" ? btn("dismiss", "Dismiss suggestion") : ""}${btn("save", "Save edit")}${btn(s.state === "Enabled" ? "disable" : "enable", s.state === "Enabled" ? "Disable" : "Enable skill", "primary")}</div>
- <h3>Evidence</h3>${btn("source", "Open source task #" + s.task, "", s.task)}
- <h3>Shared memory</h3><p>Preview a project-scoped memory entry here. No shared writes in this lab.</p>
- ${s.state === "Enabled" ? btn("memory", "Preview memory-mcp") : "<p>Enable this skill to preview a shared entry.</p>"}<pre id="memory"></pre>`
+      ? `<p class="meta">${project(s.project)} · ${esc(s.state)} · rev ${esc(s.rev)} · ${active}/3 active</p>
+ <p>Future workers on this project receive enabled rules. Evidence stays here.${enabled ? " Saving an edit returns the rule to review." : ""}</p>
+ <label>Rule<textarea id="rule" rows="4" aria-describedby="rule-size rule-hint"></textarea></label>
+ <div class="review-tools"><small id="rule-size"></small><strong id="rule-hint" role="status"></strong></div>
+ <div class="buttons">${s.state === "Suggested" ? btn("dismiss", "Dismiss") : ""}${btn("save", "Save edit")}${enabled ? btn("disable", "Disable") : btn("enable", "Enable skill", "primary")}</div>
+ ${skillEvidence(s)}
+ ${enabled ? `<h3>Shared memory</h3><p>Preview only. Nothing is written to shared memory.</p>${btn("memory", "Preview memory-mcp")}<pre id="memory"></pre>` : ""}`
       : "<p>After a review, propose a rule from the task. Enabled rules are included in future work for the same project.</p>") +
     "</article>";
+  if (!s) return;
+  const input = $("#rule");
+  input.defaultValue = s.text.replace(/\r\n?/g, "\n");
+  function validate() {
+    const changed = input.value !== input.defaultValue;
+    const bytes = new TextEncoder().encode(input.value.trim()).length;
+    const limit = s.limit ?? 1200;
+    $("#rule-size").textContent = `${bytes}/${limit} bytes`;
+    let hint = "";
+    if (!bytes) hint = "Enter a rule.";
+    else if (bytes > 1200) hint = "Shorten to 1,200 bytes to save.";
+    else if (bytes > limit) hint = "Shorten and save before enabling.";
+    else if (changed) hint = "Save edit first.";
+    else if (!enabled && active >= 3)
+      hint = "Disable a skill in this project first.";
+    $("#rule-hint").textContent = hint;
+    $('[data-do="save"]').disabled = !changed || !bytes || bytes > 1200;
+    for (const action of ["dismiss", "disable", "memory", "enable"]) {
+      const control = $(`[data-do="${action}"]`);
+      if (control)
+        control.disabled =
+          changed ||
+          (action === "enable" && (!bytes || bytes > limit || active >= 3));
+    }
+    if (changed && enabled) $("#memory").textContent = "";
+  }
+  input.oninput = validate;
+  validate();
 }
 function investigation(t) {
   const info = item.investigation;
@@ -227,7 +293,9 @@ function activity(t) {
   const lastRun = latest("started")?.seq || 0;
   const report = latest("report"),
     checks = rows.findLast((e) => ["checks", "findings"].includes(e.kind)),
-    suggestion = latest("suggestion");
+    suggestion = rows.findLast(
+      (e) => e.kind === "suggestion" && e.seq > lastRun,
+    );
   const finished =
     ["Review", "Done"].includes(t.stage) &&
     report?.seq > lastRun &&
@@ -259,18 +327,20 @@ function activity(t) {
   if (finished) {
     skip.add(report);
     skip.add(checks);
-    const review = cfg.skills.find(
-      (s) =>
-        s.task === t.id &&
-        s.state === "Suggested" &&
-        s.text === suggestion?.text,
-    );
+    const review =
+      suggestion &&
+      cfg.skills.find(
+        (s) =>
+          s.project === t.project &&
+          s.state === "Suggested" &&
+          (s.id === suggestion.skill || s.text === suggestion.text),
+      );
     if (review) skip.add(suggestion);
     top = `<div class="outcome">
    <div class="line"><h3>${ico("bolt")} Worker report</h3><time>${age(report)}</time></div>
    <div class="prose">${code(report.text)}</div>
    ${item.review ? resultCard(item.review) : `<div class="checked">${ico("done")}<div><strong>${item.investigation ? "Review complete" : "Checks passed"}</strong><div>${esc(checks.text)}</div></div></div>`}
-   ${review ? `<div class="proposed">${ico("learn")}<div><strong>Suggested skill</strong><div>${code(review.text)}</div></div>${btn("learning", "Review →")}</div>` : ""}</div>`;
+   ${review ? `<div class="proposed">${ico("learn")}<div><strong>${review.recurring ? "Recurring suggestion" : "Suggested skill"}</strong><div>${code(suggestion.text)}</div></div>${btn("learning", "Review →", "", esc(review.id))}</div>` : ""}</div>`;
   }
   if (!finished && item.review && t.stage !== "Ready")
     top = resultCard(item.review);
@@ -1275,12 +1345,7 @@ document.addEventListener("click", async (e) => {
       $("#search").value = "";
       tab = "Activity";
       document.body.classList.remove("reading");
-      await refresh(
-        action === "learning"
-          ? cfg.skills.find((s) => s.task === t.id && s.state === "Suggested")
-              ?.id
-          : 0,
-      );
+      await refresh(action === "learning" ? +id : 0);
       if (action === "learning") document.body.classList.add("reading");
     } else if (["open", "source", "skillview"].includes(action)) {
       if (action === "source") {
@@ -1376,7 +1441,8 @@ document.addEventListener("click", async (e) => {
       ["save", "enable", "disable", "dismiss", "memory"].includes(action)
     ) {
       const s = cfg.skills.find((x) => x.id === item.skill);
-      if (action !== "save" && $("#rule").value !== s.text) {
+      const rule = $("#rule");
+      if (action !== "save" && rule.value !== rule.defaultValue) {
         say("Save your edit before continuing.");
         return;
       }
@@ -1385,7 +1451,7 @@ document.addEventListener("click", async (e) => {
         action,
         id: s.id,
         rev: s.rev,
-        text: $("#rule").value,
+        text: rule.value,
       });
       if (action === "memory") {
         $("#memory").textContent = JSON.stringify(res, null, 2);

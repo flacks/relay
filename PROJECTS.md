@@ -36,6 +36,24 @@ Only selected excerpts are added to the worker input. Check the preview before s
 
 Use the Ready task’s numeric ID and latest revision for `ID` and `REV`. Each selection change advances that revision. For `SOURCE` and `SOURCE_REV`, use the numeric `id` and `rev` on the search result or the attached copy.
 
+## Review project skills
+
+Open **Learning** or run `./relay skills` to see proposals. A worker can suggest a rule when checks pass. A second accepted task with the same rule in the same project moves the proposal to the top. One-offs stay available. Open the source tasks to see the original wording and checks. Relay shows up to six recent examples and counts all qualifying tasks.
+
+Matching runs locally. It recognizes small wording changes such as a missing article in plain prose. It preserves technical strings and word order. Different phrasing can produce separate suggestions. A retry, an inherited fork history or a failed check cannot add a second vote. Older boards may lack evidence when a repeat was never recorded.
+
+Edit a rule, save it and explicitly enable it to use it on future runs. Each project can have three active skills. Code and documentation tasks allow 360 UTF-8 bytes per rule. Longer drafts can be saved up to 1,200 bytes. Editing an enabled skill returns it to review. Changing the rule’s meaning starts a separate evidence count. Restore the original wording to see its earlier sources again. Dismiss a proposal to suppress future matches. Only the enabled text goes into worker prompts. This workflow makes no external requests or shared memory writes.
+
+```sh
+./relay skills "Example"
+./relay skill ID REV save "Check narrow screens before approval."
+./relay skill ID REV enable
+./relay skill ID REV disable
+./relay skill ID REV dismiss
+```
+
+Each change requires the skill's current numeric `id` and `rev`. Read the new revision before the next action.
+
 ## Register a project
 
 Build Relay as described in the README. Set `repo` to the repository root and `revision` to a reviewed full Git commit ID. Use a private directory outside the checkout for `bundles`.

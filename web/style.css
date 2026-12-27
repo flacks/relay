@@ -2190,3 +2190,25 @@ article h2 {
   color: var(--soft);
   font-size: 13px;
 }
+.skill-hint {
+  margin: 14px 3px;
+  color: var(--soft);
+  font-size: 13px;
+}
+.recurring {
+  color: var(--mint, #176343);
+  font-weight: 580;
+}
+[data-do="skillview"] .meta {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.learning [data-do="dismiss"] {
+  margin-right: auto;
+}
+.learning button:disabled {
+  cursor: not-allowed;
+}
+.learning .review-card .review-tools {
+  justify-content: space-between;
+}

@@ -14,13 +14,43 @@ priv fn reject_doc(mut check: DocCheck, issue: str) {
     }
 }
 
+priv fn tick_end(line: str, start: u64) -> u64 {
+    let pos: u64 = start
+    while pos < line.len() && line.byte(pos) == 96 { pos += 1 }
+    pos
+}
+
+// An unmatched opener consumes only its own run, not the rest of the line.
+priv fn skip_doc_code(line: str, start: u64) -> u64 {
+    let opening = tick_end(line, start)
+    let width = opening - start
+    let pos: u64 = opening
+    while pos < line.len() {
+        if line.byte(pos) == 96 {
+            let next_pos = tick_end(line, pos)
+            if next_pos - pos == width { return next_pos }
+            pos = next_pos
+        } else {
+            pos += 1
+        }
+    }
+    opening
+}
+
 // Inline links only. Check the known documentation tree without opening paths
 // or requesting URLs. External destinations and fragments are not verified.
 priv fn doc_links(line: str, nested: bool) -> bool {
     let offset: u64 = 0
     while offset < line.len() {
-        let at = line.find_from("](", offset) catch { NotFound {} => return true }
-        let start = at + 2
+        if line.byte(offset) == 96 {
+            offset = skip_doc_code(line, offset)
+            continue
+        }
+        if line.byte(offset) != 93 || offset + 1 >= line.len() || line.byte(offset + 1) != 40 {
+            offset += 1
+            continue
+        }
+        let start = offset + 2
         let close = line.find_from(")", start) catch { NotFound {} => return false }
         let target = line[start..close].trim()
         offset = close + 1
@@ -95,6 +125,15 @@ fn doc_checks(files: Vec<Snapshot>) -> str {
     }
     let checks: Vec<DocCheck> = [scope, titles, fences, links, spaces]
     std.json.encode(checks)
+}
+
+test "Relay docs ignore links only in matched inline code" {
+    assert doc_links("Ü `[example](missing.md)` and `` ` [other](bad) ` `` [ok](LICENSE)", false)
+    assert !doc_links("[bad](missing.md) `code`", false)
+    assert !doc_links("`one` [bad](missing.md) `two`", false)
+    assert !doc_links("``code`` [bad](missing.md)", false)
+    assert !doc_links("`unclosed [bad](missing.md)", false)
+    assert !doc_links("``mismatch` [bad](missing.md)", false)
 }
 
 test "Relay docs validate both pages without interpreting examples" {

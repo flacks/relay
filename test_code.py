@@ -326,7 +326,11 @@ class SourceTask(unittest.TestCase):
         card = self.navigation()
         self.assertEqual(card["scope"], "navigation")
         info = host.read(f"/api/task/{card['id']}")
-        self.assertEqual(info["scope"], cfg["scopes"][1])
+        offered = cfg["scopes"][1].copy()
+        repo = offered.pop("repository")
+        self.assertIn("main.blood", repo["files"])
+        self.assertFalse(set(offered["files"]).intersection(repo["files"]))
+        self.assertEqual(info["scope"], offered)
         self.assertEqual(set(info["files"]), {"navigation.blood", "tools.blood"})
         self.assertIn("Task search and reading", info["scope"]["label"])
         self.assertNotIn("docs.blood", info["context"])
@@ -344,6 +348,26 @@ class SourceTask(unittest.TestCase):
             started = host.change({**action, "expectedScope": "navigation"})
             worker.assert_called_once()
             self.assertEqual(started["scope"], "navigation")
+
+    def test_repository_is_a_separate_snapshot_and_survives_rotation(self):
+        args = ["add", project.CODE, "Trace the checker", "--repository"]
+        card = host.change(host.cli(args))
+        tid = card["id"]
+        with patch.object(host, "SOURCE", None):
+            self.assertIn("main.blood", host.inspect_task(["files", str(tid)]))
+            result = self.worker(
+                card, [{"action": "read", "path": "domain.blood:4"}, FINISH]
+            )
+        self.assertNotIn("domain.blood:4:", self.prompts[0])
+        self.assertIn("domain.blood:4:", self.prompts[1])
+        self.assertNotIn("main.blood", result["files"])
+        self.assertEqual(set(result["files"]), {"docs.blood"})
+        with self.assertRaises(ValueError):
+            host.cli(["start", str(tid), "0", "--confirm-cloud"])
+        with host.transaction(True) as c:
+            c.execute("UPDATE repository_snapshots SET files='{}'")
+        with self.assertRaises(ValueError):
+            host.inspect_task(["files", str(tid)])
 
     def test_invalid_scope_is_never_a_fallback_or_a_scope_change(self):
         for invalid in ["", None, ["tools.blood"], "all", "tools.blood"]:

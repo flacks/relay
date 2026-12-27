@@ -249,3 +249,44 @@ test "a rejected patch must be resubmitted in full before finish within the orig
         assert answer(job,bad,[forbidden.clone(),files[1].clone()]).task.stage=="Blocked"
     }
 }
+
+test "repository tools page, narrow searches and number UTF-8 line reads" {
+    let job=Task{stage:"Working",scope:"navigation",repository:"pinned"}
+    let files=Vec.new<Snapshot>()
+    for i in 0..60 {
+        files.push(Snapshot{path:"lib/file-$i.blood",text:"noise\npattern",writable:false})
+    }
+    let line=""
+    for i in 0..240 {line.push("🍎")}
+    files.push(Snapshot{path:"src/last.blood",text:"first\n\nLast pattern\n$line marker\nfifth",writable:false})
+    let list=answer(job,r#"{"action":"list"}"#,files)
+    assert list.result.contains("offset") && list.result.len()<=960
+    assert answer(job,r#"{"action":"list","offset":60}"#,files).result.contains("src/last.blood")
+    let filtered=answer(job,r#"{"action":"search","query":"PATTERN","path":"src/"}"#,files)
+    assert filtered.result.contains("src/last.blood:3: Last pattern")
+    assert !filtered.result.contains("noise")
+    let page=answer(job,r#"{"action":"search","query":"pattern","offset":60}"#,files)
+    assert page.result.contains("src/last.blood:3:")
+    assert answer(job,r#"{"action":"search","query":"marker"}"#,files).result.contains("marker")
+    let text=answer(job,r#"{"action":"read","path":"src/last.blood:3"}"#,files)
+    assert text.result.contains("src/last.blood:3: Last pattern")
+    assert text.result.len()<=960 && !text.result.contains("first")
+    assert answer(job,r#"{"action":"read","path":"src/last.blood:0"}"#,files).task.stage=="Blocked"
+    assert answer(job,r#"{"action":"read","path":"../secret"}"#,files).task.stage=="Blocked"
+}
+
+test "repository evidence fits next to full files, plan, two prior reviews and operator direction" {
+    let file=""
+    for i in 0..1099 {file.push("0123456789")}
+    let text=""
+    for i in 0..240 {text.push("🟧")}
+    let job=Task{scope:"files-0123456789abcdef",repository:"pin",title:text.clone(),brief:text.clone(),
+        sourceRev:"1234567890123456789012345678901234567890"}
+    let input=Input{task:job,projectBrief:text.clone(),milestone:text.clone(),snapshots:[Snapshot{path:"a.md",text:file.clone()}],
+        skills:[text.clone(),text.clone(),text.clone()],references:[clip(text,640),clip(text,640)],
+        events:[Event{kind:"guide",text:"${clip(text,880)}KEEP"},Event{kind:"evidence",text:"${clip(text,940)}NEEDLE"}]}
+    let p=context(input)
+    assert p.contains(file) && p.len()<=20000
+    assert p.contains("NEEDLE") && p.contains("KEEP")
+    assert p.contains("search") && p.contains("offset")
+}

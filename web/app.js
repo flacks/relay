@@ -1374,7 +1374,20 @@ function docsNote(rev) {
   return `<p>${sourceLabel(rev)} · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
 }
 const fileScope = (scope) => scope?.id.startsWith("files-");
-function scopeInfo(scope) {
+function repositoryAccess(repo, choosing) {
+  if (!repo) return "";
+  const count = repo.files.length;
+  return `<div class="repository-access">
+    ${choosing ? `<label class="check"><input type="checkbox" name="repository" value="${esc(repo.version)}"> Allow read-only repository access</label>` : "<strong>Read-only repository access</strong>"}
+    <details data-seq="repository-files">
+      <summary>${count} ${count === 1 ? "file" : "files"} · ${Math.ceil(repo.bytes / 1024)} KiB</summary>
+      <div>${repo.files.map((path) => `<code>${esc(path)}</code>`).join("")}</div>
+    </details>
+    <div>${choosing ? "If enabled, the" : "The"} worker can list and search these files after you confirm Start. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>
+    <div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>
+  </div>`;
+}
+function scopeInfo(scope, choosing = false) {
   const files = scope.files
     .map((path) => `<code>${esc(path)}</code>`)
     .join(" ");
@@ -1385,11 +1398,12 @@ function scopeInfo(scope) {
   return `<div class="scope-info">
     <div class="scope-files">Editable ${files}</div>
     <div>${staticOnly ? "" : "Checks · "}${esc(scope.checks)}</div>
-    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local. ${verification}</div>
+    <div>${scope.repository ? "The model receives the editable files and task context." : `The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local.`} ${verification}</div>
+    ${repositoryAccess(scope.repository, choosing)}
   </div>`;
 }
-function scopeNote(rev, scope) {
-  return `<div class="scope-title"><strong>${esc(scope.label)}</strong><span>${sourceLabel(rev)}</span></div>${scopeInfo(scope)}`;
+function scopeNote(rev, scope, choosing = false) {
+  return `<div class="scope-title"><strong>${esc(scope.label)}</strong><span>${sourceLabel(rev)}</span></div>${scopeInfo(scope, choosing)}`;
 }
 function codeScope(rev) {
   if (!item.scope) return "";
@@ -1551,7 +1565,7 @@ function projectPicker(sources) {
     }
     if (scopes.length === 1) {
       note.innerHTML =
-        scopeNote(revision, scopes[0]) + planSnapshot(plan, true);
+        scopeNote(revision, scopes[0], true) + planSnapshot(plan, true);
       return;
     }
     note.innerHTML = `<label>Edit scope<select name="scope" required>${scopes.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("")}</select></label>
@@ -1560,6 +1574,7 @@ function projectPicker(sources) {
     picker.onchange = () => {
       $("#scope-preview").innerHTML = scopeInfo(
         scopes.find((s) => s.id === picker.value),
+        true,
       );
     };
     picker.onchange();
@@ -1590,6 +1605,8 @@ function form(op) {
   }
   // Bind confirmation to the scope shown when this dialog opened.
   const expectedScope = op === "start" ? item?.scope?.id : undefined;
+  const expectedRepository =
+    op === "start" ? item?.scope?.repository?.version : undefined;
   const canRepair =
     item?.scope ||
     (["Folio", "Parcel"].includes(t?.project) && t.worker === "strata");
@@ -1606,9 +1623,10 @@ function form(op) {
     fork: [
       "Fork into a new task",
       "Create fork",
-      t?.commit
+      (t?.commit
         ? `<p>Start from commit <code>${shortID(t.commit)}</code> with the saved activity. The new task starts in Ready.</p>`
-        : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>",
+        : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>") +
+        repositoryAccess(item?.scope?.repository),
       "Follow-up task",
     ],
     assign: [
@@ -1685,6 +1703,7 @@ function form(op) {
       project: values.project,
       sourceRev: source?.revision,
       planRev: values.plan ? source?.plan?.rev : undefined,
+      repository: values.repository,
       scope: source?.scopes?.length === 1 ? source.scopes[0].id : values.scope,
       text: values.text,
       ...selection?.(),
@@ -1692,6 +1711,7 @@ function form(op) {
       repair: !!values.repair,
       confirm: op === "start",
       expectedScope,
+      expectedRepository,
       expectedLive:
         op === "start" ? Providers.expectedLive(catalog, t) : undefined,
       oid: op === "accept" ? t?.commit : undefined,

@@ -47,6 +47,7 @@ struct Step {
     summary: str = ""
     lesson: str = ""
     query: str = ""
+    offset: u64 = 0
     edits: Vec<Edit> = []
 }
 
@@ -99,6 +100,9 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
     }
     if job.turn >= 6 { return block(job, "Six model calls used. Review progress before continuing.") }
     if step.action=="patch" {return patch(job,step,files)}
+    if !job.repository.is_empty() && (step.action=="list" || step.action=="search" || step.action=="read") {
+        return repository_tool(job,step,files)
+    }
     if step.action=="list" || step.action=="search" || step.action=="history" ||
         (step.action=="read" && step.path.ends_with("/")) {
         return browse(job,step,files)

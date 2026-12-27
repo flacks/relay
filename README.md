@@ -81,7 +81,7 @@ python3 source_export.py "$revision" "build/$revision.json"
 RELAY_TEST_SOURCE="$PWD/build/$revision.json" python3 browser_test.py
 ```
 
-Load the bundle as the `relay-source` credential and restart the host. Anyone with board access can download it. Browse locally with `./relay source`, `./relay source files` or `./relay source search git_project.pin`.
+Load the JSON or a gzip copy as the `relay-source` credential and restart the host. Anyone with board access can download it. Browse locally with `./relay source`, `./relay source files` or `./relay source search git_project.pin`.
 
 **Ask** sends a question and up to eight matching excerpts to the selected model when live. Simulated providers show a sample answer. With no matches it skips inference. Inspect each citation before relying on an answer. **Create task** saves the question, cited ranges and original assignment as a Ready task. The answer stays in the tab. These tasks have read-only access to saved excerpts and no checkout access.
 
@@ -103,7 +103,7 @@ python3 browser_test.py
 
 Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the six-call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
 
-A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** lets you choose an edit scope before starting. **Markdown checker** opens `docs.blood` and checks link handling. **Task search and reading** opens `navigation.blood` and `tools.blood` and checks search results and file reads. Only those files and task context go to the worker. The host compiles the pinned package and tests it in isolation.
+A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** lets you choose an edit scope before starting. **Markdown checker** opens `docs.blood` and checks link handling. **Task search and reading** opens `navigation.blood` and `tools.blood` and checks search results and file reads. By default the worker receives those files and task context. On new tasks, **Allow read-only repository access** also lets the worker request excerpts from the rest of the source bundle. The host compiles the pinned package and tests it in isolation.
 
 See `PROJECTS.md` for registration, plans and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 

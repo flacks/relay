@@ -1,5 +1,6 @@
 """The source viewer has no access to a mutable checkout or to worker dispatch."""
 
+import gzip
 import json
 import subprocess
 import sys
@@ -14,6 +15,23 @@ import source_export
 
 
 class Source(unittest.TestCase):
+    def test_compressed_credential_is_bounded_after_expansion(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "relay-source"
+        data = {
+            "name": "Relay",
+            "files": [{"path": "a", "text": "x" * 1200}],
+            "revision": "a" * 40,
+            "routes": [],
+            "history": [],
+        }
+        raw = json.dumps(data).encode()
+        for content in [raw, gzip.compress(raw)]:
+            path.write_bytes(content)
+            self.assertEqual(host.load_source(path), data)
+        path.write_bytes(gzip.compress(raw + b" " * source_export.LIMIT))
+        with self.assertRaisesRegex(ValueError, "Oversized"):
+            host.load_source(path)
+
     def test_revision_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

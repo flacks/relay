@@ -1052,8 +1052,21 @@ const assert = require("node:assert/strict");
           assert.equal(await files.count(), scope.files.length);
           for (const [i, path] of scope.files.entries())
             assert.equal(await files.nth(i).innerText(), path);
-          assert.match(text, /only (this file|these files) and task context/);
-          assert.match(text, /Other project files stay local/);
+          if (scope.repository) {
+            assert.doesNotMatch(text, /Other project files stay local/);
+            assert.match(
+              text,
+              /requested excerpts go to the selected provider/,
+            );
+            assert.match(text, /11,000 UTF-8 bytes/);
+            assert.deepEqual(
+              await root.locator(".repository-access code").allTextContents(),
+              scope.repository.files,
+            );
+          } else {
+            assert.match(text, /only (this file|these files) and task context/);
+            assert.match(text, /Other project files stay local/);
+          }
           if (scope.id.startsWith("files-")) {
             assert.match(text, /skips builds and test runs/);
             assert.doesNotMatch(text, /build and checks in isolation/);
@@ -1100,7 +1113,12 @@ const assert = require("node:assert/strict");
         await p.locator("#fields textarea").fill("Review the saved brief");
         const planned = p.waitForRequest("**/api/action");
         await button("Create task").click();
-        assert.equal((await planned).postDataJSON().planRev, 1);
+        const planRequest = (await planned).postDataJSON();
+        assert.equal(planRequest.planRev, 1);
+        assert.equal(planRequest.repository, undefined);
+        await button("Start worker").click();
+        assert.equal(await p.locator("#fields .repository-access").count(), 0);
+        await button("Cancel").click();
         await button("Context").click();
         await p.locator("article .plan-snapshot summary").click();
         assert.equal(await snapshot.first().textContent(), description);
@@ -1184,9 +1202,22 @@ const assert = require("node:assert/strict");
         assert.ok(!(await include.isChecked()));
         assert.equal(await picker.inputValue(), markdown.id);
         await verifyScope(note, markdown);
+        const access = p.getByRole("checkbox", {
+          name: "Allow read-only repository access",
+        });
+        assert.ok(!(await access.isChecked()));
+        await access.check();
+        await picker.selectOption(navigation.id);
+        assert.ok(!(await access.isChecked()));
+        await access.check();
+        await project.selectOption("Relay docs");
+        await project.selectOption("Relay code");
+        assert.ok(!(await access.isChecked()));
         await picker.selectOption(navigation.id);
         await verifyScope(note, navigation);
+        await note.locator(".repository-access summary").click();
         await viewport(320);
+        await access.check();
         await p
           .locator("#fields textarea")
           .fill("Check reading task search results");
@@ -1197,8 +1228,16 @@ const assert = require("node:assert/strict");
         assert.equal(request.scope, navigation.id);
         assert.equal(request.expectedScope, undefined);
         assert.equal(request.planRev, undefined);
+        assert.equal(request.repository, navigation.repository.version);
+        await button("Fork").click();
+        assert.match(
+          await p.locator("#fields").innerText(),
+          /Forks keep this access/,
+        );
+        await button("Cancel").click();
         await button("Start worker").click();
         await verifyScope(p.locator("#fields"), navigation);
+        assert.equal(await access.count(), 0);
         assert.ok(
           (await p.locator("#fields").innerText()).includes(navigation.label),
         );
@@ -1209,7 +1248,7 @@ const assert = require("node:assert/strict");
         await button("Cancel").click();
         for (const tab of ["Changes", "Files"]) {
           await button(tab).click();
-          const summary = p.locator(".code-scope summary");
+          const summary = p.locator(".code-scope > summary");
           assert.ok((await summary.innerText()).includes(navigation.label));
           await summary.click();
           await verifyScope(p.locator("article"), navigation);
@@ -1234,6 +1273,8 @@ const assert = require("node:assert/strict");
         assert.equal(start.id, id);
         assert.equal(start.scope, undefined);
         assert.equal(start.expectedScope, navigation.id);
+        assert.equal(start.expectedRepository, navigation.repository.version);
+        assert.equal(start.repository, undefined);
         assert.equal(start.expectedLive, false);
         await p.locator("#dialog").waitFor({ state: "hidden" });
         console.log(

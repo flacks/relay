@@ -98,6 +98,32 @@ RELAY_PROJECTS_DIR="$bundles" python3 host.py
 
 The worker receives the selected files and task context. The host checks for merge conflict markers and parses JSON and TOML files. These are static checks only. Run the project's build and tests independently before integrating a patch. The server never loads build instructions from a bundle.
 
+### Read beyond the edit scope
+
+In **New task**, expand the read-only file list and check **Allow read-only repository access** if the selected provider may receive excerpts from any listed file. This starts unchecked. Review the list again at **Start worker**. Relay keeps the snapshot on the board host. The provider receives editable files, task context and requested results, including paths and line numbers. Activity retains results. Follow-ups inherit the same snapshot. Start a new task to use a different revision or remove access.
+
+**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` profile with `--reference`. These paths stay outside the editable checkout and static checks. Review their contents before registering them.
+
+```sh
+python3 project_bundle.py --repo "$repo" --revision "$revision" \
+  --project "Example" --profile files --file README.md \
+  --reference src/options.ts --reference tests/options.ts --dry-run
+# After reviewing, replace --dry-run with --output as above and load the bundle.
+./relay projects
+./relay add "Example" "Check the documented option defaults" --repository
+./relay files ID
+./relay search ID default
+./relay read ID src/options.ts:32
+./relay show ID
+./relay start ID REV --confirm-cloud --repository
+```
+
+For a local model omit `--confirm-cloud`. CLI starts are read-only. For a second page append the suggested numeric offset to `search ID TEXT` or `files ID DIR` (use `.` for the root). Reads use one-based lines. Long lines are shortened. Literal search shows text around the match.
+
+External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. When references are registered, initial edit targets including paths must fit 11,000 UTF-8 bytes. Tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. All six calls, including navigation, count toward the usual limit.
+
+For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 2 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
+
 ### SubQ routing
 
 Set `RELAY_BUILD_TOOLS` as described in the README. The dedicated `subq-routing` profile permits the worker to read and edit only `policy/routing.blood`. The build also needs `policy/package.blood`. The host builds a detached copy and checks the policy with offline examples. Test the Rust transport and live upstream separately before release.

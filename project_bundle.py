@@ -12,7 +12,10 @@ from pathlib import Path
 PROFILES = {"subq-routing": ("policy/package.blood", "policy/routing.blood")}
 PROFILE_NAMES = (*PROFILES, "files")
 MAX_SOURCE = 13_000
+MAX_WITH_REFERENCES = 11_000
+MAX_REFERENCES = 512 * 1024
 MAX_JSON = 32 * 1024
+MAX_EXTENDED_JSON = 768 * 1024
 TEXT_SUFFIX = re.compile(
     r"\.(?:blood|c|cc|cpp|css|go|h|hpp|html|java|js|json|jsx|kt|lua|md|mjs|nix|py|"
     r"rb|rs|rst|sh|sql|swift|toml|ts|tsx|txt|xml|yaml|yml|zig)$",
@@ -28,12 +31,16 @@ PRIVATE_NAME = re.compile(
 
 def file_paths(files):
     """Validate a selection both on export and when opening a saved bundle."""
+    return _selection(files, 8, "--file")
+
+
+def _selection(files, limit, flag, existing=()):
     try:
         paths = tuple(files)
     except TypeError:
         raise ValueError("Supply a list of source paths.") from None
-    if not 1 <= len(paths) <= 8:
-        raise ValueError("Select 1 to 8 files with --file PATH.")
+    if not 1 <= len(paths) <= limit:
+        raise ValueError(f"Select 1 to {limit} files with {flag} PATH.")
     for name in paths:
         if (
             not isinstance(name, str)
@@ -50,8 +57,9 @@ def file_paths(files):
             raise ValueError(
                 "Expected a simple relative path to a non-sensitive text file."
             )
-    if len(set(paths)) != len(paths) or any(
-        name.startswith(other + "/") for name in paths for other in paths
+    combined = paths + existing
+    if len(set(combined)) != len(combined) or any(
+        name.startswith(other + "/") for name in combined for other in combined
     ):
         raise ValueError("Select distinct file paths without directory conflicts.")
     return tuple(sorted(paths))
@@ -83,15 +91,24 @@ def _paths(project, revision, profile, selected=()):
     return PROFILES[profile]
 
 
-def _body_limit(profile, paths):
-    return MAX_SOURCE - (sum(map(len, paths)) if profile == "files" else 0)
+def _reference_paths(profile, paths, references):
+    if profile != "files":
+        raise ValueError("Only the files profile accepts --reference.")
+    return _selection(references, 96, "--reference", paths)
 
 
-def _validate(data):
+def _body_limit(profile, paths, refs):
+    if profile != "files":
+        return MAX_SOURCE
+    return (MAX_WITH_REFERENCES if refs else MAX_SOURCE) - sum(map(len, paths))
+
+
+def _validate(data, size=None):
     if (
         not isinstance(data, dict)
-        or set(data) != {"project", "revision", "profile", "files"}
+        or set(data) - {"references"} != {"project", "revision", "profile", "files"}
         or not isinstance(data["files"], dict)
+        or not isinstance(data.get("references", {}), dict)
     ):
         raise ValueError("Unexpected project bundle.")
     files = data["files"]
@@ -101,11 +118,22 @@ def _validate(data):
     )
     if set(files) != set(paths):
         raise ValueError("Project files differ from the profile.")
-    for body in files.values():
+    refs = data.get("references", {})
+    if "references" in data:
+        _reference_paths(profile, paths, refs)
+    for body in (*files.values(), *refs.values()):
         if not isinstance(body, str) or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body):
             raise ValueError("Expected UTF-8 text with LF line endings.")
-    if sum(len(body.encode()) for body in files.values()) > _body_limit(profile, paths):
-        raise ValueError("Project files exceed 13,000 bytes.")
+    if sum(len(body.encode()) for body in files.values()) > _body_limit(
+        profile, paths, refs
+    ):
+        raise ValueError("Project files exceed the editable byte budget.")
+    if sum(len(p) + len(body.encode()) for p, body in refs.items()) > MAX_REFERENCES:
+        raise ValueError("Reference files exceed 512 KiB.")
+    if size is None:
+        size = len(json.dumps(data, ensure_ascii=False).encode())
+    if size > (MAX_EXTENDED_JSON if refs else MAX_JSON):
+        raise ValueError("Project bundle JSON exceeds the size limit.")
     return data
 
 
@@ -120,19 +148,22 @@ def load(path: Path):
     if not path.is_file():
         raise ValueError("Expected a regular project bundle.")
     with path.open("rb") as src:
-        raw = src.read(MAX_JSON + 1)
-    if len(raw) > MAX_JSON or b"\r" in raw:
-        raise ValueError("Expected at most 32 KiB of LF JSON.")
+        raw = src.read(MAX_EXTENDED_JSON + 1)
+    if len(raw) > MAX_EXTENDED_JSON or b"\r" in raw:
+        raise ValueError("Expected at most 768 KiB of LF JSON.")
     try:
-        return _validate(json.loads(raw.decode(), object_pairs_hook=_unique))
+        return _validate(json.loads(raw.decode(), object_pairs_hook=_unique), len(raw))
     except RecursionError:
         raise ValueError("Unexpected JSON nesting.") from None
 
 
-def export(repo: Path, revision: str, project: str, profile: str, files=()):
+def export(
+    repo: Path, revision: str, project: str, profile: str, files=(), references=()
+):
     from git_project import GIT_ENV
 
     paths = _paths(project, revision, profile, files)
+    refs = _reference_paths(profile, paths, references) if references else ()
 
     def read(*args):
         # Read raw bytes. Text mode would silently normalize CRLF.
@@ -157,24 +188,33 @@ def export(repo: Path, revision: str, project: str, profile: str, files=()):
         or read("cat-file", "-t", revision) != b"commit\n"
     ):
         raise ValueError("Supply a repository root and an exact commit.")
-    sources = {}
-    remaining = _body_limit(profile, paths)
-    for name in paths:
-        row = read("ls-tree", "-lz", revision, "--", name)
-        meta, _, path = row.partition(b"\t")
-        fields = meta.split()
-        if (
-            path != name.encode() + b"\0"
-            or fields[:2] != [b"100644", b"blob"]
-            or int(fields[3]) > remaining
-        ):
-            raise ValueError("Expected a small, regular source file at " + name)
-        blob = read("cat-file", "blob", fields[2])
-        remaining -= len(blob)
-        sources[name] = blob.decode()
-    return _validate(
-        {"project": project, "revision": revision, "profile": profile, "files": sources}
-    )
+
+    def blobs(names, remaining):
+        sources = {}
+        for name in names:
+            row = read("ls-tree", "-lz", revision, "--", name)
+            meta, _, path = row.partition(b"\t")
+            fields = meta.split()
+            if (
+                path != name.encode() + b"\0"
+                or fields[:2] != [b"100644", b"blob"]
+                or int(fields[3]) > remaining
+            ):
+                raise ValueError("Expected a small, regular source file at " + name)
+            blob = read("cat-file", "blob", fields[2])
+            remaining -= len(blob)
+            sources[name] = blob.decode()
+        return sources
+
+    data = {
+        "project": project,
+        "revision": revision,
+        "profile": profile,
+        "files": blobs(paths, _body_limit(profile, paths, refs)),
+    }
+    if refs:
+        data["references"] = blobs(refs, MAX_REFERENCES - sum(map(len, refs)))
+    return _validate(data)
 
 
 def main():
@@ -189,12 +229,21 @@ def main():
         metavar="PATH",
         help="For the files profile, select 1–8 exact paths. Repeat for each file.",
     )
+    parser.add_argument(
+        "--reference",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="For the files profile, add up to 96 read-only paths. Repeat for each file.",
+    )
     parser.add_argument("--revision", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--output", type=Path)
     args = parser.parse_args()
-    data = export(args.repo, args.revision, args.project, args.profile, args.file)
+    data = export(
+        args.repo, args.revision, args.project, args.profile, args.file, args.reference
+    )
     if args.output:
         # Publish a complete private file in one operation. link refuses
         # existing destinations, including dangling symlinks.
@@ -206,6 +255,8 @@ def main():
     print(args.project, args.profile, args.revision)
     for name, text in data["files"].items():
         print(name, len(text.encode()), "bytes")
+    for name, text in data.get("references", {}).items():
+        print("Read only:", name, len(text.encode()), "bytes")
 
 
 if __name__ == "__main__":

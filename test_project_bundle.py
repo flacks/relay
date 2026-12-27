@@ -51,6 +51,19 @@ class ProjectBundle(unittest.TestCase):
         git(repo, "replace", rev, "HEAD")
         file.write_text("uncommitted")
         self.assertEqual(bundle.export(repo, rev, PROJECT, PROFILE), self.data)
+        selected = "policy/package.blood"
+        ref = "policy/routing.blood"
+        sample = bundle.export(repo, rev, PROJECT, "files", [selected], [ref])
+        self.assertEqual(sample["files"], {selected: FILES[selected]})
+        self.assertEqual(sample["references"], {ref: FILES[ref]})
+        for profile, names, refs in (
+            (PROFILE, [], [ref]),
+            ("files", [], [ref]),
+            ("files", [selected], [ref, ref]),
+            ("files", [selected], [selected]),
+        ):
+            with self.assertRaises(ValueError):
+                bundle.export(repo, rev, PROJECT, profile, names, refs)
         self.assertEqual(file.read_text(), "uncommitted")
         for wrong in ["HEAD", rev[:12], git(repo, "rev-parse", "HEAD^{tree}").strip()]:
             with self.assertRaises(ValueError):
@@ -59,18 +72,46 @@ class ProjectBundle(unittest.TestCase):
     def test_refuses_wrong_inputs_at_export(self):
         repo = self.repo()
         file = repo / "policy/routing.blood"
-        for body in [b"\xff", b"line\r\n", b"abc\0", b"x" * 13000, None, "link"]:
+        large = b"x" * 13_000
+        for body in [
+            b"\xff",
+            b"line\r\n",
+            b"abc\0",
+            large,
+            b"x" * (512 * 1024),
+            None,
+            "link",
+            "exec",
+        ]:
             file.unlink(missing_ok=True)
             if body == "link":
                 file.symlink_to("private.blood")
+            elif body == "exec":
+                file.write_text("executable")
+                file.chmod(0o755)
             elif body is not None:
                 file.write_bytes(body)
             git(repo, "add", "-A")
             git(repo, "commit", "-qm", "Invalid input")
+            rev = git(repo, "rev-parse", "HEAD").strip()
             with self.assertRaises(ValueError):
-                bundle.export(
-                    repo, git(repo, "rev-parse", "HEAD").strip(), PROJECT, PROFILE
+                bundle.export(repo, rev, PROJECT, PROFILE)
+            args = (
+                repo,
+                rev,
+                PROJECT,
+                "files",
+                ["policy/package.blood"],
+                ["policy/routing.blood"],
+            )
+            if body == large:
+                self.assertEqual(
+                    bundle.export(*args)["references"]["policy/routing.blood"],
+                    large.decode(),
                 )
+            else:
+                with self.assertRaises(ValueError):
+                    bundle.export(*args)
 
     def test_load_exact_shape_and_byte_boundaries(self):
         files = {**FILES, "policy/routing.blood": "é" * 6493 + "x"}
@@ -220,6 +261,40 @@ class ProjectBundle(unittest.TestCase):
                 ["link.md"],
             )
 
+    def test_read_only_scope_bounds_and_conflicts(self):
+        files = {"app.js": "x" * (11_000 - len("app.js"))}
+        refs = {f"src/{i}.js": "" for i in range(96)}
+        n = 512 * 1024 - sum(map(len, refs))
+        refs["src/0.js"] = "é" * (n // 2) + "x" * (n % 2)
+        data = {**self.data, "profile": "files", "files": files, "references": refs}
+        self.path.write_text(json.dumps(data, ensure_ascii=False))
+        self.assertEqual(bundle.load(self.path), data)
+        for invalid in (
+            {**self.data, "references": {"docs.md": "test"}},
+            {**data, "files": {"app.js": files["app.js"] + "x"}},
+            *(
+                {**data, "references": v}
+                for v in [
+                    [],
+                    {},
+                    {"app.js": ""},
+                    {"app.js/x.js": ""},
+                    {"../dir.md": ""},
+                    {"keys/token.json": ""},
+                    {"a.md": "\r"},
+                    {"a.md": None},
+                    {**refs, "src/1.js": "x"},
+                    {**refs, "src/0.js": "", "other.js": ""},
+                ]
+            ),
+        ):
+            self.path.write_text(json.dumps(invalid, ensure_ascii=False))
+            with self.assertRaises(ValueError):
+                bundle.load(self.path)
+        self.path.write_text(json.dumps(data, ensure_ascii=False) + " " * (300 * 1024))
+        with self.assertRaises(ValueError):
+            bundle.load(self.path)
+
     def test_cli_private_output_and_no_overwrite(self):
         repo = self.repo()
 
@@ -267,4 +342,18 @@ class ProjectBundle(unittest.TestCase):
         self.assertNotIn("Confidential", result.stdout)
         self.assertEqual(
             bundle.load(self.root / "named"), {**self.data, "profile": "files"}
+        )
+        flags = [
+            "--file",
+            "policy/package.blood",
+            "--reference",
+            "policy/routing.blood",
+        ]
+        for mode in [["--dry-run"], ["--output", self.root / "book"]]:
+            trial = invoke(*flags, *mode, profile="files")
+            self.assertEqual(trial.returncode, 0, trial.stderr)
+            self.assertIn("Read only: policy/routing.blood", trial.stdout)
+            self.assertNotIn("Confidential", trial.stdout)
+        self.assertEqual(
+            list(bundle.load(self.root / "book")["references"]), [flags[-1]]
         )

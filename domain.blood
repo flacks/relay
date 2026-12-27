@@ -21,6 +21,7 @@ struct Task {
     speed: str = "standard"
     sourceRev: str = ""
     scope: str = ""
+    repository: str = ""
     base: str = ""
     commit: str = ""
 }

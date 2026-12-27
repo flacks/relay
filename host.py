@@ -1,6 +1,8 @@
 """Single-operator loopback host. Run the Blood engine on each state transition."""
 
 import difflib
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -68,9 +70,20 @@ def load_projects(directory):
 
 
 def load_source(path):
-    if path.stat().st_size > 960 * 1024:
+    # A systemd credential has a fixed name. Detect gzip by content and
+    # bound the expanded input as well as the bytes on disk.
+    limit = 2 * 1024 * 1024
+    if path.stat().st_size > limit:
         raise ValueError("Oversized snapshot.")
-    data = json.loads(path.read_bytes())
+    with path.open("rb") as stream:
+        if stream.peek(2)[:2] == b"\x1f\x8b":
+            with gzip.GzipFile(fileobj=stream, mode="rb") as src:
+                raw = src.read(limit + 1)
+        else:
+            raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Oversized snapshot.")
+    data = json.loads(raw)
     if (
         set(data) != {"name", "files", "revision", "routes", "history"}
         or data["name"] != "Relay"
@@ -264,12 +277,75 @@ def pinned_snapshot(project, scope=""):
     return files
 
 
+def repository_version(project, revision, scope, files):
+    # A path list alone is not a binding if an offline export is replaced.
+    data = dump([project, revision, scope, files])
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def repository_info(version, files):
+    return {
+        "version": version,
+        "files": list(files),
+        "bytes": sum(len(body.encode()) for body in files.values()),
+    }
+
+
+def repository_candidate(project, revision, scope, targets):
+    if project == git_project.CODE:
+        rows = SOURCE["files"]
+        files = {r["path"]: r["text"] for r in rows if r["path"] not in targets}
+    else:
+        files = PROJECT_BUNDLES[project].get("references", {})
+    if not files:
+        return "", {}
+    files = dict(sorted(files.items()))
+    return repository_version(project, revision, scope, files), files
+
+
+def describe_scope(project, revision, key, scope, targets):
+    info = scope.describe(key)
+    if fits_repository(targets):
+        version, extra = repository_candidate(project, revision, key, targets)
+        if version:
+            info["repository"] = repository_info(version, extra)
+    return info
+
+
+def fits_repository(files):
+    size = sum(len(path.encode()) + len(body.encode()) for path, body in files.items())
+    return size <= project_bundle.MAX_WITH_REFERENCES
+
+
+def saved_repository(c, task):
+    version = task.get("repository")
+    if not version:
+        return {}
+    row = c.execute(
+        "SELECT files FROM repository_snapshots WHERE version=?", (version,)
+    ).fetchone()
+    if row:
+        files = json.loads(row[0])
+        if (
+            repository_version(task["project"], task["sourceRev"], task["scope"], files)
+            == version
+        ):
+            return files
+    raise ValueError("The saved repository snapshot is unavailable.")
+
+
 def available_scopes():
-    return [
-        s.describe(key)
-        for key, s in git_project.SCOPES.items()
-        if pinned_snapshot(git_project.CODE, key)
-    ]
+    result = []
+    for key, scope in git_project.SCOPES.items():
+        snapshot = pinned_snapshot(git_project.CODE, key)
+        if snapshot:
+            targets = {path: snapshot[path] for path in scope.files}
+            result.append(
+                describe_scope(
+                    git_project.CODE, SOURCE["revision"], key, scope, targets
+                )
+            )
+    return result
 
 
 def bundle_key(bundle):
@@ -304,7 +380,11 @@ def registered_projects():
                 {
                     "project": project,
                     "revision": bundle["revision"],
-                    "scopes": [scope.describe(key)],
+                    "scopes": [
+                        describe_scope(
+                            project, bundle["revision"], key, scope, bundle["files"]
+                        )
+                    ],
                 }
             )
     return result
@@ -331,6 +411,7 @@ def new(
     assignment=None,
     source_rev="",
     scope="",
+    repository="",
 ):
     snapshot = None
     bundle = PROJECT_BUNDLES.get(project)
@@ -391,6 +472,25 @@ def new(
         )
     if tracked and not valid_edit(project, files, scope):
         raise ValueError("These files do not match the selected scope.")
+    if parent:
+        repository = source.get("repository", "")
+    if repository:
+        if not scope or not tracked or not fits_repository(files):
+            raise ValueError(
+                "Repository access requires a code scope under 11,000 bytes."
+            )
+        if parent:
+            saved_repository(c, source)
+        else:
+            version, extra = repository_candidate(project, source_rev, scope, files)
+            if not extra or version != repository or files.keys() & extra.keys():
+                raise ValueError(
+                    "Repository changed. Review the read-only files again."
+                )
+            c.execute(
+                "INSERT OR IGNORE INTO repository_snapshots VALUES(?,?)",
+                (version, dump(extra)),
+            )
     base = ""
     if tracked or project in git_project.REGISTERED:
         if parent and source.get("commit"):
@@ -421,6 +521,8 @@ def new(
         "base": base,
         "commit": "",
     }
+    if repository:
+        record["repository"] = repository
     if investigation:
         c.execute(
             "INSERT INTO investigations(task,request_key,data) VALUES(?,?,?)",
@@ -446,6 +548,9 @@ def new(
 def init(seed=False, recover=True):
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with transaction(True) as c:
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS repository_snapshots(version TEXT PRIMARY KEY, files TEXT NOT NULL)"
+        )
         c.execute(
             "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, data TEXT, files TEXT)"
         )
@@ -616,6 +721,13 @@ def change(data):
     for key in ("confirm", "edit", "repair"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
+    for field, action in (("repository", "add"), ("expectedRepository", "start")):
+        if field in data and (
+            op != action
+            or not isinstance(data[field], str)
+            or not re.fullmatch("[0-9a-f]{64}", data[field])
+        ):
+            raise ValueError("Confirm the read-only repository selection.")
     if "scope" in data and (
         op != "add" or not isinstance(data["scope"], str) or not data["scope"]
     ):
@@ -652,6 +764,11 @@ def change(data):
     if op == "start":
         with transaction() as check_db:
             current = task(check_db, data["id"])
+            if data.get("expectedRepository", "") != current.get("repository", ""):
+                raise ValueError(
+                    "Reopen the task and confirm the read-only repository."
+                )
+            saved_repository(check_db, current)
         # A tab from before scopes were introduced describes every code
         # task as docs.blood. It cannot confirm a different set of files.
         scope = git_project.scope_id(current)
@@ -673,6 +790,7 @@ def change(data):
                 data["text"],
                 source_rev=data.get("sourceRev", ""),
                 scope=data.get("scope", ""),
+                repository=data.get("repository", ""),
             )
             if "planRev" in data:
                 project_plan.attach(
@@ -886,7 +1004,9 @@ def packet(c, t):
     pinned = t["project"] == "Relay"
     source = {}
     if git_project.is_pinned(t):
-        if not valid_edit(t["project"], files, t.get("scope", "")):
+        if (t.get("repository") and not fits_repository(files)) or not valid_edit(
+            t["project"], files, t.get("scope", "")
+        ):
             raise ValueError("Saved task files no longer match the project.")
         source["snapshots"] = snapshots(t, files, set(files))
         if git_project.is_code(t):
@@ -932,6 +1052,17 @@ def investigation(c, tid):
     return json.loads(data[0]) if data else None
 
 
+def tool_inputs(c, t, files, opened):
+    # Only local tool execution gets the additional files. The model request
+    # always uses packet(), which includes only editable snapshots and events.
+    result = snapshots(t, files, opened)
+    for name, text in saved_repository(c, t).items():
+        if name in files:
+            raise ValueError("Editable and read-only paths must be distinct.")
+        result.append({"path": name, "text": text, "writable": False})
+    return result
+
+
 def snapshots(t, files, opened):
     readonly = git_project.READ_ONLY.get(t["project"], {})
     return [
@@ -960,14 +1091,19 @@ def inspect_task(args):
     with transaction() as c:
         t = task(c, tid)
         files, _ = packet(c, t)
+        inputs = tool_inputs(c, t, files, set())
     if action == "history":
         return commit_summary(t)
     value = args[2] if len(args) > 2 else ""
     request = {
         "action": "list" if action == "files" else action,
         "query": value,
-        "path": value,
+        "path": "" if action == "search" else value,
     }
+    if len(args) > 3 and t.get("repository") and action in ("files", "search"):
+        if len(args) != 4 or not re.fullmatch("[0-9]{1,7}", args[3]):
+            raise ValueError("Use a nonnegative result offset.")
+        request["offset"] = int(args[3])
     if request["action"] not in ("list", "read", "search"):
         raise ValueError("Unknown tool.")
     decision = engine(
@@ -975,7 +1111,7 @@ def inspect_task(args):
         task={**t, "stage": "Working", "turn": 1, "edit": False},
         rev=t["rev"],
         text=dump(request),
-        snapshots=snapshots(t, files, set()),
+        snapshots=inputs,
     )
     if decision["effect"] not in ("read", "inspect"):
         raise ValueError(decision["text"])
@@ -1038,7 +1174,7 @@ def work(tid, run_id, opened=None):
                     t,
                     "answer",
                     text=raw,
-                    snapshots=snapshots(t, files, opened),
+                    snapshots=tool_inputs(c, t, files, opened),
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "retry":
@@ -1093,9 +1229,21 @@ def work(tid, run_id, opened=None):
                         if effect == "patch"
                         else [{"path": step["path"], "text": d["result"]}]
                     )
+                    candidate = {
+                        **files,
+                        **{row["path"]: row["text"] for row in changes},
+                    }
+                    if t.get("repository") and not fits_repository(candidate):
+                        apply(
+                            c,
+                            t,
+                            "failed",
+                            text="Keep edit targets and paths within 11,000 UTF-8 bytes.",
+                        )
+                        return
                     if git_project.is_pinned(t) and not valid_edit(
                         t["project"],
-                        {**files, **{row["path"]: row["text"] for row in changes}},
+                        candidate,
                         t.get("scope", ""),
                     ):
                         apply(
@@ -1193,7 +1341,11 @@ def cli(args):
             **mode,
         )
     if op == "start":
-        if len(args) > 3 and args[3:] != ["--confirm-cloud"]:
+        flags = args[3:]
+        if len(set(flags)) != len(flags) or set(flags) - {
+            "--confirm-cloud",
+            "--repository",
+        }:
             raise ValueError(
                 "Use --confirm-cloud to send task context to the assigned cloud provider."
             )
@@ -1201,11 +1353,17 @@ def cli(args):
             current = task(c, int(args[1]))
             worker = current["worker"]
             scope = git_project.scope_id(current)
+            version = current.get("repository", "")
+        if bool(version) != ("--repository" in flags):
+            raise ValueError(
+                "Use --repository only to confirm an attached read-only repository."
+            )
         return {
             "op": op,
             "id": int(args[1]),
             "rev": int(args[2]),
-            "confirm": len(args) == 4,
+            "confirm": "--confirm-cloud" in flags,
+            **({"expectedRepository": version} if version else {}),
             "expectedLive": adapters.live(worker),
             **({"expectedScope": scope} if scope else {}),
         }
@@ -1214,8 +1372,13 @@ def cli(args):
     if op == "add":
         result = {"op": op, "project": args[1], "text": args[2]}
         options = args[3:]
+        repository = options[-1:] == ["--repository"]
+        if repository:
+            options = options[:-1]
         if len(options) % 2:
-            raise ValueError("Use add PROJECT TITLE [--scope NAME] [--plan REV].")
+            raise ValueError(
+                "Use add PROJECT TITLE [--scope NAME] [--plan REV] [--repository]."
+            )
         for flag, value in zip(options[::2], options[1::2], strict=True):
             if flag == "--scope" and "scope" not in result:
                 result["scope"] = value
@@ -1227,7 +1390,9 @@ def cli(args):
             ):
                 result["planRev"] = int(value)
             else:
-                raise ValueError("Use add PROJECT TITLE [--scope NAME] [--plan REV].")
+                raise ValueError(
+                    "Use add PROJECT TITLE [--scope NAME] [--plan REV] [--repository]."
+                )
         if args[1] in PROJECT_BUNDLES:
             bundle = PROJECT_BUNDLES[args[1]]
             result["sourceRev"] = bundle["revision"]
@@ -1236,6 +1401,17 @@ def cli(args):
             args[1], result.get("scope", "")
         ):
             result["sourceRev"] = SOURCE["revision"]
+        if repository:
+            key = result.get("scope", git_project.DEFAULT_SCOPE)
+            for project in registered_projects():
+                if project["project"] == args[1]:
+                    for item in project["scopes"]:
+                        if item["id"] == key and "repository" in item:
+                            result["repository"] = item["repository"]["version"]
+            if not result.get("repository"):
+                raise ValueError(
+                    "No read-only repository is registered for this scope."
+                )
         return result
     return {
         "op": op,
@@ -1458,9 +1634,14 @@ def read(path, before=2**63 - 1):
             t = task(c, tid)
             files, params = packet(c, t)
             events, more = log(c, t, before)
+            scope = git_project.scope_info(t, files)
+            if t.get("repository"):
+                scope["repository"] = repository_info(
+                    t["repository"], saved_repository(c, t)
+                )
             return {
                 "task": t,
-                "scope": git_project.scope_info(t, files),
+                "scope": scope,
                 "guides": guides.for_display(c, t),
                 "references": reviews.attached(c, tid)
                 if git_project.is_code(t)

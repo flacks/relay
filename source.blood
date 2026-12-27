@@ -71,3 +71,74 @@ test "snapshot navigation is read only and line addressed" {
     assert !source_view(["source","read","../a"],raw).contains("two")
     assert !source_view(["source","edit","a"],raw).contains("two")
 }
+
+// A worker has six calls. Keep each page small enough to survive the next
+// prompt, and include a cursor when there is another page.
+fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
+    let list=step.action=="list"
+    let read=step.action=="read"
+    let search=step.action=="search"
+    let path=step.path.clone()
+    let query=std.text.ascii_lower_str(step.query.trim())
+    if path.len()>180 || path.starts_with("/") || path.contains("..") ||
+        (search && (query.is_empty() || query.len()>100)) {
+        return block(job,"Use a registered path and a short literal query.")
+    }
+    let first:u64=1
+    if read {
+        let parts=path.split(":")
+        if parts.len()==2 {
+            first=std.num.parse_u64(parts[1]) ?? 0
+            path=parts[0].clone()
+        }
+        if first==0 || parts.len()>2 || path.is_empty() || step.offset!=0 {
+            return block(job,"Use path or path:line with a positive line number.")
+        }
+    }
+    let out=""
+    let count:u64=0
+    let more=false
+    for file in files {
+        if read && file.path!=path {continue}
+        if !read && file.path!=path && !matches_dir(file.path,path) {continue}
+        if list {
+            if count<step.offset {count+=1;continue}
+            let access=if file.writable {""}else{" (read only)"}
+            let row="${file.path}$access\n"
+            if out.len()+row.len()>890 {more=true;break}
+            out.push(row)
+            count+=1
+            continue
+        }
+        let n:u64=0
+        for line in file.text.lines() {
+            n+=1
+            if n<first {continue}
+            let snippet=clip(line,320)
+            if search {
+                let lower=std.text.ascii_lower_str(line)
+                let hit=lower.find(query) catch { NotFound {} => continue }
+                if count<step.offset {count+=1;continue}
+                let start=if hit>40 {line.floor_char_boundary(hit-40)}else{0}
+                snippet=clip(line[start..line.len()].clone(),176)
+                if start>0 {snippet="…$snippet"}
+            }
+            let row="${file.path}:$n: $snippet\n"
+            if out.len()+row.len()>890 {
+                if read {out.push("Continue at line $n.\n")}else{more=true}
+                break
+            }
+            out.push(row)
+            count+=1
+        }
+        if read || more {break}
+    }
+    if more {out.push("Continue with offset $count.\n")}
+    if out.is_empty() {
+        if read {return block(job,"File or line outside this task.")}
+        out="No matches."
+    }
+    let label=if search {"${step.query} ${step.path}"}else{step.path.clone()}
+    Decision{task:job.clone(),kind:step.action.clone(),effect:"inspect",step:step.clone(),
+        text:label.trim().clone(),result:out}
+}

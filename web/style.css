@@ -1483,6 +1483,27 @@ article h2 {
   align-items: baseline;
   color: var(--ink);
 }
+.repository-access {
+  display: grid;
+  gap: 5px;
+  padding-block: 8px;
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.repository-access strong,
+.repository-access label {
+  margin: 0;
+  color: var(--ink);
+}
+.repository-access details > div {
+  display: grid;
+  gap: 3px;
+  margin-top: 6px;
+  max-height: 25vh;
+  overflow: auto;
+}
 #fields select[name="project"],
 #project-source select {
   min-width: 0;

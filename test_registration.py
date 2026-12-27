@@ -274,6 +274,92 @@ class SelectedFiles(unittest.TestCase):
             host.work(tid, run)
         return inspect(t)
 
+    def repository(self):
+        host.PROJECT_BUNDLES[self.project]["references"] = {
+            "src/grid.ts": "unrequested prefix\n"
+            + "/* 桜 */\n" * 1500
+            + "function gridSize() {\n  return 24\n}\n",
+            "src/unused.ts": "unrequested sibling\n",
+        }
+        cfg = host.read("/api/settings")
+        self.assertNotIn("gridSize", str(cfg))
+        return cfg["registered"][0]["scopes"][0]["repository"]
+
+    def test_repository_requires_explicit_stable_consent(self):
+        meta = self.repository()
+        add = {**self.add, "repository": meta["version"]}
+        plain = host.change(self.add)
+        with self.assertRaises(ValueError):
+            host.inspect_task(["read", str(plain["id"]), "src/grid.ts"])
+        card = host.change(add)
+        tid = str(card["id"])
+        self.assertEqual(inspect(card)["scope"]["repository"], meta)
+        self.assertNotIn("gridSize", str(inspect(card)))
+        start = host.cli(["start", tid, "0", "--confirm-cloud", "--repository"])
+        self.assertEqual(start.pop("expectedRepository"), meta["version"])
+        with patch.object(host.threading, "Thread") as thread:
+            for fields in [{}, {"expectedRepository": "stale"}]:
+                with self.assertRaises(ValueError):
+                    host.change({**start, **fields})
+            thread.assert_not_called()
+        host.PROJECT_BUNDLES[self.project]["references"]["src/grid.ts"] = "rotated"
+        with self.assertRaises(ValueError):
+            host.change(add)
+        child = host.change({"op": "fork", "id": card["id"], "rev": 0, "text": "Next"})
+        self.assertEqual(inspect(child)["scope"]["repository"], meta)
+        cid = str(child["id"])
+        self.assertIn("src/grid.ts", host.inspect_task(["files", cid]))
+        self.assertIn(
+            "src/grid.ts:1502", host.inspect_task(["search", cid, "gridSize"])
+        )
+        self.assertIn("return 24", host.inspect_task(["read", cid, "src/grid.ts:1503"]))
+
+    def test_worker_reads_only_requested_excerpts_and_cannot_patch_them(self):
+        self.repository()
+        for forbidden in [False, True]:
+            card = host.change(
+                host.cli(["add", self.project, "Update", "--repository"])
+            )
+            tid = card["id"]
+            start = host.cli(
+                ["start", str(tid), "0", "--confirm-cloud", "--repository"]
+            )
+            with patch.object(host.threading, "Thread"):
+                host.change({**start, "edit": True})
+            with host.transaction() as c:
+                run = host.last_start(c, tid)
+            edits = [{"path": "web/ui.json", "before": "1", "after": "24"}]
+            if forbidden:
+                edits.append({"path": "src/grid.ts", "before": "24", "after": "32"})
+            replies = [
+                {"action": "list", "path": "src/"},
+                {"action": "search", "query": "gridSize"},
+                {"action": "read", "path": "src/grid.ts:1503"},
+                {"action": "patch", "edits": edits},
+                {"action": "finish", "summary": "Checked the grid size."},
+            ]
+            with patch.object(
+                host, "completion", side_effect=map(json.dumps, replies)
+            ) as model:
+                host.work(tid, run)
+            prompts = [call.args[1]["input"] for call in model.call_args_list]
+            for prompt in prompts:
+                self.assertLessEqual(len(prompt.encode()), 20_000)
+                self.assertNotIn("unrequested", prompt)
+            self.assertNotIn("gridSize", prompts[0])
+            self.assertIn("src/grid.ts", prompts[1])
+            self.assertIn("src/grid.ts:1502", prompts[2])
+            self.assertIn("return 24", prompts[3])
+            result = inspect(card)
+            if forbidden:
+                self.assertEqual(result["task"]["stage"], "Blocked")
+                self.assertEqual(result["files"], self.files)
+                self.assertFalse(result["task"]["commit"])
+            else:
+                self.assertEqual(result["task"]["stage"], "Review")
+                self.assertEqual(result["files"]["web/ui.json"], '{"x":24}\n')
+                self.assertNotIn("src/grid.ts", result["review"]["diff"])
+
     def test_static_review_edit_and_follow_up(self):
         config = host.read("/api/settings")
         self.assertEqual(

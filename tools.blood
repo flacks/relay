@@ -28,6 +28,33 @@ fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         }
         return block(job,"This tool is unavailable in the current task mode.")
     }
+    if step.action=="read" {
+        for file in files {
+            let prefix="${file.path}:"
+            if !step.path.starts_with(prefix) {continue}
+            let digits=step.path[prefix.len()..step.path.len()].clone()
+            let rest=digits.clone()
+            for digit in ["0","1","2","3","4","5","6","7","8","9"] {
+                rest=rest.replace(digit,"")
+            }
+            if !rest.is_empty() {continue}
+            let start=std.num.parse_u64(digits) ?? 0
+            if start==0 {continue}
+            let result=""
+            let line_no:u64=0
+            for line in file.text.lines() {
+                line_no+=1
+                if line_no<start {continue}
+                result.push("${file.path}:$line_no: $line\n")
+                if result.len()>=2400 {break}
+            }
+            if result.is_empty() {return block(job,"Line outside this file.")}
+            let request=step.clone()
+            request.path=file.path.clone()
+            return Decision{task:job.clone(),kind:"read",effect:"read",text:step.path.clone(),
+                step:request,result:clip(result,2400)}
+        }
+    }
     block(job,"File outside this task.")
 }
 

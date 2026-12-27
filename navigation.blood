@@ -36,9 +36,15 @@ fn browse(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
             let line_no:u64=0
             for line in file.text.lines(){
                 line_no+=1
-                if std.text.ascii_lower_str(line).contains(query) {
-                    result.push("${file.path}:$line_no: ${clip(line,160)}\n")
+                let lower=std.text.ascii_lower_str(line)
+                let hit=lower.find(query) catch { NotFound {} => continue }
+                let snippet=clip(line,160)
+                if line.len()>160 && hit+query.len()>135 {
+                    let start=line.floor_char_boundary(hit-28)
+                    let tail=line[start..line.len()].clone()
+                    snippet="...${clip(tail,157)}"
                 }
+                result.push("${file.path}:$line_no: $snippet\n")
                 if result.len()>900 {break}
             }
         } else if matches_dir(file.path,step.path) {

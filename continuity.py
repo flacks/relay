@@ -22,8 +22,8 @@ def _fact(tid, t, kind, text, milestone="", files=()):
 
 
 def _history(c, project):
-    # Preserve operator decisions even when tasks have moved to Done. A fork's
-    # copied activity cannot become an independent source for a checkpoint.
+    # Build a single fact per task before ranking. Completed tasks enter
+    # separately through the accepted-run check, never as stale instructions.
     rows = c.execute(
         """
         SELECT t.id,t.data,coalesce(p.title,''),r.result
@@ -31,7 +31,7 @@ def _history(c, project):
         LEFT JOIN git_reviews r ON r.run=(
             SELECT max(seq) FROM events WHERE task=t.id AND kind='started')
         WHERE json_extract(t.data,'$.project')=?
-          AND (json_extract(t.data,'$.stage')!='Done' OR json_extract(t.data,'$.brief')!='')
+          AND json_extract(t.data,'$.stage')!='Done'
         ORDER BY (SELECT max(seq) FROM events WHERE task=t.id AND kind='checkpoint') DESC,
                  t.id DESC
     """,
@@ -41,11 +41,7 @@ def _history(c, project):
         task = json.loads(data)
         if not git_project.is_code(task):
             continue
-        if task.get("brief"):
-            yield _fact(tid, task, "Checkpoint", task["brief"], milestone)
         stage, title = task["stage"], task["title"]
-        if stage == "Done":
-            continue
         kind = "Next" if stage == "Ready" else stage
         if result and stage in ("Review", "Blocked", "Ready"):
             receipt = json.loads(result)
@@ -63,12 +59,21 @@ def _history(c, project):
                 if names:
                     title = ", ".join(names) + " · " + title
                     kind = "Failed"
+        if decision := task.get("brief"):
+            if kind in ("Failed", "Blocked"):
+                title = f"{reviews._excerpt(title, 44)} · Checkpoint · {decision}"
+            else:
+                title = f"{kind} · {decision}"
+                kind = "Checkpoint"
         yield {**_fact(tid, task, kind, title, milestone), "priority": task["priority"]}
     for tid, task, milestone, receipt, report in reviews.accepted_runs(c, project):
         tests = receipt["tests"]
         checks = sum(t["pass"] for t in tests)
         kind = "Accepted" if receipt["passed"] else "Findings"
         text = f"{checks}/{len(tests)} checks · {report}"
+        if decision := task.get("brief"):
+            limit = 44 if kind == "Findings" else 320
+            text = f"{reviews._excerpt(text, limit)} · Checkpoint · {decision}"
         yield _fact(
             tid, task, kind, text, milestone, [p["path"] for p in receipt["patches"]]
         )
@@ -125,21 +130,11 @@ def preview(c, engine, project, target=None):
             section.append(((row.get("priority", False), score), row))
             section.sort(key=lambda pair: pair[0], reverse=True)
             del section[6:]
-    by_id = {}
-    for section in ("decision", "risk", "review", "open"):
-        for _, row in best.get(section, []):
-            fact = by_id.setdefault(row["id"], row)
-            if fact is row:
-                continue
-            # Only one link per task. Reserve the start for a failed check:
-            # a long checkpoint must never push its status past the byte limit.
-            if row["kind"] in ("Failed", "Blocked", "Findings"):
-                fact["kind"] = row["kind"]
-                fact["text"] = (
-                    f"{reviews._excerpt(row['text'], 44)} · Checkpoint · {fact['text']}"
-                )
-            else:
-                fact["text"] = f"{fact['text']} · {row['kind']} · {row['text']}"
+    by_id = {
+        row["id"]: row
+        for section in ("decision", "risk", "review", "open")
+        for _, row in best.get(section, [])
+    }
     built = engine("handoff", milestone=milestone, items=list(by_id.values()))
     sources = [
         {k: by_id[tid][k] for k in ("id", "title", "revision", "kind")}

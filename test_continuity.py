@@ -196,3 +196,18 @@ class Continuity(unittest.TestCase):
         self.assertIn("0/1 checks", accepted["text"])
         self.assertIn("Keep this decision.", accepted["text"])
         self.assertNotEqual(accepted["version"], failed["version"])
+
+    def test_project_leads_with_completed_work_and_current_state(self):
+        original = action(
+            self.new("Prior decision"), "checkpoint", text="Old instruction. " * 90
+        )
+        done = self.accept(original, "Validated the timezone parser. " + "🌙" * 900)
+        active = action(self.new("Follow up"), "checkpoint", text="Test offsets. " * 80)
+        summary = host.handoff(project=PROJECT)
+        self.assertEqual(sources(summary)[done["id"]], "Accepted")
+        self.assertIn("1/1 checks · Validated the timezone parser.", summary["text"])
+        self.assertIn("Next · Test offsets.", summary["text"])
+        self.assertLessEqual(len(summary["text"].encode()), 640)
+        target = preview(active)
+        self.assertIn("Validated the timezone parser.", target["text"])
+        self.assertNotIn("Test offsets.", target["text"])

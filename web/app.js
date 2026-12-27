@@ -10,6 +10,9 @@ const esc = (v) =>
   );
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
+  jump: "M12 4v13m-5-5 5 5 5-5M6 21h12",
+  "Relay docs": "M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3",
+  download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
   Relay: "M8 6l-6 6 6 6m8-12 6 6-6 6M14 4l-4 16",
   Parcel: "M3 7l9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5",
   folder: "M3 5h7l2 3h9v11H3z",
@@ -341,7 +344,7 @@ function resultCard(r) {
       : "No commit created";
   return `<div class="checked result ${r.passed ? "" : "failure"}">${ico(r.passed ? "done" : "error")}<div><strong>${esc(r.summary)}</strong>${note}</div>${btn("tab", "View changes →", "", "Changes")}</div>`;
 }
-function gitDiff(filename, diff) {
+function gitDiff({ path: filename, diff }, index) {
   const lines = diff.split("\n").slice(4);
   if (lines.at(-1) === "") lines.pop();
   let minus = 0,
@@ -356,7 +359,17 @@ function gitDiff(filename, diff) {
       return `<span class="${cls}">${esc(line)}</span>`;
     })
     .join("");
-  return `<div class="patch"><div class="path">${btn("file", ico("file") + esc(filename), "path-link", Object.keys(item.files).sort().indexOf(filename))} <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
+  const counts = `<span class="added">+${plus}</span><span class="removed">−${minus}</span>`;
+  const name = ico("file") + esc(filename);
+  return {
+    jump: btn(
+      "jump",
+      `<span>${ico("jump")}${esc(filename)}</span>${counts}`,
+      "",
+      "patch-" + index,
+    ),
+    patch: `<section id="patch-${index}" aria-label="${esc(filename)}" tabindex="-1" class="patch"><div class="path">${btn("file", name, "path-link", Object.keys(item.files).sort().indexOf(filename))}${counts}</div><pre>${body}</pre></section>`,
+  };
 }
 
 // A case is a recorded pair of program outputs. No generated diagram code runs.
@@ -420,30 +433,64 @@ document.addEventListener("change", (e) => {
   if (e.target.id === "case-picker") chooseCase();
 });
 
+function revisions(t, commit) {
+  const refs = [["Base", t.base]];
+  if (t.sourceRev) refs.unshift(["Source", t.sourceRev]);
+  if (commit) refs.push(["Commit", commit]);
+  return `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}${refs.map(([label, oid]) => `<span>${label} <code>${shortID(oid)}</code></span>`).join(" → ")}</summary><pre>${refs.map(([label, oid]) => label.padEnd(8) + esc(oid)).join("\n")}</pre></details>`;
+}
+function reviewIndex(t, r, files) {
+  const failures = r.tests.filter((check) => !check.skipped && !check.pass);
+  const skipped = r.tests.filter((check) => check.skipped).length;
+  const passed = r.tests.length - failures.length - skipped;
+  const totals = [
+    passed && passed + " passed",
+    failures.length && failures.length + " failed",
+    skipped && skipped + " skipped",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const approved =
+    t.stage === "Done" &&
+    t.edit &&
+    r.passed &&
+    r.diff &&
+    r.commit === t.commit &&
+    /^[a-f0-9]{40}$/.test(t.commit);
+  return `<div class="review-actions">
+    ${btn("jump", ico(r.passed ? "done" : "error") + totals, r.passed ? "added" : "removed", "checks")}
+    ${approved ? `<a href="/api/patch/${t.id}/${t.commit}" download>${ico("download")}Download patch</a>` : ""}
+    </div>
+    ${approved && t.parent ? `<small>This patch covers only changes since base <code>${shortID(t.base)}</code>.</small>` : ""}
+    ${failures.length ? `<p class="failed-checks">Failed · ${failures.map((check) => esc(check.name)).join(", ")}</p>` : ""}
+    ${files.length > 1 ? `<div class="review-index" role="group" aria-label="Jump to a changed file">${files.map((f) => f.jump).join("")}</div>` : ""}`;
+}
 function changes(t) {
   const r = item.review;
   const filename = Object.keys(item.files)[0];
   const snapshot = `<p>${btn("tab", "Browse files", "", "Files")}</p>`;
-  const refs = `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}<span>Base <code>${shortID(t.base)}</code></span>${r?.commit ? ` → <span>Commit <code>${shortID(r.commit)}</code></span>` : ""}</summary><pre>Base    ${esc(t.base)}${r?.commit ? "\nCommit  " + esc(r.commit) : ""}</pre></details>`;
+  const refs = revisions(t, r?.commit);
   if (!r)
     return (
       refs +
       snapshot +
-      "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>"
+      (t.sourceRev
+        ? docsNote(t.sourceRev)
+        : "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>")
     );
+  const files = r.diff
+    ? (r.patches || [{ path: filename, diff: r.diff }]).map(gitDiff)
+    : [];
   const verdict = (check) =>
     check.skipped
       ? '<span class="skipped">Skipped</span>'
       : `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
   return (
     refs +
+    reviewIndex(t, r, files) +
     caseView(r) +
-    (r.diff
-      ? (r.patches || [{ path: filename, diff: r.diff }])
-          .map((p) => gitDiff(p.path, p.diff))
-          .join("")
-      : snapshot) +
-    `<div class="compare"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
+    (files.length ? files.map((f) => f.patch).join("") : snapshot) +
+    `<div class="compare" id="checks" tabindex="-1"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
  ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
  <details data-seq="test-log" class="test-log"><summary>Test output</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
   );
@@ -756,6 +803,17 @@ async function refresh(id, soft = false, linked = "") {
     $(focus).setSelectionRange(pos, pos);
   }
 }
+function docsNote(rev) {
+  return `<p>Source <code>${shortID(rev)}</code> · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
+}
+function startNote(t) {
+  if (t?.sourceRev) return docsNote(t.sourceRev);
+  if (!t?.base) return "";
+  const check = ["Folio", "Parcel"].includes(t.project)
+    ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with"
+    : "Relay will check the timer presets against";
+  return `<p>${check} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>`;
+}
 let submit;
 function form(op) {
   const t = current();
@@ -764,7 +822,7 @@ function form(op) {
     add: [
       "New task",
       "Create task",
-      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label><p class="assignment">Ready · ${esc(Providers.summary(catalog, catalog.default))}. You can change the model before starting.</p>`,
+      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label><div id="docs-source" hidden>${cfg.docs ? docsNote(cfg.docs) : ""}</div><p class="assignment">Ready · ${esc(Providers.summary(catalog, catalog.default))}. You can change the model before starting.</p>`,
       "Task title",
     ],
     fork: [
@@ -784,7 +842,7 @@ function form(op) {
         : "") +
         (item?.investigation
           ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-          : `<p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
+          : `<p>The worker can inspect this snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${startNote(t)}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
     ],
     accept: [
       "Accept review",
@@ -809,6 +867,14 @@ function form(op) {
   $("#fields").innerHTML =
     `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
   const repair = $('#fields input[name="repair"]');
+  const revision = cfg.docs;
+  if (op === "add" && revision) {
+    const select = $('#fields select[name="project"]');
+    select.onchange = () => {
+      $("#docs-source").hidden = select.value !== "Relay docs";
+    };
+    select.onchange();
+  }
   if (repair)
     $('#fields input[name="edit"]').onchange = (e) => {
       repair.disabled = !e.target.checked;
@@ -837,6 +903,7 @@ function form(op) {
       id: t?.id,
       rev: t?.rev,
       project: values.project,
+      sourceRev: values.project === "Relay docs" ? revision : undefined,
       text: values.text,
       ...selection?.(),
       edit: !!values.edit,
@@ -926,6 +993,10 @@ document.addEventListener("click", async (e) => {
       await refresh(+id);
     } else if (action === "step") {
       chooseCase(Number(id));
+    } else if (action === "jump") {
+      const target = document.getElementById(id);
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
     } else if (action === "file") {
       const state = browseState(t),
         [index, line] = id.split("-").map(Number);

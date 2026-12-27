@@ -97,6 +97,28 @@ class Documentation(unittest.TestCase):
         self.assertNotIn("OUTSIDE THE TASK", str(view))
         self.assertLessEqual(len(view["context"].encode()), 20000)
 
+    def test_fork_keeps_history_without_replaying_parent_instructions(self):
+        original = add()
+        with host.transaction(True) as c:
+            host.event(c, original["id"], "guide", "Only touch Peek this time.")
+        child = host.change(
+            {
+                "op": "fork",
+                "id": original["id"],
+                "rev": 0,
+                "text": "Review only the main guide.",
+            }
+        )
+        view = host.read(f"/api/task/{child['id']}")
+        self.assertNotIn("Only touch Peek", view["context"])
+        self.assertTrue(any("Only touch Peek" in e["text"] for e in view["events"]))
+        with host.transaction(True) as c:
+            host.event(c, child["id"], "guide", "Check the first paragraph.")
+        self.assertIn(
+            "Check the first paragraph",
+            host.read(f"/api/task/{child['id']}")["context"],
+        )
+
     def test_failed_link_remains_blocked(self):
         failed = review(add(), "missing.md")
         self.assertEqual(failed["task"]["stage"], "Blocked")

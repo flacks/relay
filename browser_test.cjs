@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -68,6 +68,11 @@ const assert = require("node:assert/strict");
     await p.reload();
     await p.locator(".patch").waitFor();
     assert.match(await p.locator(".patch .ins").innerText(), /1500/);
+    const download = p.getByRole("link", { name: "Download patch" });
+    const checks = p.locator(".review-actions button");
+    assert.equal(await download.count(), 0);
+    assert.equal(await checks.innerText(), "3 passed");
+    assert.equal(await p.locator(".review-index").count(), 0);
     assert.equal(await p.locator(".compare .removed").count(), 1);
     for (const w of [320, 390, 768, 820, 1100, 1380]) await viewport(w);
     await p.locator(".test-log summary").click();
@@ -77,9 +82,29 @@ const assert = require("node:assert/strict");
     );
     await p.locator(".revisions summary").click();
     const reviewed = await p.locator(".revisions code").last().innerText();
+    const fullID = (await p.locator(".revisions pre").innerText())
+      .trim()
+      .slice(-40);
+    const reviewId = new URL(p.url()).hash.split("/")[1];
     await button("Accept review").click();
     assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
     await button("Mark done").click();
+    await button("Changes").click();
+    assert.equal(
+      await download.getAttribute("href"),
+      "/api/patch/" + reviewId + "/" + fullID,
+    );
+    const [patch] = await Promise.all([
+      p.waitForEvent("download"),
+      download.click(),
+    ]);
+    assert.equal(
+      patch.suggestedFilename(),
+      `relay-${reviewId}-${reviewed}.patch`,
+    );
+    assert.equal(await patch.failure(), null);
+    await viewport(320);
+    await viewport(1280);
     await button("Follow up").click();
     assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
     await button("Cancel").click();
@@ -203,6 +228,16 @@ const assert = require("node:assert/strict");
       await p.locator(".skipped").first().waitFor();
       assert.equal(await p.locator(".skipped").count(), 5);
       assert.equal(await button("Accept review").count(), 0);
+      assert.equal(await download.count(), 0);
+      assert.match(await checks.innerText(), /1 failed.*5 skipped/);
+      assert.match(
+        await p.locator(".failed-checks").innerText(),
+        /Blood build/,
+      );
+      await checks.press("Enter");
+      assert.ok(await p.locator(".compare:focus").count());
+      await viewport(320);
+      await viewport(1420);
       await button("Return to Ready").click();
       await p.locator("#fields textarea").fill("Test repair controls");
       await p.locator("#submit").click();
@@ -231,6 +266,22 @@ const assert = require("node:assert/strict");
         .click();
       await button("Changes").click();
       assert.equal(await p.locator(".patch").count(), 2);
+      const jumps = p.locator(".review-index button");
+      assert.equal(await jumps.count(), 2);
+      await viewport(320);
+      for (let i = 1; i >= 0; i--) {
+        const jump = jumps.nth(i);
+        const path = await p.locator(".path-link").nth(i).innerText();
+        assert.ok((await jump.innerText()).includes(path));
+        assert.equal(await jump.locator(".added").innerText(), "+1");
+        assert.equal(await jump.locator(".removed").innerText(), "−1");
+        await jump.press("Enter");
+        assert.equal(
+          await p.locator(".patch:focus .path-link").innerText(),
+          path,
+        );
+        assert.match(p.url(), /#task\/\d+\/changes$/);
+      }
       const pick = p.locator("#case-picker");
       await pick.selectOption({ label: "Below threshold" });
       const values = () => p.locator(".pair b").allTextContents();
@@ -550,6 +601,33 @@ const assert = require("node:assert/strict");
       console.log(
         "Cancel, original question, pinned excerpt and manual worker start controls passed",
       );
+      await p.locator("#add").click();
+      const project = p.locator('#fields [name="project"]');
+      await project.selectOption("Relay docs");
+      const docs = p.locator("#docs-source");
+      assert.ok((await docs.innerText()).includes(snap.revision.slice(0, 9)));
+      await project.selectOption("Cadence");
+      assert.ok(await docs.isHidden());
+      await project.selectOption("Relay docs");
+      await p.locator("#fields textarea").fill("Clarify links in both guides");
+      const add = p.waitForRequest("**/api/action");
+      await button("Create task").click();
+      assert.equal((await add).postDataJSON().sourceRev, snap.revision);
+      await button("Start worker").click();
+      const wording = await p.locator("#fields").innerText();
+      assert.ok(wording.includes(snap.revision.slice(0, 9)));
+      assert.match(wording, /Markdown/);
+      assert.doesNotMatch(wording, /timer presets/);
+      await viewport(320);
+      await button("Cancel").click();
+      await button("Changes").click();
+      await p.locator(".revisions summary").click();
+      assert.ok(
+        (await p.locator(".revisions pre").innerText()).includes(snap.revision),
+      );
+      assert.equal(await download.count(), 0);
+      await viewport(320);
+      console.log("Docs pin, Markdown checks and source revision passed");
     } else assert.equal(await sourceLink.count(), 0);
 
     console.log(

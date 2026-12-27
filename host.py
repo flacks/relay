@@ -565,6 +565,13 @@ def packet(c, t):
     pinned = t["project"] == "Relay"
     source = {}
     if t["project"] == git_project.DOCS:
+        if t["parent"]:
+            # The task's log retains the earlier discussion. Only directions
+            # given since the fork can steer its documentation worker.
+            fork = c.execute(
+                "SELECT max(seq) FROM events WHERE task=? AND kind='fork'", (t["id"],)
+            ).fetchone()[0]
+            history = [row for row in history if row["seq"] >= fork]
         source["snapshots"] = snapshots(t, files, set(files))
     if pinned:
         info = investigation(c, t["id"])

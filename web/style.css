@@ -1801,3 +1801,55 @@ article h2 {
   background: #2c3541;
   color: white;
 }
+
+.Relay {
+  background: color-mix(in srgb, var(--orange) 14%, var(--surface));
+  color: var(--orange);
+}
+.investigation {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  margin-bottom: 24px;
+}
+.source-head,
+.sources {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.source-head {
+  justify-content: space-between;
+}
+.source-head code,
+.investigation small {
+  color: var(--soft);
+  font-size: 12px;
+}
+.investigation p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-block: 8px 0;
+}
+.sources {
+  margin-block: 12px 8px;
+}
+.citation {
+  max-width: 100%;
+  text-align: left;
+  font: 12px/1.55 monospace;
+  overflow-wrap: anywhere;
+}
+.citation svg {
+  flex: none;
+}
+.open-source {
+  color: var(--orange);
+  font-weight: 550;
+  font-size: 13px;
+}
+.file-bar strong {
+  overflow-wrap: anywhere;
+}

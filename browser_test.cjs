@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -316,11 +316,9 @@ const assert = require("node:assert/strict");
       await p.locator(".route").first().click();
       await target.waitFor();
       await p.locator("#ask-mobile").click();
-      await p
-        .locator("#question")
-        .fill(
-          "How does Relay prevent a stopped worker from committing an edit?",
-        );
+      const question =
+        "How does Relay prevent a stopped worker from committing an edit?";
+      await p.locator("#question").fill(question);
       const post = p.waitForResponse((res) =>
         res.url().endsWith("/api/source/ask"),
       );
@@ -378,6 +376,8 @@ const assert = require("node:assert/strict");
         .locator("#ask-status")
         .filter({ hasText: "No matching code" })
         .waitFor();
+      const create = button("Create task…");
+      assert.equal(await create.count(), 0);
       await p.reload();
       await target.waitFor();
       assert.equal(await p.locator("#question").inputValue(), "");
@@ -391,6 +391,58 @@ const assert = require("node:assert/strict");
       );
       console.log(
         "Private snapshot, all map anchors, local search, narrow screens, source fidelity and stale links passed",
+      );
+
+      await p.locator("#ask-tab").click();
+      await p.locator("#question").fill(question);
+      await button("Ask Strata").click();
+      await create.waitFor();
+      await p.locator("#question").fill("Unsent draft");
+      await create.click();
+      await viewport(320);
+      assert.ok(await p.locator("#task-create").isVisible());
+      await button("Cancel").click();
+      assert.equal(await p.locator("#question").inputValue(), "Unsent draft");
+      await viewport(320);
+      await p.locator("#ask-mobile").click();
+      await create.click();
+      await viewport(320);
+      assert.equal(await p.locator("#task-question").textContent(), question);
+      assert.ok((await p.locator("#task-refs").innerText()).includes(ref.path));
+      const title = "Verify the stopped worker guard";
+      await p.locator("#task-title").fill(title);
+      assert.equal(seen.filter(([method]) => method === "POST").length, 4);
+      assert.deepEqual(
+        await p.evaluate(async () => await (await fetch("/api/board")).json()),
+        before,
+      );
+      await button("Create task").click();
+      const evidence = p.locator(".investigation");
+      await evidence.filter({ hasText: question }).waitFor();
+      const board = await p.evaluate(
+        async () => await (await fetch("/api/board")).json(),
+      );
+      assert.equal(board.length, before.length + 1);
+      const task = board.find((t) => t.title === title);
+      assert.equal(task.project, "Relay");
+      assert.equal(task.stage, "Ready");
+      assert.equal(task.worker, "strata");
+      assert.equal(task.edit, false);
+      assert.equal(new URL(p.url()).hash, "#task/" + task.id + "/activity");
+      assert.equal(await button("Assign").count(), 0);
+      assert.equal(seen.filter(([method]) => method === "POST").length, 5);
+      for (const width of [320, 390, 1280]) await viewport(width);
+      await evidence.locator(".citation").filter({ hasText: ref.path }).click();
+      await p.locator(".file-bar").filter({ hasText: "Read only" }).waitFor();
+      const lines = snap.files
+        .find((f) => f.path === ref.path)
+        .text.split("\n");
+      const excerpt = lines.slice(ref.first - 1, ref.last).join("\n");
+      const rendered = await p.locator(".code-view").textContent();
+      // Empty code rows use a space to keep their line height.
+      assert.ok(rendered.replace(/^ +$/gm, "").includes(excerpt));
+      console.log(
+        "Cancel, original question, pinned excerpt and manual worker start controls passed",
       );
     } else assert.equal(await sourceLink.count(), 0);
 

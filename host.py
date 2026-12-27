@@ -164,10 +164,21 @@ def import_transcript(project, title, raw):
         return t
 
 
-def new(c, project, title, parent=0):
-    if project not in PROJECTS or not 1 <= len(title.strip()) <= 240:
+def new(c, project, title, parent=0, *, investigation=None):
+    pinned = project == "Relay" and (bool(parent) or investigation is not None)
+    if (project not in PROJECTS and not pinned) or not 1 <= len(title.strip()) <= 240:
         raise ValueError("Choose a project and a short task title.")
-    files, worker, model = PROJECTS[project], "strata", STRATA
+    files, worker, model = PROJECTS.get(project), "strata", STRATA
+    if investigation:
+        info, files, key = investigation
+        previous = c.execute(
+            "SELECT task,data FROM investigations WHERE request_key=?", (key,)
+        ).fetchone()
+        if previous:
+            saved = task(c, previous["task"])
+            if saved["title"] != title.strip() or json.loads(previous["data"]) != info:
+                raise ValueError("This answer already has a task. Check the board.")
+            return saved
     if parent:
         source = task(c, parent)
         if source["stage"] == "Working" or source["project"] != project:
@@ -201,7 +212,17 @@ def new(c, project, title, parent=0):
         "base": base,
         "commit": "",
     }
+    if investigation:
+        c.execute(
+            "INSERT INTO investigations(task,request_key,data) VALUES(?,?,?)",
+            (tid, key, dump(info)),
+        )
     if parent:
+        if pinned:
+            c.execute(
+                "INSERT INTO investigations(task,data) SELECT ?,data FROM investigations WHERE task=?",
+                (tid, parent),
+            )
         record["brief"] = source["brief"]
         c.execute(
             "INSERT INTO events(task,kind,text,at) SELECT ?,kind,text,at FROM events WHERE task=? ORDER BY seq",
@@ -230,6 +251,9 @@ def init(seed=False, recover=True):
         )
         c.execute(
             "CREATE TABLE IF NOT EXISTS git_reviews(run INTEGER PRIMARY KEY, result TEXT NOT NULL)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
         )
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(c, "Sundial", "Fix clock overflow on narrow screens")
@@ -276,6 +300,20 @@ def change(data):
     for key in ("confirm", "edit", "repair"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
+    if op == "from-source":
+        if (
+            set(data) != {"op", "query", "refs", "text", "key"}
+            or not isinstance(data.get("key"), str)
+            or not re.fullmatch(
+                "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", data["key"]
+            )
+        ):
+            raise ValueError("Invalid source task. Reopen the answer.")
+        info, files = source_ask.handoff(SOURCE, data["query"], data["refs"], engine)
+        with transaction(True) as c:
+            return new(
+                c, "Relay", data["text"], investigation=(info, files, data["key"])
+            )
     with transaction(True) as c:
         if op == "add":
             return new(c, data["project"], data["text"])
@@ -439,15 +477,32 @@ def packet(c, t):
             pool[r["seq"]] = dict(r)
     history = [pool[i] for i in sorted(pool)]
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
+    pinned = t["project"] == "Relay"
+    source = {}
+    if pinned:
+        info = investigation(c, t["id"])
+        focus = info.get("focus")
+        source = {
+            "focus": f"{focus['path']}:{focus['line']}" if focus else "",
+            "question": info["question"],
+            "revision": info["revision"],
+            "snapshots": snapshots(t, files, set()),
+        }
     readonly = git_project.READ_ONLY.get(t["project"], {})
     return files, {
+        **source,
         "task": t,
         "files": list(files) + list(readonly),
-        "readonly": list(readonly),
+        "readonly": list(files if pinned else readonly),
         "events": history,
         "skills": skills,
         "memory": memories,
     }
+
+
+def investigation(c, tid):
+    data = c.execute("SELECT data FROM investigations WHERE task=?", (tid,)).fetchone()
+    return json.loads(data[0]) if data else None
 
 
 def snapshots(t, files, opened):
@@ -457,7 +512,7 @@ def snapshots(t, files, opened):
             "path": name,
             "text": text,
             "opened": name in opened,
-            "writable": name not in readonly,
+            "writable": t["project"] != "Relay" and name not in readonly,
         }
         for name, text in {**files, **readonly}.items()
     ]
@@ -571,6 +626,14 @@ def work(tid, run_id, opened=None):
                             + t["base"][:9],
                         )
                         break
+                    if t["project"] == "Relay":
+                        apply(
+                            c,
+                            t,
+                            "passed",
+                            text="Read-only review of saved excerpts. No edits or tests ran.",
+                        )
+                        return
                     ok, report = check(t["project"], files, t["edit"])
                     apply(c, t, "passed" if ok else "failed", text=report)
                     if ok:
@@ -671,6 +734,9 @@ def read(path, before=2**63 - 1):
             return {
                 "task": t,
                 "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
+                "investigation": investigation(c, tid)
+                if t["project"] == "Relay"
+                else None,
                 "readonly": params["readonly"],
                 "events": events,
                 "more": more,

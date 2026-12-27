@@ -25,6 +25,9 @@ struct Input {
     skills: Vec<str> = []
     files: Vec<str> = []
     snapshots: Vec<Snapshot> = []
+    question: str = ""
+    focus: str = ""
+    revision: str = ""
     readonly: Vec<str> = []
     memory: Vec<str> = []
 }
@@ -96,6 +99,11 @@ fn act(input: Input) -> Decision {
     let op = input.op
     let text = input.text.trim()
     let running = job.stage == "Working"
+    if job.project=="Relay" {
+        if op=="assign" || op=="memory" || (op=="start" && (job.worker!="strata" || input.edit || input.repair)) {
+            return invalid("Source reviews are read-only and use local Strata.")
+        }
+    }
     if op == "note" || op == "checkpoint" || op == "guide" {
         if text.is_empty() || text.len() > 3000 { return invalid("Write a note under 3,000 bytes.") }
         if op == "checkpoint" { job.brief = text.clone() }

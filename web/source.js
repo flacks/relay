@@ -162,6 +162,7 @@ function show({ revision, files, routes, history: commits }) {
     else if (a) drawer(false);
   };
   document.addEventListener("keydown", (e) => {
+    if ($("#task-dialog")?.open) return;
     if (e.key === "Escape") drawer(false);
     if (
       e.key === "/" &&
@@ -208,6 +209,84 @@ function show({ revision, files, routes, history: commits }) {
     if (a?.hash === location.hash) open();
     else if (a) drawer(false);
   };
+  function offerTask(data, citations) {
+    // Keep the task tied to this answer even if the draft or selected line changes.
+    answer.append($("#task-template").content.cloneNode(true));
+    const dialog = $("#task-dialog"),
+      title = $("#task-title"),
+      create = $("#task-create"),
+      cancel = $("#task-cancel"),
+      error = $("#task-error"),
+      launch = $("#create-task");
+    const refs = [...citations.keys()];
+    let key;
+    title.value = data.question
+      .replace(/\s+/g, " ")
+      .slice(0, title.maxLength)
+      .replace(/[\uD800-\uDBFF]$/, "");
+    $("#task-revision").textContent = data.revision.slice(0, 9);
+    $("#task-question").textContent = data.question;
+    if (data.path)
+      $("#task-refs").append(
+        node("code", "Selected · " + data.path + ":" + data.line),
+      );
+    for (const range of new Set(citations.values()))
+      $("#task-refs").append(node("code", range));
+    // A narrow screen hides the source drawer. The modal must outlive a resize.
+    launch.onclick = () => {
+      document.body.append(dialog);
+      dialog.showModal();
+    };
+    dialog.onclose = () => {
+      if (!dialog.open) dialog.remove();
+    };
+    cancel.onclick = () => dialog.close();
+    dialog.oncancel = (e) => {
+      if (create.disabled) e.preventDefault();
+    };
+    $("#task-form").onsubmit = async (e) => {
+      e.preventDefault();
+      if (create.disabled) return;
+      const text = title.value.trim().replace(/\s+/g, " ");
+      if (!text) {
+        error.textContent = "Enter a task title.";
+        title.focus();
+        return;
+      }
+      error.textContent = "";
+      create.disabled = cancel.disabled = title.disabled = true;
+      try {
+        key ??= crypto.randomUUID();
+        const res = await fetch("/api/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Relay": "1" },
+          body: JSON.stringify({
+            op: "from-source",
+            text,
+            query: data,
+            refs,
+            key,
+          }),
+        });
+        const result = await res.json();
+        if (!res.ok && result.error) {
+          error.textContent = result.error;
+          return;
+        }
+        if (!res.ok || !Number.isSafeInteger(result.id) || result.id < 1)
+          throw Error();
+        dialog.close();
+        launch.textContent = "Open task";
+        launch.onclick = () =>
+          location.assign("/#task/" + result.id + "/activity");
+        launch.onclick();
+      } catch {
+        error.textContent = "Couldn’t confirm task creation. Retry to check.";
+      } finally {
+        create.disabled = cancel.disabled = title.disabled = false;
+      }
+    };
+  }
   form.onsubmit = async (e) => {
     e.preventDefault();
     const text = question.value.trim();
@@ -249,6 +328,7 @@ function show({ revision, files, routes, history: commits }) {
         revision.slice(0, 9);
       answer.append(node("strong", text));
       question.oninput();
+      const citations = new Map();
       for (const p of result.points) {
         const block = node("section");
         const statement = node("p");
@@ -270,6 +350,7 @@ function show({ revision, files, routes, history: commits }) {
             goto(ref.path, ref.first) + "-" + ref.last,
             "citation",
           );
+          citations.set(id, a.textContent);
           a.title = "Inspect the cited source";
           block.append(a);
         }
@@ -278,6 +359,7 @@ function show({ revision, files, routes, history: commits }) {
       answer.append(
         node("small", "Check the cited lines before relying on the answer."),
       );
+      if (citations.size) offerTask(data, citations);
     } catch {
       status.textContent =
         "Couldn’t load this answer. Check the connection and retry.";

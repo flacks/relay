@@ -60,7 +60,7 @@ For a systemd service, pass the absolute bundle path with `LoadCredential=relay-
 ./relay source history
 ```
 
-Opening the viewer downloads the selected files into that tab. Treat anyone with access to the loopback service as a reader. Search and line selection run in the browser. The CLI uses the same bundle. The snapshot stays separate from task creation, worker context, lessons and delivery.
+Opening the viewer downloads the selected files into that tab. Treat anyone with access to the loopback service as a reader. Search and line selection run in the browser. The CLI uses the same bundle. Browsing leaves the task board, model context and shared memory alone.
 
 
 ### Ask about this code
@@ -69,7 +69,15 @@ Open **Source map → Ask**. Enter a question such as “How does Relay prevent 
 
 Blood ranks source lines by terms in the question and uses the walkthrough anchors as hints. For the leading matches it also looks for up to two directly called functions defined in the same Blood or Python file. This text search can miss imports and indirect calls. Relay sends the question and up to eight matching excerpts to local Strata for one response. Each excerpt is at most 20 lines and 1,750 bytes. With no matches it skips inference. Without live Strata the lab shows a simulation. Requests to a different snapshot are rejected.
 
-Select a citation to highlight the exact excerpt supplied. Relay checks that every point names a valid excerpt. The model can still misinterpret the code or miss a relevant file. Each question stands alone. The host neither saves Q&A to the board nor sends it to cloud models, memory or Matrix. This route has no worker tools, checkout access or edit actions.
+Select a citation to highlight the exact excerpt supplied. Relay checks that every point names a valid excerpt. The model can still misinterpret the code or miss a relevant file. Each question stands alone. Asking does not create a task or send anything to cloud models, memory or Matrix.
+
+### Turn an answer into a review
+
+Choose **Create task…** beneath a cited answer. Check the title, original question and cited ranges. **Cancel** keeps the draft on this page. **Create task** opens a Ready card under Relay. The server reconstructs the excerpts from its pinned revision. It never accepts source text from the browser. Repeating a request after a connection error returns the existing task.
+
+The card keeps the question, any selected line and the cited excerpts. The earlier model answer stays out of the worker prompt. Select a citation to read the saved code with its original line numbers. **Open in source map** is available while the same revision is active. Saved excerpts remain readable after an upgrade, including in forks.
+
+Check **Context** and choose **Start worker** when ready. These reviews run on local Strata with read-only access to the saved excerpts. They have no checkout, cloud assignment, memory lookup or edit mode. The prompt includes direction, recent notes, approved skills and the ranges that fit within 20,000 bytes. Omitted ranges are listed. The report goes to Review for your decision. No tests run on the source project.
 
 ## Review an actual Git change
 

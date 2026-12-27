@@ -17,6 +17,7 @@ fn evidence(e: Event) -> str {
 // The full event log stays on disk and citations keep it inspectable.
 fn context(input: Input) -> str {
     let task = input.task
+    if task.project=="Relay" {return source_review(input)}
     let mode = if task.edit { "Edits enabled. You may replace a unique exact string in per file." } else { "Read only. Never edit." }
     let prompt = r#"Complete the task on the project using the available tools. Reply only with ONE JSON object per turn.
 {"action":"read","path":"file"}

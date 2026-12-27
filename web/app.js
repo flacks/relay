@@ -10,6 +10,7 @@ const esc = (v) =>
   );
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
+  Relay: "M8 6l-6 6 6 6m8-12 6 6-6 6M14 4l-4 16",
   Parcel: "M3 7l9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5",
   folder: "M3 5h7l2 3h9v11H3z",
   Folio: "M5 3h11v14H5zM9 20h10V7M8 7h5m-5 4h5",
@@ -113,12 +114,12 @@ function nav() {
         "Source map <b>↗</b></a>"
       : "") +
     "<h3>Projects</h3>" +
-    cfg.projects
+    [...new Set([...cfg.projects, ...tasks.map((t) => t.project)])]
       .map((p) => btn("project", project(p), p === filter ? "selected" : "", p))
       .join("");
   $("header h1").textContent = filter || mode;
   $("#filter").hidden = mode === "Learning";
-  $("#add").hidden = mode === "Learning";
+  $("#add").hidden = mode === "Learning" || filter === "Relay";
 }
 function visible() {
   const query = $("#search").value.toLowerCase();
@@ -192,6 +193,29 @@ function learning() {
       : "<p>After a review, propose a rule from the task. Enabled rules are included in future work for the same project.</p>") +
     "</article>";
 }
+function investigation(t) {
+  const info = item.investigation;
+  if (!info) return "";
+  const files = Object.keys(item.files).sort();
+  const focus = info.focus;
+  const reference = (r) => {
+    const i = files.indexOf(r.name);
+    return focus?.path === r.path &&
+      focus.line >= r.first &&
+      focus.line <= r.last
+      ? String(i) + "-" + (focus.line - r.first + 1)
+      : String(i);
+  };
+  const title = info.question.replace(/\s+/g, " ") === t.title;
+  return `<section class="investigation">
+    <div class="source-head"><strong>${title ? "Cited code" : "Source question"}</strong>
+    <code title="${esc(info.revision)}">${shortID(info.revision)}</code></div>
+    ${title ? "" : `<p>${esc(info.question)}</p>`}
+    ${focus ? `<small>Selected line · ${esc(focus.path)}:${focus.line}</small>` : ""}
+    <div class="sources">${info.ranges.map((r) => btn("file", ico("file") + `<span>${esc(r.path)}:${r.first}${r.first === r.last ? "" : "–" + r.last}</span>`, "citation", reference(r))).join("")}</div>
+    <small>Read only · ${info.revision === cfg.source ? "Saved with this task" : "Earlier snapshot · saved lines preserved"}</small>
+  </section>`;
+}
 function activity(t) {
   const rows = item.events;
   const latest = (kind) => rows.findLast((e) => e.kind === kind);
@@ -210,7 +234,7 @@ function activity(t) {
     list: "Listed files",
     history: "Git history",
     edit: "Edited",
-    checks: "Checks passed",
+    checks: item.investigation ? "Read-only review" : "Checks passed",
     testing: "Git worktree",
     repair: "Repair attempt",
     blocked: "Needs you",
@@ -238,7 +262,7 @@ function activity(t) {
     top = `<div class="outcome">
    <div class="line"><h3>${ico("bolt")} Worker report</h3><time>${age(report)}</time></div>
    <div class="prose">${code(report.text)}</div>
-   ${item.review ? resultCard(item.review) : `<div class="checked">${ico("done")}<div><strong>Checks passed</strong><div>${esc(checks.text)}</div></div></div>`}
+   ${item.review ? resultCard(item.review) : `<div class="checked">${ico("done")}<div><strong>${item.investigation ? "Review complete" : "Checks passed"}</strong><div>${esc(checks.text)}</div></div></div>`}
    ${review ? `<div class="proposed">${ico("learn")}<div><strong>Suggested skill</strong><div>${code(review.text)}</div></div>${btn("learning", "Review →")}</div>` : ""}</div>`;
   }
   if (!finished && item.review && t.stage !== "Ready")
@@ -274,6 +298,7 @@ function activity(t) {
     : "";
   return (
     top +
+    investigation(t) +
     '<div class="history"><h3>Timeline</h3>' +
     find +
     '</div><div class="timeline">' +
@@ -460,12 +485,14 @@ function fileRows() {
     const results = [];
     if (q) {
       const lines = item.files[path].split("\n");
+      const first =
+        item.investigation?.ranges.find((r) => r.name === path)?.first ?? 1;
       for (let i = 0; i < lines.length && results.length < 6; i++)
         if (lines[i].toLowerCase().includes(q)) {
           results.push(
             btn(
               "file",
-              `<span>${i + 1}</span><code>${markMatch(lines[i], q)}</code>`,
+              `<span>${first + i}</span><code>${markMatch(lines[i], q)}</code>`,
               "hit",
               index + "-" + (i + 1),
             ),
@@ -512,14 +539,20 @@ function filesPanel(t) {
   if (state.file) {
     const path = state.file,
       lines = item.files[path].split("\n");
-    if (!lines.at(-1)) lines.pop();
-    return `<div class="file-bar">${btn("tree", ico("back") + "Files")}<strong>${esc(path)}</strong><small>${item.readonly.includes(path) ? "Read only" : "Task copy"}</small></div><pre class="code-view">${lines.map((line, i) => `<span data-line="${i + 1}" class="${i + 1 === state.line ? "focus-line" : ""}">${markMatch(line, state.query.trim().toLowerCase()) || " "}</span>`).join("\n")}</pre>`;
+    const range = item.investigation?.ranges.find((r) => r.name === path);
+    const first = range?.first ?? 1;
+    const source =
+      range && cfg.source === item.investigation.revision
+        ? `<a class="open-source" href="/source.html#${cfg.source}/file/${encodeURIComponent(range.path)}/${first}-${range.last}" target="_blank" rel="noopener">Open in source map ↗</a>`
+        : "";
+    if (!range && !lines.at(-1)) lines.pop();
+    return `<div class="file-bar">${btn("tree", ico("back") + "Files")}<strong>${esc(path)}</strong><small>${item.readonly.includes(path) ? "Read only" : "Task copy"}</small></div>${source}<pre class="code-view">${lines.map((line, i) => `<span data-line="${i + first}" class="${i + 1 === state.line ? "focus-line" : ""}">${markMatch(line, state.query.trim().toLowerCase()) || " "}</span>`).join("\n")}</pre>`;
   }
   if (state.history) {
     return `<div class="file-bar">${btn("tree", ico("back") + "Files")}<strong>Git history</strong></div>
     <p>Latest commits on this task’s revision.</p><div class="git-list">${state.history.map((row) => `<details data-seq="git-${row.oid}"><summary><code>${shortID(row.oid)}</code> ${esc(row.title)}</summary><pre>${esc(row.oid + "\n\n" + row.paths.join("\n"))}</pre></details>`).join("")}</div>`;
   }
-  return `<div class="file-bar"><input type="search" id="code-search" aria-label="Find a file or code" placeholder="Find a file or code…" maxlength="100" value="${esc(state.query)}">${btn("commits", ico("commit") + "History")}</div>
+  return `<div class="file-bar"><input type="search" id="code-search" aria-label="Find a file or code" placeholder="Find a file or code…" maxlength="100" value="${esc(state.query)}">${t.base ? btn("commits", ico("commit") + "History") : ""}</div>
     <div id="file-rows">${fileRows()}</div>`;
 }
 function showFiles() {
@@ -537,7 +570,7 @@ document.addEventListener("input", (e) => {
 });
 
 function panel(t) {
-  if (tab === "Files" && t.base) return filesPanel(t);
+  if (tab === "Files" && (t.base || item.investigation)) return filesPanel(t);
   if (tab === "Changes") return changes(t);
   if (tab === "Activity") return activity(t);
   if (tab === "Files")
@@ -560,7 +593,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div><h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>Recent work, older matches and enabled skills. Full history stays in Activity.</p><pre>${esc(item.context)}</pre>`;
+    return `${item.investigation ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "Local Strata receives the saved question and excerpts, your direction and enabled skills." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -582,7 +615,7 @@ function detail() {
   }
   const footer = {
     Ready: () =>
-      btn("assign", "Assign") +
+      (item.investigation ? "" : btn("assign", "Assign")) +
       btn("start", ico("bolt") + "Start worker", "primary"),
     Review: () =>
       btn("revise", "Request changes") +
@@ -666,6 +699,7 @@ async function refresh(id, soft = false, linked = "") {
   const [board, settings] = await Promise.all([api("board"), api("settings")]);
   if (tick !== seq) return;
   tasks = board;
+  const sourceChanged = cfg.source !== settings.source;
   cfg = settings;
   if (linked) {
     const target = tasks.find((t) => t.id === id);
@@ -694,6 +728,7 @@ async function refresh(id, soft = false, linked = "") {
     if (tick !== seq) return;
     if (
       soft &&
+      !sourceChanged &&
       next?.task.id === current()?.id &&
       next?.task.rev === current()?.rev &&
       next?.events.at(-1)?.seq === item?.events.at(-1)?.seq &&
@@ -754,7 +789,9 @@ function form(op) {
     start: [
       "Start worker",
       "Start",
-      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
+      item?.investigation
+        ? `<p>${esc(t.model)} · ${where(t)}</p><p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
+        : `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
     ],
     accept: [
       "Accept review",
@@ -883,6 +920,7 @@ document.addEventListener("click", async (e) => {
     } else if (action === "file") {
       const state = browseState(t),
         [index, line] = id.split("-").map(Number);
+      if (button.classList.contains("citation")) state.query = "";
       state.file = Object.keys(item.files).sort()[index];
       state.line = line;
       state.history = null;

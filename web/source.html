@@ -66,8 +66,8 @@
               </button>
             </div>
             <small
-              >Local on Racecar · Up to 8 excerpts. Relay keeps this Q&amp;A in
-              this tab only.</small
+              >Local on Racecar · Up to 8 excerpts. Questions stay in this tab
+              unless you create a task.</small
             >
           </form>
           <p id="ask-status" role="status"></p>
@@ -96,5 +96,43 @@
         <pre id="source" tabindex="0" aria-label="Source code"></pre>
       </main>
     </div>
+    <template id="task-template">
+      <button type="button" id="create-task" aria-haspopup="dialog">
+        Create task…
+      </button>
+      <dialog id="task-dialog" aria-labelledby="task-heading">
+        <form id="task-form">
+          <h2 id="task-heading">Create a Relay task</h2>
+          <small>Ready · Local Strata · Read only</small>
+          <label>
+            Task title
+            <textarea
+              rows="2"
+              id="task-title"
+              maxlength="240"
+              autocomplete="off"
+              required
+              autofocus
+            ></textarea>
+          </label>
+          <div class="task-preview">
+            <small>Source question · <span id="task-revision"></span></small>
+            <p id="task-question"></p>
+            <div id="task-refs"></div>
+          </div>
+          <small>
+            Only the question and cited code go with the task. The answer stays
+            here. You choose when to start the worker.
+          </small>
+          <p id="task-error" role="alert"></p>
+          <div class="buttons">
+            <button type="button" id="task-cancel">Cancel</button>
+            <button type="submit" class="primary" id="task-create">
+              Create task
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </template>
   </body>
 </html>

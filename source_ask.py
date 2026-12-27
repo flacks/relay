@@ -1,4 +1,4 @@
-"""Single-turn questions over a pinned snapshot. No database or agent tools."""
+"""Rank pinned excerpts for single-turn questions and explicit task handoffs."""
 
 import json
 import os
@@ -45,7 +45,7 @@ def excerpts(source, query, engine):
                 raise ValueError("Select a shorter source line with surrounding code.")
             continue
         refs.append(dict(ref, first=first, last=last))
-        blocks.append(f"Excerpt {len(refs)} | {path} | lines {first}-{last}\n{body}")
+        blocks.append(body)
     return refs, blocks
 
 
@@ -80,7 +80,7 @@ def points(raw, count):
     return value["points"]
 
 
-def investigate(source, query, engine, complete):
+def validate(source, query):
     if (
         not source
         or not isinstance(query, dict)
@@ -95,6 +95,40 @@ def investigate(source, query, engine, complete):
         or len(question.encode()) > 1000
     ):
         raise ValueError("Use a short source question, up to 1,000 bytes.")
+    return question.strip()
+
+
+def handoff(source, query, refs, engine):
+    """Rebuild the excerpts from the pin, never from browser-supplied code."""
+    question = validate(source, query)
+    if (
+        not isinstance(refs, list)
+        or not 1 <= len(refs) <= 8
+        or any(type(i) is not int or i < 1 for i in refs)
+        or len(set(refs)) != len(refs)
+    ):
+        raise ValueError("Choose the cited lines in this answer.")
+    matches, blocks = excerpts(source, query, engine)
+    if max(refs) > len(matches):
+        raise ValueError("These citations no longer match. Ask again.")
+    selected, files = [], {}
+    for i in refs:
+        ref = matches[i - 1]
+        label = f"{ref['path']}:{ref['first']}-{ref['last']}"
+        files[label] = blocks[i - 1]
+        selected.append(dict(ref, name=label))
+    return {
+        "question": question,
+        "revision": source["revision"],
+        "ranges": selected,
+        "focus": {"path": query["path"], "line": query["line"]}
+        if "path" in query
+        else None,
+    }, files
+
+
+def investigate(source, query, engine, complete):
+    question = validate(source, query)
     if not SLOT.acquire(blocking=False):
         raise ValueError("Another source question is running. Try again shortly.")
     try:
@@ -108,7 +142,13 @@ def investigate(source, query, engine, complete):
                 {"text": "Simulated answer. No inference was requested.", "refs": [1]}
             ]
             return result
-        prompt = "\n\n".join(blocks) + "\n\nQuestion: " + question.strip()
+        sections = [
+            f"Excerpt {i} | {r['path']} | lines {r['first']}-{r['last']}\n{body}"
+            for i, (r, body) in enumerate(zip(refs, blocks), 1)
+        ]
+        if "path" in query:
+            sections.append(f"Selected line: {query['path']}:{query['line']}")
+        prompt = "\n\n".join(sections) + "\n\nQuestion: " + question
         try:
             raw = complete(
                 "strata",

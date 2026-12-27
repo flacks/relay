@@ -1,7 +1,8 @@
-"""Question handling must stay separate from all task work and delivery."""
+"""Only an explicit handoff can turn a source question into a task."""
 
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -131,3 +132,117 @@ class Investigation(unittest.TestCase):
             "floor_char_boundary",
         ]:
             self.assertIn(snippet, prompt)
+
+
+class SourceTask(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for p in (
+            patch.object(host, "DB", Path(tmp.name) / "lab.db"),
+            patch.object(host, "SOURCE", SOURCE),
+            patch.object(host, "completion", side_effect=AssertionError),
+            patch.object(host.threading, "Thread", side_effect=AssertionError),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        host.init()
+        self.data = {
+            "op": "from-source",
+            "key": "f3413700-4305-4da8-b64a-29b27234b962",
+            "query": REQ,
+            "text": "Verify the cost",
+            "refs": [1],
+        }
+
+    def test_frozen_evidence_and_retry(self):
+        card = host.change(self.data)
+        tid = card["id"]
+        self.assertEqual(
+            (card["project"], card["stage"], card["worker"]),
+            ("Relay", "Ready", "strata"),
+        )
+        self.assertEqual(host.change(self.data), card)
+        with self.assertRaises(ValueError):
+            host.change(dict(self.data, text="Changed request"))
+        self.assertEqual(len(host.read("/api/board")), 1)
+        original = host.read(f"/api/task/{tid}")
+        self.assertEqual(original["investigation"]["question"], REQ["question"])
+        self.assertEqual(original["investigation"]["revision"], SOURCE["revision"])
+        self.assertEqual(original["readonly"], list(original["files"]))
+        self.assertEqual(len(original["readonly"]), 1)
+        self.assertIn("400", original["context"])
+        self.assertIn(REQ["question"], original["context"])
+        self.assertNotIn("NEVER SEND", json.dumps(original))
+        self.assertEqual(original["previews"], [])
+        self.assertEqual([e["kind"] for e in original["events"]], ["created"])
+        with patch.object(host, "SOURCE", None):
+            host.init()
+            clone = host.change({"op": "fork", "id": tid, "rev": 0, "text": "Recheck"})
+            self.assertEqual(host.read(f"/api/task/{tid}"), original)
+            copy = host.read(f"/api/task/{clone['id']}")
+            for k in ("readonly", "files", "investigation"):
+                self.assertEqual(copy[k], original[k])
+            self.assertIn(
+                "400", host.inspect_task(["read", str(tid), original["readonly"][0]])
+            )
+
+    def test_focus_survives_handoff(self):
+        query = dict(REQ, question="Explain this line", path="rules.blood", line=3)
+        card = host.change(dict(self.data, query=query))
+        detail = host.read(f"/api/task/{card['id']}")
+        self.assertEqual(
+            detail["investigation"]["focus"], {"path": "rules.blood", "line": 3}
+        )
+        self.assertIn("Selected line: rules.blood:3", detail["context"])
+
+    def test_refuse_bad_handoffs(self):
+        for args in [
+            {"refs": v} for v in ([], [0], [1, 1], [True], [2], ["1"], None)
+        ] + [
+            {"query": dict(REQ, revision="f" * 40)},
+            {"query": dict(REQ, question=" ")},
+            {"query": dict(REQ, path="unknown", line=1)},
+            {"files": {"fake": "contents"}},
+            {"edit": True},
+            {"worker": "subq"},
+            {"key": ""},
+            {"text": "   "},
+        ]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                host.change(dict(self.data, **args))
+        with self.assertRaises(ValueError):
+            host.change({"op": "add", "project": "Relay", "text": "No evidence"})
+        self.assertEqual(host.read("/api/board"), [])
+
+    def test_local_readonly_review(self):
+        card = host.change(self.data)
+        tid = card["id"]
+        for bad in [
+            {"op": "assign", "worker": "openai", "model": host.MODELS["openai"][0]},
+            {"op": "start", "edit": True},
+            {"op": "start", "repair": True},
+            {"op": "memory"},
+        ]:
+            with self.assertRaises(ValueError):
+                host.change(dict(bad, id=tid, rev=0))
+        with host.transaction(True) as c:
+            host.apply(c, card, "start")
+            run = host.last_start(c, tid)
+        answer = json.dumps({"action": "finish", "summary": "The cost is 400."})
+        with (
+            patch.object(host, "SOURCE", None),
+            patch.object(host, "completion", return_value=answer) as model,
+        ):
+            host.work(tid, run)
+            model.assert_called_once()
+            worker, request = model.call_args.args
+            self.assertEqual(worker, "strata")
+            prompt = request["messages"][0]["content"]
+            self.assertIn(REQ["question"], prompt)
+            self.assertIn("400", prompt)
+            self.assertNotIn("NEVER SEND", prompt)
+            self.assertNotIn('"action":"replace"', prompt)
+        report = host.read(f"/api/task/{tid}")
+        self.assertEqual(report["task"]["stage"], "Review")
+        self.assertIn("read-only", report["events"][-1]["text"].lower())

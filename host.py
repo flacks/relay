@@ -486,7 +486,14 @@ def packet(c, t):
             "focus": f"{focus['path']}:{focus['line']}" if focus else "",
             "question": info["question"],
             "revision": info["revision"],
-            "snapshots": snapshots(t, files, set()),
+            "snapshots": [
+                {
+                    "path": r["name"],
+                    "writable": False,
+                    "text": source_ask.numbered(files[r["name"]], r["first"]),
+                }
+                for r in info["ranges"]
+            ],
         }
     readonly = git_project.READ_ONLY.get(t["project"], {})
     return files, {

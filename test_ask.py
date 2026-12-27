@@ -42,9 +42,8 @@ class Investigation(unittest.TestCase):
         self.complete = mock.start()
 
     def test_local_only(self):
-        self.complete.return_value = json.dumps(
-            {"points": [{"text": "It returns 400.", "refs": [1]}]}
-        )
+        self.complete.return_value = '[1] It returns 400. The ellipsis is "…".'
+
         result = host.ask_source(REQ)
         self.assertEqual(result["revision"], SOURCE["revision"])
         self.assertEqual(result["points"][0]["refs"], [1])
@@ -53,7 +52,7 @@ class Investigation(unittest.TestCase):
         self.complete.assert_called_once()
         worker, request = self.complete.call_args.args
         self.assertEqual((worker, request["model"]), ("strata", host.STRATA))
-        self.assertIn("400", json.dumps(request))
+        self.assertIn("3 |     400", request["messages"][-1]["content"])
         self.assertNotIn("NEVER SEND", json.dumps(request))
         self.assertNotIn("tools", request)
 
@@ -74,12 +73,26 @@ class Investigation(unittest.TestCase):
         self.complete.assert_not_called()
 
     def test_unsupported_citations(self):
-        for refs in [[], [False], [0], [-1], [2], ["1"], [1, 1]]:
-            self.complete.return_value = json.dumps(
-                {"points": [{"text": "Claim", "refs": refs}]}
-            )
+        for refs in ["", "false", "0", "-1", "2", '"1"', "1,1", "1,", "1]\n[2"]:
+            self.complete.return_value = f"[{refs}] Claim"
             with self.assertRaisesRegex(ValueError, "citation"):
                 host.ask_source(REQ)
+
+    def test_quoted_text_and_distinct_references(self):
+        text = 'The escape "…" needs three bytes | keep this part.'
+        raw = f"[1, 3] {text}\n[2] Another claim."
+        self.assertEqual(
+            source_ask.points(raw, 3),
+            [{"refs": [1, 3], "text": text}, {"refs": [2], "text": "Another claim."}],
+        )
+        for invalid in (
+            "[1] Valid\nuncited",
+            "[1] " + "a" * 651,
+            "[1,2,3,4] Too many",
+            "[1] Same\n" * 5,
+        ):
+            with self.assertRaises(ValueError):
+                source_ask.points(invalid, 4)
 
     def test_bad_output_does_not_leak(self):
         for bad in ["private error", '{"action":"replace","path":"foo"}', None]:
@@ -95,7 +108,7 @@ class Investigation(unittest.TestCase):
         with source_ask.SLOT, self.assertRaisesRegex(ValueError, "running"):
             host.ask_source(REQ)
         self.complete.assert_not_called()
-        self.complete.return_value = '{"points":[]}'
+        self.complete.return_value = "NO_EVIDENCE"
         self.assertEqual(host.ask_source(REQ)["points"], [])
 
     def test_simulation_and_long_focus(self):
@@ -115,7 +128,7 @@ class Investigation(unittest.TestCase):
     )
     def test_skills_limit_has_definition(self):
         snapshot = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
-        self.complete.return_value = '{"points":[]}'
+        self.complete.return_value = "NO_EVIDENCE"
         with patch.object(host, "SOURCE", snapshot):
             result = host.ask_source(
                 {
@@ -171,7 +184,8 @@ class SourceTask(unittest.TestCase):
         self.assertEqual(original["investigation"]["revision"], SOURCE["revision"])
         self.assertEqual(original["readonly"], list(original["files"]))
         self.assertEqual(len(original["readonly"]), 1)
-        self.assertIn("400", original["context"])
+        self.assertIn("3 |     400", original["context"])
+        self.assertNotIn("3 | ", next(iter(original["files"].values())))
         self.assertIn(REQ["question"], original["context"])
         self.assertNotIn("NEVER SEND", json.dumps(original))
         self.assertEqual(original["previews"], [])

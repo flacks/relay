@@ -144,6 +144,26 @@ function visible() {
         .includes(query),
   );
 }
+const ratingLabel = (rating) =>
+  rating === "helpful" ? "Helpful" : "Not useful";
+function feedbackHistory() {
+  const rows = cfg.guideFeedback;
+  if (!rows?.length) return "";
+  return `<details id="guide-feedback" class="guide"${$("#guide-feedback")?.open ? " open" : ""}>
+    <summary><strong>Skill feedback</strong><small>Recent ratings · ${rows.length}</small></summary>
+    ${rows
+      .map(
+        (
+          r,
+        ) => `<a class="feedback-item" href="#task/${Number(r.task)}/context" target="_blank" rel="noopener">
+      <span><strong>${ratingLabel(r.rating)}</strong> · ${r.accepted ? "Accepted" : "Pending review"}</span>
+      <small>${esc(r.id)} · ${guideLines(r)}</small>
+      <span>${esc(r.project)} · #${esc(r.task)} ${esc(r.title)} ↗</span>
+    </a>`,
+      )
+      .join("")}
+  </details>`;
+}
 function list() {
   if (mode === "Learning") {
     const hint =
@@ -152,7 +172,8 @@ function list() {
         ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
         : "";
     $("#list").innerHTML =
-      hint +
+      feedbackHistory() +
+        hint +
         cfg.skills
           .map((s) =>
             btn(
@@ -411,6 +432,7 @@ function activity(t) {
    <div class="line"><h3>${ico("bolt")} Worker report</h3><time>${age(report)}</time></div>
    <div class="prose">${code(report.text)}</div>
    ${item.review ? resultCard(item.review) : `<div class="checked">${ico("done")}<div><strong>${item.investigation ? "Review complete" : "Checks passed"}</strong><div>${esc(checks.text)}</div></div></div>`}
+   ${item.guides?.some((g) => canRate(t, g)) ? btn("tab", "Rate skill excerpts", "rate-skills", "Context") : ""}
    ${review ? `<div class="proposed">${ico("learn")}<div><strong>${review.recurring ? "Recurring suggestion" : "Suggested skill"}</strong><div>${code(suggestion.text)}</div></div>${btn("learning", "Review →", "", esc(review.id))}</div>` : ""}</div>`;
   }
   if (!finished && item.review && t.stage !== "Ready")
@@ -923,26 +945,42 @@ function findReviews(t, button) {
   search();
 }
 
+function guideLines(row) {
+  return row.line === row.end
+    ? "Line " + esc(row.line)
+    : `Lines ${esc(row.line)}–${esc(row.end)}`;
+}
+const canRate = (t, row) =>
+  ["Review", "Done"].includes(t.stage) && typeof row.rating === "string";
+function ratingButtons(row) {
+  return `<div class="guide-rating" role="group" aria-label="Rate ${esc(row.id)}">
+    ${["helpful", "not-useful"]
+      .map((value) => {
+        const active = row.rating === value;
+        return `<button data-do="rate-guide" data-id="${esc(row.version)}" data-rating="${value}" aria-pressed="${active}">${active ? ico("check") : ""}${ratingLabel(value)}</button>`;
+      })
+      .join("")}
+  </div>`;
+}
 function guideCard(row, action) {
+  const rating = action === "rate-guide";
   const candidate = action === "include-guide";
   const note = candidate
     ? row.reasons.join(" · ")
     : action === "sending"
       ? "Sending this excerpt"
       : "Included in this task";
-  const lines =
-    row.line === row.end ? "Line " + row.line : `Lines ${row.line}–${row.end}`;
   const location =
-    esc(row.path) + " · " + esc(lines) + " · " + shortID(row.revision);
+    esc(row.path) + " · " + guideLines(row) + " · " + shortID(row.revision);
   const source = cfg.library
     ? `<a href="/library/#guide/${esc(row.revision)}/${esc(row.id)}/${esc(row.line)}-${esc(row.end)}" target="_blank" rel="noopener" title="Open passage in the skill library">${location} ↗</a>`
     : location;
-  return `<details class="guide${candidate ? "" : " saved"}" data-seq="guide-${esc(row.version)}" data-skill="${esc(row.id)}" data-line="${esc(row.line)}">
+  return `<details${rating ? " open" : ""} class="guide${candidate ? "" : " saved"}" data-seq="guide-${esc(row.version)}" data-skill="${esc(row.id)}" data-line="${esc(row.line)}">
     <summary><strong>${esc(row.id)}</strong><small>${esc(note)}</small></summary>
     <div class="review-quote">${esc(row.text)}</div>
     <div class="review-tools">
       <small>${source}</small>
-      ${action && action !== "sending" ? btn(action, candidate ? "Include excerpt" : "Remove excerpt", "", esc(row.version)) : ""}
+      ${rating ? ratingButtons(row) : action && action !== "sending" ? btn(action, candidate ? "Include excerpt" : "Remove excerpt", "", esc(row.version)) : ""}
     </div>
   </details>`;
 }
@@ -952,13 +990,17 @@ function skillPanel(t, sending = false) {
   const find = ready && cfg.library && slotsUsed() < 2;
   if (!find && !saved.length) return "";
   const action = sending ? "sending" : ready && "remove-guide";
-  const cards = saved.map((g) => guideCard(g, action)).join("");
+  const cards = saved
+    .map((g) => guideCard(g, !sending && canRate(t, g) ? "rate-guide" : action))
+    .join("");
   if (sending)
     return `<section class="task-guides"><h3>Skill excerpts</h3>${cards}</section>`;
   return `<section class="task-guides">
     <div class="history prior-head"><h3>Skill excerpts</h3>
       ${cfg.library ? '<a class="open-source" href="/library/" target="_blank" rel="noopener">Library ↗</a>' : ""}
-    </div>${cards}
+    </div>
+    ${saved.some((g) => canRate(t, g)) ? `<small>Private to this project. Ratings affect suggestions after approval. Select again to clear.</small>` : ""}
+    ${cards}
     ${
       find
         ? `<div id="guide-picker">
@@ -1175,6 +1217,7 @@ async function refresh(id, soft = false, linked = "") {
       next?.task.id === current()?.id &&
       next?.task.rev === current()?.rev &&
       next?.events.at(-1)?.seq === item?.events.at(-1)?.seq &&
+      JSON.stringify(next?.guides) === JSON.stringify(item?.guides) &&
       next?.context === item?.context
     ) {
       list();
@@ -1193,7 +1236,7 @@ async function refresh(id, soft = false, linked = "") {
   list();
   detail();
   bookmark();
-  restoreEvents(opened);
+  if (soft) restoreEvents(opened);
   if (scroll) $("#detail article").scrollTop = scroll;
   if (focus && $(focus)) {
     $(focus).focus();
@@ -1635,6 +1678,30 @@ document.addEventListener("click", async (e) => {
       document.body.classList.add("reading");
       detail();
       bookmark();
+      if (button.classList.contains("rate-skills"))
+        $(".task-guides")?.scrollIntoView();
+    } else if (action === "rate-guide") {
+      const row = item.guides.find((g) => g.version === id);
+      if (!row || !canRate(t, row)) return;
+      const value = button.dataset.rating;
+      const controls = button
+        .closest(".guide-rating")
+        .querySelectorAll("button");
+      for (const b of controls) b.disabled = true;
+      try {
+        await api("action", {
+          op: action,
+          id: t.id,
+          rev: t.rev,
+          skill: row.id,
+          version: row.version,
+          previous: row.rating,
+          rating: value === row.rating ? "" : value,
+        });
+      } finally {
+        for (const b of controls) b.disabled = false;
+        if (button.isConnected) await refresh(t.id, true);
+      }
     } else if (action === "find-reviews") {
       findReviews(t, button);
     } else if (action === "include-guide" || action === "remove-guide") {

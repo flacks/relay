@@ -466,6 +466,7 @@ def init(seed=False, recover=True):
         )
         project_plan.init(c)
         reviews.init(c)
+        guides.init(c)
         learning.init(c, engine)
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(
@@ -499,6 +500,8 @@ def apply(c, t, op, **kw):
     tid = t["id"]
     c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
     seq = event(c, tid, d["kind"], d["text"])
+    if op == "revise":
+        c.execute("DELETE FROM guide_feedback WHERE task=?", (tid,))
     if d["kind"] == "accepted":
         c.execute(
             "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
@@ -530,6 +533,11 @@ def find_guides(tid, rev, query=""):
             raise ValueError("Task changed. Refresh before choosing a skill.")
         if reviews.slots(c, tid) >= 2:
             return []
+        ratings = (
+            guides.counts(c, t["project"])
+            if isinstance(query, str) and not query.strip()
+            else []
+        )
         selected = {r["id"] for r in guides.attached(c, tid)}
         plan = project_plan.snapshot(c, tid)
         paths = list(
@@ -538,7 +546,14 @@ def find_guides(tid, rev, query=""):
             )
         )
     return guides.find(
-        LIBRARY, t, paths, plan["title"] if plan else "", selected, query, engine
+        LIBRARY,
+        t,
+        paths,
+        plan["title"] if plan else "",
+        selected,
+        query,
+        engine,
+        ratings,
     )
 
 
@@ -697,6 +712,9 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
+        if op == "rate-guide":
+            guides.rate(c, t, data)
+            return t
         if op in ("include-guide", "remove-guide"):
             guides.change(c, t, LIBRARY, data)
             return apply(c, t, op)["task"]
@@ -1115,6 +1133,18 @@ def cli(args):
             "action": args[3],
             "text": args[4] if len(args) == 5 else "",
         }
+    if op == "rate-guide":
+        if len(args) != 7:
+            raise ValueError("Use ID REV SKILL VERSION PREVIOUS RATING.")
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "skill": args[3],
+            "version": args[4],
+            "previous": "" if args[5] == "none" else args[5],
+            "rating": "" if args[6] == "clear" else args[6],
+        }
     if op in ("include-guide", "remove-guide"):
         if len(args) != 6:
             raise ValueError("Use ID REV SKILL LINE VERSION from a guide preview.")
@@ -1395,6 +1425,7 @@ def read(path, before=2**63 - 1):
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": learning.skills(c),
+                "guideFeedback": guides.recent(c),
                 "library": {
                     "revision": LIBRARY.revision,
                     "count": len(LIBRARY.catalog["skills"]),
@@ -1413,7 +1444,7 @@ def read(path, before=2**63 - 1):
             return {
                 "task": t,
                 "scope": git_project.scope_info(t, files),
-                "guides": guides.attached(c, tid),
+                "guides": guides.for_display(c, t),
                 "references": reviews.attached(c, tid)
                 if git_project.is_code(t)
                 else None,
@@ -1579,6 +1610,9 @@ class Browser(BaseHTTPRequestHandler):
                 elif path == "/api/cli" and len(data) in (1, 2) and data[0] == "skills":
                     with transaction() as c:
                         result = learning.skills(c, data[1] if len(data) == 2 else None)
+                elif path == "/api/cli" and data == ["feedback"]:
+                    with transaction() as c:
+                        result = guides.recent(c)
                 elif path == "/api/cli" and data == ["projects"]:
                     result = registered_projects()
                 elif path == "/api/cli" and data == ["scopes"]:

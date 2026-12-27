@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await page.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,#guide-picker,#guide-results,details.guide,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,#guide-picker,#guide-results,#guide-feedback,.feedback-item,details.guide,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -330,6 +330,28 @@ const assert = require("node:assert/strict");
       .locator(".row")
       .filter({ hasText: "Fix the 25-minute focus timer" })
       .click();
+    const excerpt = 'details.guide.saved[data-skill="testing/clock"]';
+    const rating = (page, value, selected) =>
+      page.locator(
+        `${excerpt} [data-rating="${value}"][aria-pressed="${selected}"]`,
+      );
+    await button("Rate skill excerpts").click();
+    await viewport(320);
+    const promptBeforeRating = await p.locator("article > pre").textContent();
+    await rating(p, "helpful", false).click();
+    await rating(p, "helpful", true).waitFor();
+    await p.reload();
+    await rating(p, "helpful", true).waitFor();
+    assert.equal(
+      await p.locator("article > pre").textContent(),
+      promptBeforeRating,
+    );
+    const [pending] = await p.evaluate(
+      async () => (await (await fetch("/api/settings")).json()).guideFeedback,
+    );
+    assert.equal(pending.accepted, false);
+    assert.equal(pending.rating, "helpful");
+    await button("Activity").click();
     await button("View changes →").click();
     await p.locator(".patch").waitFor();
     assert.match(p.url(), /#task\/\d+\/changes$/);
@@ -376,6 +398,38 @@ const assert = require("node:assert/strict");
     await button("Follow up").click();
     assert.ok((await p.locator("#fields").innerText()).includes(reviewed));
     await button("Cancel").click();
+    await p.locator('[data-do="view"][data-id="Learning"]').click();
+    const feedback = p.locator("#guide-feedback .feedback-item");
+    await p.locator("#guide-feedback summary").click();
+    await feedback.filter({ hasText: "Accepted" }).waitFor();
+    assert.match(await feedback.innerText(), /Helpful/);
+    await viewport(320);
+    assert.equal(
+      await feedback.getAttribute("href"),
+      `#task/${reviewId}/context`,
+    );
+    const [rated] = await Promise.all([
+      p.waitForEvent("popup"),
+      feedback.click(),
+    ]);
+    rated.setDefaultTimeout(3800);
+    rated.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await rating(rated, "helpful", true).waitFor();
+      await viewport(320, 844, rated);
+      await rating(rated, "not-useful", false).click();
+      await rating(rated, "not-useful", true).waitFor();
+      assert.ok(await rating(rated, "helpful", false).isVisible());
+      await rating(rated, "not-useful", true).click();
+      await rating(rated, "not-useful", false).waitFor();
+      await rated.reload();
+      await rating(rated, "not-useful", false).waitFor();
+      assert.ok(await rating(rated, "helpful", false).isVisible());
+    } finally {
+      await rated.close();
+    }
+    console.log("Pending, accepted and cleared excerpt feedback passed");
+    await viewport(1280);
     await p.locator('[data-do="view"][data-id="Board"]').click();
     await p.locator(".row").filter({ hasText: "Fix clock overflow" }).click();
     await viewport(390);

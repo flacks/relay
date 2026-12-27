@@ -61,6 +61,14 @@ with tempfile.TemporaryDirectory() as tmp:
     cadence = host.change(
         {"op": "add", "project": "Cadence", "text": "Fix the 25-minute focus timer"}
     )
+    (excerpt,) = host.find_guides(cadence["id"], cadence["rev"], "testing/clock")
+    action(
+        cadence,
+        "include-guide",
+        skill=excerpt["id"],
+        version=excerpt["version"],
+        line=excerpt["line"],
+    )
     replay(cadence["id"])
     if os.environ.get("RELAY_BUILD_TOOLS"):
         import test_navigation
@@ -86,6 +94,10 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         test = ["node", host.ROOT / "browser_test.cjs", str(server.server_port)]
         subprocess.run(test, check=True, timeout=60)
+
+        assert not host.read("/api/settings")["guideFeedback"]
+        (attached,) = view(cadence)["guides"]
+        assert attached["text"] == excerpt["text"] and not attached["rating"]
 
         # The first browser run accepted the original Cadence review.
         repeat = host.change(

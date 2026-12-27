@@ -120,3 +120,34 @@ test "incidental words in lessons and review titles do not select a specialty" {
     let other=GuideMeta{name:["exact","index","code","review"],description:[],distinct:["exact"]}
     assert select_guide(signals,other,false).tier==0
 }
+
+// Counts come from accepted tasks in the same project, for the same skill
+// and exact excerpt. Feedback can break a tie, never create a match.
+@derive(std.Json)
+struct GuideRatings { helpful: u64, missed: u64 }
+@derive(std.Json)
+struct GuideVotes { rows: Vec<GuideRatings> }
+@derive(std.Json)
+struct GuidePreference { order: u64, reason: str }
+
+test "feedback is a bounded tie break requiring a majority" {
+    let ranks=guide_preferences(GuideVotes{rows:[
+        GuideRatings{helpful:1,missed:0},
+        GuideRatings{helpful:99,missed:1},
+        GuideRatings{helpful:1,missed:1},
+        GuideRatings{helpful:0,missed:1}
+    ]})
+    assert ranks[0].order==ranks[1].order && ranks[1].order>ranks[2].order
+    assert ranks[2].order==1 && ranks[3].order<1
+    assert ranks[2].reason.contains("1 helpful") && ranks[2].reason.contains("1 not useful")
+}
+
+fn guide_preferences(input: GuideVotes) -> Vec<GuidePreference> {
+    let result=Vec.new<GuidePreference>()
+    for pair in input.rows {
+        let order:u64=if pair.helpful>pair.missed {2}else if pair.helpful<pair.missed {0}else{1}
+        let reason="This project · ${pair.helpful} helpful, ${pair.missed} not useful"
+        result.push(GuidePreference{order,reason})
+    }
+    result
+}

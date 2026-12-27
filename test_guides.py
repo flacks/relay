@@ -38,6 +38,21 @@ def attach(card, row, op="include-guide", **kw):
     )
 
 
+def rate(card, row, rating, previous=""):
+    return action(
+        card,
+        "rate-guide",
+        skill=row["id"],
+        version=row["version"],
+        previous=previous,
+        rating=rating,
+    )
+
+
+def feedback():
+    return host.read("/api/settings")["guideFeedback"]
+
+
 class Guides(unittest.TestCase):
     new = fixtures.Retrieval.new
     finish = fixtures.Retrieval.finish
@@ -133,6 +148,86 @@ class Guides(unittest.TestCase):
         with self.assertRaises(ValueError):
             link(combined, third)
 
+    def test_feedback_is_private_per_excerpt_and_follows_acceptance(self):
+        card = self.new(TITLE)
+        clock = find(card)[0]
+        one = attach(card, clock)
+        other = find(one, "testing/other")[0]
+        review, _ = self.finish(attach(one, other), "Independent checks.")
+        before = view(review)
+        self.assertEqual(rate(review, clock, "helpful"), review)
+        rate(review, other, "not-useful")
+        host.init()
+        after = view(review)
+        for field in ("context", "events", "previews", "review", "task"):
+            self.assertEqual(after[field], before[field])
+        self.assertEqual(
+            {g["id"]: g["rating"] for g in after["guides"]},
+            {clock["id"]: "helpful", other["id"]: "not-useful"},
+        )
+        pending = feedback()
+        self.assertEqual(len(pending), 2)
+        for row in pending:
+            self.assertIs(row["accepted"], False)
+            self.assertNotIn("text", row)
+        done = action(review, "accept")
+        approved = feedback()
+        self.assertEqual(len(approved), 2)
+        for row in approved:
+            self.assertIs(row["accepted"], True)
+        rate(done, other, "", previous="not-useful")
+        (remaining,) = feedback()
+        self.assertEqual(remaining["task"], done["id"])
+        self.assertEqual(remaining["project"], done["project"])
+        self.assertEqual(remaining["title"], TITLE)
+        self.assertEqual(remaining["rating"], "helpful")
+        for field in ("id", "line", "end"):
+            self.assertEqual(remaining[field], clock[field])
+        self.assertIs(remaining["accepted"], True)
+        rate(done, clock, "", previous="helpful")
+        self.assertEqual(feedback(), [])
+        self.assertEqual([g["rating"] for g in view(done)["guides"]], ["", ""])
+
+    def test_rating_requires_the_current_review_excerpt_and_previous_choice(self):
+        card = self.new(TITLE)
+        hit = find(card)[0]
+        ready = attach(card, hit)
+        with self.assertRaises(ValueError):
+            rate(ready, hit, "helpful")
+        review, _ = self.finish(ready, "Checked.")
+        rate(review, hit, "helpful")
+        expected = feedback()
+        for task, row, previous, rating in (
+            (ready, hit, "helpful", ""),
+            (review, dict(hit, version="0" * 64), "helpful", ""),
+            (review, dict(hit, id="testing/other"), "", "not-useful"),
+            (review, hit, "", "not-useful"),
+            (review, hit, "helpful", "arbitrary note"),
+        ):
+            with self.assertRaises(ValueError):
+                rate(task, row, rating, previous)
+            self.assertEqual(feedback(), expected)
+        rate(review, hit, "not-useful", previous="helpful")
+        (updated,) = feedback()
+        self.assertEqual(updated["rating"], "not-useful")
+
+    def test_rework_and_forks_do_not_inherit_ratings(self):
+        card = self.new(TITLE)
+        hit = find(card)[0]
+        review, _ = self.finish(attach(card, hit), "Needs another pass.")
+        rate(review, hit, "not-useful")
+        fork = action(review, "fork", text="Fresh review")
+        self.assertEqual(view(fork)["guides"], [])
+        self.assertEqual([r["task"] for r in feedback()], [review["id"]])
+        revised = action(review, "revise", text="Try again")
+        self.assertEqual(feedback(), [])
+        new_review, prompt = self.finish(revised, "Checked again.")
+        self.assertIn(RULE, prompt)
+        self.assertNotIn("not-useful", prompt)
+        self.assertEqual(view(new_review)["guides"][0]["rating"], "")
+        action(new_review, "accept")
+        self.assertEqual(feedback(), [])
+
     def test_topic_search_matches_safe_paragraphs(self):
         body = (
             "\ufeff\n---\nname: clock\ndescription: Private\n---\n"
@@ -225,3 +320,101 @@ class Guides(unittest.TestCase):
         self.assertTrue(suggest("Verify clock rollover"))
         self.assertTrue(suggest("Verify the clock", "Rollover tests"))
         self.assertTrue(suggest(query="clock"))
+
+    def test_approved_ratings_break_ties_only_for_same_project_and_passage(self):
+        first = "Verify dates using fixed timestamps."
+        second = "Verify dates using relative timestamps."
+        text = first + "\n\n" + second
+        host.LIBRARY = snapshot(body=text)
+        card = self.new(TITLE)
+        chosen = find(card, "clock relative")[0]
+        self.assertEqual(chosen["text"], second)
+        review, _ = self.finish(attach(card, chosen), "Dates checked.")
+        other = self.new(TITLE, "Other")
+        target = self.new(TITLE)
+        original = find(target)
+        self.assertEqual(original[0]["text"], first)
+        rate(review, chosen, "helpful")
+        self.assertEqual(find(target), original)
+        done = action(review, "accept")
+        hit = find(target)[0]
+        self.assertEqual(hit["text"], second)
+        self.assertIn("1 helpful", str(hit["reasons"]))
+        self.assertNotIn("helpful", view(target)["context"])
+        self.assertEqual(find(other)[0]["text"], first)
+        self.assertEqual(find(target, "clock")[0]["text"], first)
+        self.assertEqual(
+            find(self.new("Check fixed dates on the clock"))[0]["text"], first
+        )
+        self.assertEqual(find(self.new("Update the app")), [])
+        host.LIBRARY = snapshot("b", "## Time\n" + text)
+        moved = find(target)[0]
+        self.assertEqual(moved["text"], second)
+        self.assertNotEqual(moved["line"], hit["line"])
+        host.LIBRARY = snapshot("c", text.replace("relative", "real"))
+        self.assertEqual(find(target)[0]["text"], first)
+        host.LIBRARY = snapshot(body=text)
+        request = host.cli(
+            [
+                "rate-guide",
+                str(done["id"]),
+                str(done["rev"]),
+                chosen["id"],
+                chosen["version"],
+                "helpful",
+                "clear",
+            ]
+        )
+        self.assertEqual(host.change(request), done)
+        self.assertEqual(find(target), original)
+        # Negative feedback favors the other equally relevant passage.
+        done = self.accept(attach(target, original[0]), "OK")
+        rate(done, original[0], "not-useful")
+        later = self.new(TITLE)
+        self.assertEqual(find(later)[0]["text"], second)
+        self.assertEqual(find(later, "clock fixed")[0]["text"], first)
+
+    def test_a_helpful_tied_guide_can_rise_above_the_three_result_cutoff(self):
+        host.LIBRARY = library.Library(
+            {
+                "revision": "e" * 40,
+                "files": [
+                    {
+                        "path": f"{category}/clock/SKILL.md",
+                        "text": "# Clock\n" + RULE + "\n",
+                    }
+                    for category in ("alpha", "beta", "delta", "omega")
+                ],
+            }
+        )
+        base = self.new(TITLE)
+        hit = find(base, "omega/clock")[0]
+        done = self.accept(attach(base, hit), "OK")
+        target = self.new(TITLE)
+        self.assertEqual(
+            [row["id"] for row in find(target)],
+            ["alpha/clock", "beta/clock", "delta/clock"],
+        )
+        rate(done, hit, "helpful")
+        self.assertEqual(
+            [row["id"] for row in find(target)],
+            ["omega/clock", "alpha/clock", "beta/clock"],
+        )
+        self.assertEqual(find(target, "clock")[0]["id"], "alpha/clock")
+        self.assertEqual(find(self.new(TITLE, "Other"))[0]["id"], "alpha/clock")
+
+    def test_review_bullets_stay_independent_as_the_library_learns(self):
+        first = "- Check midnight using a fixed time zone."
+        added = "- Check dates before and after leap day."
+        title = "## Lessons from reviews\n\n"
+        host.LIBRARY = snapshot(body=title + first)
+        card = self.new(TITLE)
+        approved = find(card)[0]
+        done = self.accept(attach(card, approved), "Reviewed.")
+        rate(done, approved, "helpful")
+        host.LIBRARY = snapshot("b", title + added + "\n" + first)
+        newer = self.new("Review clock")
+        self.assertEqual(find(newer)[0]["text"], first)
+        self.assertEqual(find(newer, "clock leap")[0]["text"], added)
+        self.assertEqual(find(self.new("Clock leap day"))[0]["text"], added)
+        self.assertNotIn(first, view(newer)["context"])

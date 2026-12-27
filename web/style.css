@@ -2292,3 +2292,39 @@ article h2 {
 .guide .review-tools {
   margin-bottom: 10px;
 }
+
+.rate-skills {
+  justify-self: start;
+}
+.guide-rating {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.guide-rating button {
+  margin-left: 0;
+  padding-inline: 9px;
+}
+.guide-rating [aria-pressed="true"] {
+  border-color: var(--orange);
+  color: var(--orange);
+  background: var(--control, #fff5f0);
+}
+.feedback-item {
+  display: grid;
+  gap: 3px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  text-decoration: none;
+  color: var(--ink);
+}
+.feedback-item small {
+  color: var(--soft);
+}
+.feedback-item span:last-child {
+  color: var(--orange);
+}
+.feedback-item:hover span:last-child {
+  text-decoration: underline;
+}

@@ -71,7 +71,9 @@ def passages(body):
         marker = re.match(r"^(?:\x60{3,}|~{3,})", stripped)
         gap = not stripped or heading_line or marker or stripped.startswith(">")
         n = len(line.encode())
-        if first is not None and (gap or size + n > LIMIT):
+        # Each bullet added by the library editor is an independent lesson.
+        lesson = heading == "Lessons from reviews" and line.startswith("- ")
+        if first is not None and (gap or lesson or size + n > LIMIT):
             yield first + 1, i, "\n".join(lines[first:i]), heading
             first = None
             size = 0
@@ -110,7 +112,7 @@ FILLER = frozenset(
 )
 
 
-def _best(body, clues, required=frozenset()):
+def _best(body, clues, required=frozenset(), feedback=None):
     clues = clues - FILLER
 
     def order(entry):
@@ -139,6 +141,7 @@ def _best(body, clues, required=frozenset()):
             not signpost,
             len(body_hits),
             len(terms),
+            feedback[text]["order"] if feedback and text in feedback else 1,
             len(text) >= 60,
         )
 
@@ -208,10 +211,10 @@ def _rank(lib, signals, query, engine):
         required = context - set(match["hits"]) if query else set()
         if required:
             match["reasons"] = ["Topic · " + ", ".join(sorted(context)[:4])]
-        yield skill, match["reasons"], focus, required
+        yield skill, match, focus, required
 
 
-def find(lib, task, paths, milestone, selected, query, engine):
+def find(lib, task, paths, milestone, selected, query, engine, ratings=()):
     if lib is None or task["stage"] != "Ready":
         raise ValueError("Choose a Ready task with a skill library.")
     signals = [
@@ -221,16 +224,33 @@ def find(lib, task, paths, milestone, selected, query, engine):
         ("Milestone", milestone),
     ]
     signals.extend(("File " + path, path) for path in paths)
+    scores = preferences(ratings, engine)
     out = []
-    for skill, reasons, focus, required in _rank(lib, signals, query, engine):
+    cutoff = None
+    for skill, match, focus, required in _rank(lib, signals, query, engine):
         if skill in selected:
             continue
-        entry = _best(lib.docs[skill, "SKILL.md"], focus, required)
-        if entry:
-            out.append({**excerpt(task, lib, skill, entry), "reasons": reasons})
-            if len(out) == (8 if query.strip() else 3):
+        strength = (match["tier"], len(match["hits"]))
+        if cutoff is not None and strength != cutoff:
+            break
+        votes = scores.get(skill, {})
+        entry = _best(lib.docs[skill, "SKILL.md"], focus, required, votes)
+        if not entry:
+            continue
+        item = excerpt(task, lib, skill, entry)
+        vote = votes.get(item["text"])
+        item["reasons"] = match["reasons"] + ([vote["reason"]] if vote else [])
+        # Only break ties among otherwise eligible guides. Explicit searches
+        # keep their original order even when they include a rated passage.
+        out.append((strength, vote["order"] if vote else 1, item))
+        if query.strip() and len(out) == 8:
+            break
+        if not query.strip() and len(out) == 3:
+            if not scores:
                 break
-    return out
+            cutoff = strength
+    out.sort(key=lambda choice: choice[:2], reverse=True)
+    return [row for _, _, row in out[: 8 if query.strip() else 3]]
 
 
 def destinations(lib, lesson, query, engine):
@@ -241,14 +261,16 @@ def destinations(lib, lesson, query, engine):
             [("Review", review["title"]), ("Milestone", review["milestone"])]
         )
     rows = []
-    for skill, reasons, focus, required in _rank(lib, signals, query, engine):
+    for skill, match, focus, required in _rank(lib, signals, query, engine):
         body = lib.docs[skill, "SKILL.md"]
         if required and not _best(body, focus, required):
             continue
         proposal = engine(
             "lesson-draft", rule=lesson["text"], body=body, check_only=True
         )
-        rows.append({"id": skill, "reasons": reasons, "included": proposal["included"]})
+        rows.append(
+            {"id": skill, "reasons": match["reasons"], "included": proposal["included"]}
+        )
         if len(rows) == (8 if query.strip() else 3):
             break
     return {"revision": lib.revision, "rows": rows}
@@ -298,3 +320,85 @@ def change(c, task, lib, data):
             return
         break
     raise ValueError("Skill or task changed. Preview the passage again.")
+
+
+def init(c):
+    # One mutable choice per attachment. Text stays in its existing snapshot.
+    c.execute("""CREATE TABLE IF NOT EXISTS guide_feedback(
+        seq INTEGER PRIMARY KEY, task INTEGER NOT NULL, skill TEXT NOT NULL,
+        rating TEXT NOT NULL CHECK(rating IN ('helpful','not-useful')),
+        UNIQUE(task,skill), FOREIGN KEY(task,skill) REFERENCES task_guides(task,skill))""")
+
+
+def for_display(c, task):
+    rows = attached(c, task["id"])
+    if rows and task["stage"] in ("Review", "Done"):
+        choices = dict(
+            c.execute(
+                "SELECT skill,rating FROM guide_feedback WHERE task=?", (task["id"],)
+            )
+        )
+        for row in rows:
+            row["rating"] = choices.get(row["id"], "")
+    return rows
+
+
+def rate(c, task, data):
+    if (
+        task["stage"] not in ("Review", "Done")
+        or set(data) != {"op", "id", "rev", "skill", "version", "previous", "rating"}
+        or type(data["id"]) is not int
+        or type(data["rev"]) is not int
+        or data["rating"] not in ("helpful", "not-useful", "")
+    ):
+        raise ValueError("Choose feedback for an excerpt in Review or Done.")
+    saved = next((g for g in for_display(c, task) if g["id"] == data["skill"]), None)
+    if (
+        not saved
+        or saved["version"] != data["version"]
+        or saved["rating"] != data["previous"]
+    ):
+        raise ValueError("The excerpt or your rating changed. Reopen the task.")
+    # A new row puts updated choices first in Learning. No event or prompt changes.
+    if data["rating"]:
+        c.execute(
+            "INSERT OR REPLACE INTO guide_feedback(task,skill,rating) VALUES(?,?,?)",
+            (task["id"], saved["id"], data["rating"]),
+        )
+    else:
+        c.execute(
+            "DELETE FROM guide_feedback WHERE task=? AND skill=?",
+            (task["id"], saved["id"]),
+        )
+
+
+def recent(c):
+    rows = c.execute("""SELECT f.task, f.skill id, f.rating, json_extract(t.data,'$.project') project,
+              json_extract(t.data,'$.title') title, json_extract(t.data,'$.stage')='Done' accepted,
+              json_extract(g.snapshot,'$.line') line, json_extract(g.snapshot,'$.end') end
+        FROM guide_feedback f JOIN tasks t ON t.id=f.task JOIN task_guides g USING(task,skill)
+        ORDER BY f.seq DESC LIMIT 20""")
+    return [{**row, "accepted": bool(row["accepted"])} for row in rows]
+
+
+def counts(c, project):
+    return c.execute(
+        """SELECT f.skill, json_extract(g.snapshot,'$.text') passage,
+              sum(f.rating='helpful') helpful, sum(f.rating='not-useful') missed
+        FROM guide_feedback f JOIN tasks t ON t.id=f.task JOIN task_guides g USING(task,skill)
+        WHERE json_extract(t.data,'$.project')=? AND json_extract(t.data,'$.stage')='Done'
+        GROUP BY f.skill,passage""",
+        (project,),
+    ).fetchall()
+
+
+def preferences(rows, engine):
+    result = {}
+    for batch in batched(rows, 128):
+        scores = engine(
+            "guide-feedback",
+            rows=[{"helpful": r["helpful"], "missed": r["missed"]} for r in batch],
+        )
+        for row, score in zip(batch, scores, strict=True):
+            result.setdefault(row["skill"], {})[row["passage"]] = score
+    return result

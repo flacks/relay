@@ -51,6 +51,26 @@ python3 library_export.py --repo "$repo" --revision "$rev" --output "$snapshot"
 
 The export is capped at 4,096 files, 256 KiB per document and 16 MiB total. Keep it outside build inputs, caches and version control. Set `RELAY_LIBRARY` to the read-only file path available to the board process. Restart the idle board to load the snapshot. A service with home directory isolation can bind just the file from a private directory into its mount namespace. No Git login or write access to your checkout is required. Remove the setting and restart to turn the library off.
 
+## Rate guidance after a run
+
+On a task in Review or Done, open **Context** and mark an included excerpt **Helpful** or **Not useful**. Select the same choice again to clear it. Approval alone never counts as a vote. A pending rating takes effect when you accept the review. Requesting changes clears that run’s ratings. Forks start without excerpts or ratings.
+
+Open **Learning → Skill feedback** for the 20 most recently rated excerpts. Follow a task link to inspect the saved passage or revise your choice. The list shows pending and accepted ratings. The same controls remain on older tasks.
+
+Automatic suggestions use the balance of accepted votes within this project. A helpful majority wins a tie between equally relevant matches. A negative majority moves that passage down. Feedback cannot create a match or override a stronger one. **Find skill** keeps its original search order. Only identical text from the same skill carries feedback forward when a library update moves lines. Each bullet under **Lessons from reviews** is a separate passage.
+
+Ratings stay on the board. They never edit a guide, attach an excerpt, alter the worker prompt or write to shared memory.
+
+```sh
+relay feedback
+relay show ID
+relay rate-guide ID REV SKILL VERSION none helpful
+relay rate-guide ID REV SKILL VERSION helpful not-useful
+relay rate-guide ID REV SKILL VERSION not-useful clear
+```
+
+Use the task revision and the included excerpt’s ID, version and current rating from `relay show`. Use `none` for a first rating. Relay checks the previous choice so a stale tab cannot overwrite a different choice.
+
 ## Turn a project rule into a library edit
 
 Open **Learning** and select a rule. Recurring suggestions come first. Each needs at least two distinct accepted reviews in that project. You can also open a one-off rule with one accepted review. Check the evidence before applying the rule more widely. A pending review, a dismissed rule or a rewrite without supporting reviews cannot start this flow.

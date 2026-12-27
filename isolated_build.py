@@ -51,6 +51,7 @@ RELAY_SOURCES = (
     "docs.blood",
     "domain.blood",
     "engine.blood",
+    "guides.blood",
     "investigation.blood",
     "library.blood",
     "main.blood",

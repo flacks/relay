@@ -28,6 +28,7 @@ struct Input {
     files: Vec<str> = []
     snapshots: Vec<Snapshot> = []
     references: Vec<str> = []
+    guides: Vec<str> = []
     projectBrief: str = ""
     milestone: str = ""
     question: str = ""
@@ -113,6 +114,10 @@ fn act(input: Input) -> Decision {
         if text.is_empty() || text.len() > 3000 { return invalid("Write a note under 3,000 bytes.") }
         if op == "checkpoint" { job.brief = text.clone() }
         return Decision { task: job, kind: op.clone(), text }
+    }
+    if (op=="include-guide" || op=="remove-guide") && job.stage=="Ready" {
+        let verb=if op=="include-guide" {"Included"} else {"Removed"}
+        return Decision{task:job,kind:"reference",text:"$verb skill excerpt"}
     }
     if (op=="include-handoff" || op=="remove-handoff") && job.stage=="Ready" && pinned_code(job) {
         let verb=if op=="include-handoff" {"Included"} else {"Removed"}

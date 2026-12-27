@@ -24,7 +24,7 @@ In the project plan, expand **Project handoff**. Relay assembles a short summary
 
 On a Ready task, **Context → Preview project handoff** ranks the same project’s history against the task, files and milestone. This leaves out the current task and any reviews you already included. Old revisions may describe different code. Relay reads the local board without calling a model or shared memory. Private notes, raw logs and pending reports stay out of the summary. Titles, checkpoints and accepted reports can still contain sensitive details.
 
-Choose **Include handoff** to save the displayed text. It takes one of the two 640-byte slots shared with prior reviews. New activity cannot change the saved copy. If the preview changes before inclusion, reopen it first. To refresh a saved copy, remove it and preview again while the task is Ready. A fork starts without it. The start dialog shows the text that goes to your selected provider.
+Choose **Include handoff** to save the displayed text. It takes one of the two 640-byte slots shared with prior reviews and skill excerpts. New activity cannot change the saved copy. If the preview changes before inclusion, reopen it first. To refresh a saved copy, remove it and preview again while the task is Ready. A fork starts without it. The start dialog shows the text that goes to your selected provider.
 
 ```sh
 ./relay handoff "Example"
@@ -40,7 +40,7 @@ Use the task’s current revision for `REV`. Use the task preview’s `version` 
 
 Open a Ready task in a registered code project and select **Context → Find reviews**. Relay ranks up to eight results from the same project, including closed milestones. The default ordering uses task wording, shared paths and the attached milestone. Search by keyword, file or exact task number such as `#17`. Search runs locally and leaves no saved query.
 
-Read the excerpt and follow **View task** to check its source. Choose **Include** to save a copy with this task. You can attach up to two excerpts of 640 UTF-8 bytes each. An excerpt shows the original source revision, changed paths when present, check totals and part of the worker’s report. **Different revision** means you should verify that the earlier result still applies. An accepted report may describe findings that have since changed.
+Read the excerpt and follow **View task** to check its source. Choose **Include** to save a copy with this task. Each review uses one of two shared context slots and holds up to 640 UTF-8 bytes. An excerpt shows the original source revision, changed paths when present, check totals and part of the worker’s report. **Different revision** means you should verify that the earlier result still applies. An accepted report may describe findings that have since changed.
 
 Only selected excerpts are added to the worker input. Check the preview before starting a cloud worker. A follow-up starts with no selected excerpts. **Remove** takes the excerpt out of future prompts. It cannot recall a previous request or erase information already quoted in a past report. These actions leave shared memory and project skills alone.
 

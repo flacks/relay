@@ -1,0 +1,99 @@
+namespace relay
+
+// Evidence is local. The ranker receives words from metadata, never file bodies.
+@derive(std.Json)
+struct Signal { label: str, words: Vec<str> }
+@derive(std.Json)
+struct GuideMeta {
+    name: Vec<str>
+    description: Vec<str>
+    distinct: Vec<str>
+}
+@derive(std.Json)
+struct GuideSearch { signals: Vec<Signal>, rows: Vec<GuideMeta>, manual: bool = false }
+@derive(std.Json)
+struct GuideMatch { tier: u64 = 0, reasons: Vec<str> = [], hits: Vec<str> = [] }
+
+fn topic(word: str) -> bool {
+    let weak=" a about add an and api app application apps based build can changes check checking cli code common configure create custom default desktop develop development edit editor example file files fix for from frontend go gui has how improve input install into json lib linux local loop main make manage management md mobile module need new nix nixos on or other program project readme ready release review run service setup should software source src support system task test testing the this through to tools update use using verify web when with work workflow working write writing your "
+    word.len()>=2 && !weak.contains(" $word ")
+}
+
+fn select_guide(signals: Vec<Signal>, row: GuideMeta, manual: bool) -> GuideMatch {
+    let out=GuideMatch{}
+    let names=Vec.new<str>()
+    let specific=Vec.new<str>()
+    let distinct=false
+    let direct=false
+    for signal in signals {
+        let found=Vec.new<str>()
+        for term in signal.words {
+            let named=row.name.contains(term)
+            if !named && !row.description.contains(term) {continue}
+            if named && !names.contains(term) {names.push(term.clone())}
+            if topic(term) && !specific.contains(term) {specific.push(term.clone())}
+            if named && row.distinct.contains(term) && topic(term) {distinct=true}
+            if !out.hits.contains(term) {out.hits.push(term.clone())}
+            if (manual || topic(term) || named) && found.len()<4 && !found.contains(term) {found.push(term.clone())}
+        }
+        let phrase=std.text.join(row.name," ")
+        let text=std.text.join(signal.words," ")
+        if !phrase.is_empty() && " $text ".contains(" $phrase ") {direct=true}
+        if !found.is_empty() && out.reasons.len()<3 {
+            out.reasons.push("${signal.label} · ${std.text.join(found,", ")}")
+        }
+    }
+    // Use ordered rules, not a percentage. A name beats a description.
+    if direct && !manual && (row.name.len()>=2 || !specific.is_empty()) {out.tier=5}
+    else if manual {
+        if out.hits.len()==signals[0].words.len() && !out.hits.is_empty() {
+            out.tier=if direct {5}else if names.is_empty(){1}else{3}
+        }
+    } else if !row.name.is_empty() && names.len()==row.name.len() && (names.len()>=2 || !specific.is_empty()) {out.tier=4}
+    else if distinct {out.tier=3}
+    else if names.len()>=2 && (!specific.is_empty() || names.len()+1>=row.name.len()) {out.tier=2}
+    else if specific.len()>=3 || (specific.len()>=2 && !names.is_empty()) {out.tier=1}
+    out
+}
+
+fn guide_matches(input: GuideSearch) -> Vec<GuideMatch> {
+    let out=Vec.new<GuideMatch>()
+    if input.signals.is_empty(){return out}
+    for row in input.rows {out.push(select_guide(input.signals,row,input.manual))}
+    out
+}
+
+test "guide suggestions explain evidence and exclude generic or partial overlap" {
+    let row=GuideMeta{name:["nix","flake"],description:["project","review"],distinct:["flake"]}
+    let search=GuideSearch{signals:[Signal{label:"File",words:["flake","nix"]}],rows:[row.clone()]}
+    let hit=guide_matches(search)[0]
+    assert hit.tier==4 && hit.reasons[0]=="File · flake, nix"
+    let weak=select_guide([Signal{label:"Task",words:["review","project","snowflake"]}],row,false)
+    assert weak.tier==0
+    let direct=select_guide([Signal{label:"Task",words:["nix","flake"]}],row,false)
+    assert direct.tier==5
+}
+
+test "broad platforms do not select unrelated specializations" {
+    let signals: Vec<Signal>=[Signal{label:"Project",words:["nixos"]}, Signal{label:"File",words:["flake","nix"]}]
+    let unrelated=GuideMeta{name:["nix","secrets"],description:["nixos","nix"],distinct:["secrets"]}
+    assert select_guide(signals,unrelated,false).tier==0
+    let go=GuideMeta{name:["go","toolkit"],distinct:["go","toolkit"],description:[]}
+    assert select_guide([Signal{label:"File",words:["main","go"]}],go,false).tier==0
+}
+
+test "two excerpts leave the newest observation intact in a busy task" {
+    let chunk=""
+    for i in 0..1200 {chunk.push("x")}
+    let events=Vec.new<Event>()
+    for i in 0..14 {events.push(Event{kind:"note",text:chunk.clone()})}
+    events[0].kind="guide"
+    events[13].text="LATEST $chunk"
+    let passage=clip(chunk,550)
+    let input=Input{task:Task{title:clip(chunk,940),brief:"$chunk$chunk$chunk"}, events,
+        guides:["One $passage","Two $passage"],skills:[chunk.clone(),chunk.clone(),chunk.clone()],
+        files:[chunk.clone(),"file2"],readonly:["reference","docs"],memory:[chunk.clone(),chunk.clone()]}
+    let prompt=context(input)
+    assert prompt.len()<=20000 && prompt.contains(clip("LATEST $chunk",1000))
+    assert prompt.contains("One $passage") && prompt.contains("Two $passage")
+}

@@ -93,7 +93,19 @@ def accepted(c, project, source_id):
     raise ValueError("Choose an accepted review from this project.")
 
 
+def slots(c, tid):
+    return c.execute(
+        """SELECT (SELECT count(*) FROM task_references WHERE task=?1)
+        + (SELECT count(*) FROM task_handoffs WHERE task=?1)
+        + (SELECT count(*) FROM task_guides WHERE task=?1)""",
+        (tid,),
+    ).fetchone()[0]
+
+
 def init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS task_guides(
+        task INTEGER REFERENCES tasks(id), skill TEXT, snapshot TEXT NOT NULL,
+        PRIMARY KEY(task,skill))""")
     c.execute("""CREATE TABLE IF NOT EXISTS task_handoffs(
         task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
     c.execute(
@@ -145,8 +157,8 @@ def change(c, task, data):
         raise ValueError(
             "Handoff already covers this task or both context slots are full."
         )
-    if len(selected) >= 2 or source in selected:
-        raise ValueError("Choose up to two distinct reviews.")
+    if slots(c, tid) >= 2 or source in selected:
+        raise ValueError("Choose up to two distinct context items.")
     citation = accepted(c, task["project"], source)
     if citation["rev"] != data["sourceRev"]:
         raise ValueError("Review changed. Search again.")

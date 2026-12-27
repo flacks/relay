@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,.library #editor,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,#guide-picker,#guide-results,details.guide,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -193,6 +193,83 @@ const assert = require("node:assert/strict");
       await viewport(w);
     await viewport(390);
     await button("Back").click();
+    {
+      const title = { hasText: "Check clock boundary dates" };
+      await p.locator(".row").filter(title).click();
+      await p.locator(".intro h2").filter(title).waitFor();
+      const matches = p.waitForResponse((r) => r.url().endsWith("/api/guides"));
+      await button("Context").click();
+      const [hit] = await (await matches).json();
+      assert.equal(hit.id, "testing/clock");
+      assert.match(hit.text, /Use a fixed timer\./);
+      const reveal = async (row) => {
+        const summary = row.locator("summary");
+        await summary.waitFor();
+        const text = row.locator(".review-quote");
+        if (!(await text.isVisible())) await summary.click();
+        assert.equal(await text.textContent(), hit.text);
+        await viewport(320);
+      };
+      const first = p.locator("#guide-results details.guide").first();
+      await reveal(first);
+      assert.ok((await first.innerText()).includes(hit.reasons[0]));
+      const source = await first.locator("a").getAttribute("href");
+      const reader = await browser.newPage({
+        viewport: { width: 320, height: 820 },
+      });
+      try {
+        await reader.goto(new URL(source, p.url()).href);
+        const range = reader.locator("#content .match");
+        await range.first().waitFor({ timeout: 3800 });
+        assert.equal(await range.count(), hit.end - hit.line + 1);
+        assert.ok(
+          (await range.allTextContents())
+            .join("\n")
+            .includes("Use a fixed timer."),
+        );
+        await reader.goto(
+          new URL(source.replace(hit.revision, "0".repeat(40)), p.url()).href,
+        );
+        await reader.reload();
+        await reader
+          .locator("#status")
+          .filter({ hasText: "Library changed" })
+          .waitFor({ timeout: 3800 });
+        assert.equal(await reader.locator("#content .match").count(), 0);
+      } finally {
+        await reader.close();
+      }
+      const prompt = p.locator("article > pre");
+      assert.doesNotMatch(await prompt.textContent(), /Use a fixed timer/);
+      await first.locator("[data-do=include-guide]").click();
+      const saved = p.locator("article details.guide.saved");
+      await reveal(saved);
+      assert.ok((await prompt.textContent()).includes(hit.text));
+      await button("Start worker").click();
+      const sending = p.locator("#fields details.guide.saved");
+      await reveal(sending);
+      assert.equal(await sending.locator("button").count(), 0);
+      await button("Cancel").click();
+      await saved.locator("[data-do=remove-guide]").click();
+      await saved.waitFor({ state: "detached" });
+      assert.doesNotMatch(await prompt.textContent(), /Use a fixed timer/);
+      assert.ok(await button("Start worker").isVisible());
+      const query = p.locator('#guide-picker input[type="search"]');
+      await query.fill("writing/notes");
+      await query.press("Enter");
+      await first
+        .filter({ hasText: "writing/notes" })
+        .locator("summary")
+        .click();
+      assert.match(await first.innerText(), /Explain the decision/);
+      assert.doesNotMatch(await prompt.textContent(), /Explain the decision/);
+      await button("Back").click();
+      await viewport(390);
+      console.log(
+        "Local skill match, opt-in, exact start disclosure, removal and search passed",
+      );
+    }
+
     await p
       .locator(".row")
       .filter({ hasText: "Fix the 25-minute focus timer" })
@@ -270,7 +347,10 @@ const assert = require("node:assert/strict");
     await button("Context").click();
     await button("Include matches").click();
     await button("Exclude").waitFor();
-    assert.match(await p.locator("article pre").innerText(), /Selected memory/);
+    assert.match(
+      await p.locator("article > pre").innerText(),
+      /Selected memory/,
+    );
     await button("Assign").click();
     for (const m of catalog.models) {
       await model.selectOption(m.worker + "|" + m.model);
@@ -1092,6 +1172,8 @@ const assert = require("node:assert/strict");
           text: `#${key} Keep <markup> literal\nReport · ${"界".repeat(120)}`,
         }));
         saved.references = [];
+        // This synthetic project uses a separate revision from its original task.
+        await p.route("**/api/guides", (call) => call.fulfill({ json: [] }));
         const searches = [],
           actions = [];
         await p.route("**/api/reviews", (call) => {
@@ -1115,7 +1197,7 @@ const assert = require("node:assert/strict");
         await button("Find reviews").waitFor();
         assert.deepEqual(searches, []);
         await button("Find reviews").click();
-        const quote = p.locator("article .review-quote");
+        const quote = p.locator("article .review-card .review-quote");
         assert.equal(await quote.first().textContent(), rows[0].text);
         assert.deepEqual(searches, [{ id, query: "" }]);
         assert.equal(
@@ -1146,12 +1228,13 @@ const assert = require("node:assert/strict");
           sourceRev: 23,
         });
         assert.equal(
-          await p.locator("article pre").textContent(),
+          await p.locator("article > pre").textContent(),
           rows[0].text,
         );
         await button("Find reviews").click();
         await button("Include").click();
         await p.getByText("Prior reviews · 2/2").waitFor();
+        assert.equal(await p.locator("#guide-picker").count(), 0);
         assert.equal(await button("Find reviews").count(), 0);
         await button("Start worker").click();
         const disclosure = p.locator("#fields .review-preview");
@@ -1205,6 +1288,7 @@ const assert = require("node:assert/strict");
         const rev = saved.task.rev;
         await button("Include handoff").click();
         await button("Remove handoff").waitFor();
+        assert.equal(await p.locator("#guide-picker").count(), 0);
         assert.deepEqual(actions.at(-1), {
           op: "include-handoff",
           id,
@@ -1232,6 +1316,7 @@ const assert = require("node:assert/strict");
         await button("Cancel").click();
         await button("Remove handoff").click();
         await button("Find reviews").waitFor();
+        await p.locator("#guide-picker").waitFor();
         assert.deepEqual(actions.at(-1), {
           op: "remove-handoff",
           id,

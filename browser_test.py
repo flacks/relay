@@ -36,7 +36,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 },
                 {
                     "path": "writing/notes/SKILL.md",
-                    "text": "---\nname: notes\ndescription: Record decisions.\n---\n# Notes\n",
+                    "text": "---\nname: notes\ndescription: Record decisions.\n---\n# Notes\n"
+                    "Explain the decision.\n",
                 },
             ],
         }
@@ -51,6 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         host.apply(c, t, "passed", text="Demo.")
         host.suggest(c, t, "Fit small screens.")
+        host.new(c, "Sundial", "Check clock boundary dates")
         archived = host.new(c, "Fieldnotes", "Archived discussion")
         host.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):

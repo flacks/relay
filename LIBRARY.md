@@ -15,6 +15,27 @@ Commands use the currently loaded snapshot. The browser checks the revision on e
 
 **Learning** manages small, approved rules scoped to individual projects. The library is independent. A library search, document or description is never automatically included in a task, a worker request or shared memory. Anyone with access to this board can read the entire installed snapshot. Only enable it on a private single-operator service.
 
+## Use a skill on one task
+
+Open **Context → Skill excerpts** on a Ready task. Matching runs locally and leaves the task unchanged. Relay compares the title, project, file names, checkpoint and milestone against skill names and descriptions. It shows up to three matches with the words that led to each. Complete names take priority, followed by distinctive name terms and combinations of related terms. Generic wording alone can leave the list empty.
+
+Choose **Find skill** to search for a name or topic. Combine them to narrow the passage. For example, try `clock rollover`. The picker searches guides only. It skips YAML headers, fenced blocks, headings and lines too long for an excerpt. It can match a heading and show the paragraph underneath. Follow the line link to check the source at the displayed Git revision.
+
+1. Expand a suggestion and read the exact passage. Check for private details, especially when using a cloud model.
+2. Choose **Include excerpt** to save those lines on this task. Each skill can supply one passage of up to 560 UTF-8 bytes. Guides, handoffs and prior reviews share two slots. Enabled project rules are separate.
+3. Check **Next model input** or open **Start worker** to review the selection again. Starting sends the selected text to the chosen provider as advisory guidance. No linked references or matching metadata are added.
+4. Choose **Remove excerpt** while the task is Ready to stop including it. The saved snapshot persists through edits to the library and retries of this task. A fork starts without attachments. Reports and activity can still quote earlier work.
+
+The CLI returns the same previews as JSON. Use the task’s current revision and the preview’s `id`, `line` and `version`. For removal use the saved entry in `relay show ID`.
+
+```sh
+relay guides ID REV
+relay guides ID REV "clock rollover"
+relay include-guide ID REV SKILL LINE VERSION
+relay show ID
+relay remove-guide ID REV SKILL LINE VERSION
+```
+
 ## Publish a snapshot to your own board
 
 Keep the skills repository outside the Relay checkout. Commit and review changes there. The exporter reads only regular, non-executable `CATEGORY/NAME/SKILL.md` files and `CATEGORY/NAME/references/**/*.md` from one full commit ID, including direct children of `references/`. Directory names use ASCII letters, numbers, dots, underscores and hyphens and start with a letter or number. Scripts, templates, working changes and Git history stay out of the export. A Markdown file may still contain private information. Check the commit before sharing it with the board.

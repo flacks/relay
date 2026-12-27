@@ -115,7 +115,7 @@ For both projects, a fork keeps the files and Activity history. Give it fresh in
 
 ## Context and learning
 
-See `LIBRARY.md` to browse skills or review Markdown edits in a separate Git checkout.
+On a Ready task, open **Context → Skill excerpts** to preview local matches and include selected lines. See `LIBRARY.md` for search, editing and CLI commands.
 
 Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, recurring suggestions from two or more accepted reviews appear first. Review their sources before enabling a rule. Editing an enabled skill returns it to review. Shared memory and Matrix delivery remain local previews.
 

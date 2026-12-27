@@ -768,6 +768,11 @@ function bindHandoff(panel, project, t) {
     }
   };
 }
+const slotsUsed = () =>
+  (item?.references?.length || 0) +
+  Number(!!item?.handoff) +
+  (item?.guides?.length || 0);
+
 function priorReviews(t, preview = false) {
   const rows = item?.references;
   if (!Array.isArray(rows)) return "";
@@ -792,13 +797,14 @@ function priorReviews(t, preview = false) {
       reviews
     );
   }
-  const find = ready && count < 2;
+  const find = ready && slotsUsed() < 2;
+  if (!find && !count) return "";
   const handoff = saved
     ? `<div class="handoff"><strong>Saved handoff</strong><small>Snapshot · ${ready ? "Remove to refresh" : "Included in this task"}</small>${handoffCard(saved, ready && "remove-handoff", t)}</div>`
     : find
       ? handoffPanel("Preview project handoff")
       : "";
-  return `<div class="history prior-head"><h3>${saved ? "Prior context" : "Prior reviews"} · ${count}${ready ? "/2" : ""}</h3>
+  return `<div class="history prior-head"><h3>${item.guides?.length ? "Context slots" : saved ? "Prior context" : "Prior reviews"} · ${slotsUsed()}${ready ? "/2" : ""}</h3>
     ${find ? btn("find-reviews", ico("search") + "Find reviews", "find") : ""}</div>
     ${handoff}${selected}${find ? '<div id="review-picker" hidden></div>' : ""}`;
 }
@@ -854,6 +860,92 @@ function findReviews(t, button) {
   search();
 }
 
+function guideCard(row, action) {
+  const candidate = action === "include-guide";
+  const note = candidate
+    ? row.reasons.join(" · ")
+    : action === "sending"
+      ? "Sending this excerpt"
+      : "Included in this task";
+  const lines =
+    row.line === row.end ? "Line " + row.line : `Lines ${row.line}–${row.end}`;
+  const location =
+    esc(row.path) + " · " + esc(lines) + " · " + shortID(row.revision);
+  const source = cfg.library
+    ? `<a href="/library/#guide/${esc(row.revision)}/${esc(row.id)}/${esc(row.line)}-${esc(row.end)}" target="_blank" rel="noopener" title="Open passage in the skill library">${location} ↗</a>`
+    : location;
+  return `<details class="guide${candidate ? "" : " saved"}" data-seq="guide-${esc(row.version)}" data-skill="${esc(row.id)}" data-line="${esc(row.line)}">
+    <summary><strong>${esc(row.id)}</strong><small>${esc(note)}</small></summary>
+    <div class="review-quote">${esc(row.text)}</div>
+    <div class="review-tools">
+      <small>${source}</small>
+      ${action && action !== "sending" ? btn(action, candidate ? "Include excerpt" : "Remove excerpt", "", esc(row.version)) : ""}
+    </div>
+  </details>`;
+}
+function skillPanel(t, sending = false) {
+  const ready = !sending && t.stage === "Ready";
+  const saved = item.guides || [];
+  const find = ready && cfg.library && slotsUsed() < 2;
+  if (!find && !saved.length) return "";
+  const action = sending ? "sending" : ready && "remove-guide";
+  const cards = saved.map((g) => guideCard(g, action)).join("");
+  if (sending)
+    return `<section class="task-guides"><h3>Skill excerpts</h3>${cards}</section>`;
+  return `<section class="task-guides">
+    <div class="history prior-head"><h3>Skill excerpts</h3>
+      ${cfg.library ? '<a class="open-source" href="/library/" target="_blank" rel="noopener">Library ↗</a>' : ""}
+    </div>${cards}
+    ${
+      find
+        ? `<div id="guide-picker">
+      <small>Only excerpts you include go to the worker. ${2 - slotsUsed()} of 2 slots free.</small>
+      <form><input type="search" aria-label="Find a skill or topic" placeholder="Skill or topic" maxlength="120" autocomplete="off"><button>Find skill</button></form>
+      <div role="status"></div><div id="guide-results"></div>
+    </div>`
+        : ""
+    }
+  </section>`;
+}
+function bindGuides(t) {
+  const picker = $("#guide-picker");
+  if (!picker) return;
+  const input = picker.querySelector("input");
+  const status = picker.querySelector('[role="status"]');
+  const results = $("#guide-results");
+  let request = 0;
+  async function search() {
+    const tick = ++request,
+      query = input.value.trim();
+    results.replaceChildren();
+    status.textContent = "Matching skills locally…";
+    try {
+      const rows = await api("guides", { id: t.id, rev: t.rev, query });
+      if (tick !== request || !results.isConnected) return;
+      status.textContent = rows.length
+        ? query
+          ? "Matching skills"
+          : "Suggested for this task"
+        : query
+          ? "No matching skills."
+          : "No suggestions. Try a skill name or topic.";
+      results.innerHTML = rows
+        .map((g) => guideCard(g, "include-guide"))
+        .join("");
+    } catch (e) {
+      if (tick === request) status.textContent = e.message;
+    }
+  }
+  picker.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    search();
+  };
+  input.oninput = () => {
+    if (!input.value) search();
+  };
+  search();
+}
+
 function panel(t) {
   if (tab === "Files" && (t.base || item.investigation))
     return codeScope(t.sourceRev) + filesPanel(t);
@@ -879,7 +971,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${planSnapshot(item.plan)}${priorReviews(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -927,6 +1019,7 @@ function detail() {
  <input aria-label="Task note" placeholder="${t.stage === "Working" ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
  <div class="buttons"><small>${t.stage === "Working" ? (item.events.at(-1)?.kind === "testing" ? "Running checks…" : "Call " + t.turn + " / 6") : t.stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>${footer}</div></footer>`;
   bindHandoff($("article details.handoff"), t.project, t);
+  bindGuides(t);
   const note = $("#note input"),
     choice = $("#note select"),
     draft = drafts.get(t.id);
@@ -1300,6 +1393,7 @@ function form(op) {
       (t
         ? `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>`
         : "") +
+        (t ? skillPanel(t, true) : "") +
         (item?.investigation
           ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
           : `${startNote(t)}${priorReviews(t, true)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
@@ -1480,6 +1574,22 @@ document.addEventListener("click", async (e) => {
       bookmark();
     } else if (action === "find-reviews") {
       findReviews(t, button);
+    } else if (action === "include-guide" || action === "remove-guide") {
+      const { skill, line } = button.closest(".guide").dataset;
+      button.disabled = true;
+      try {
+        await api("action", {
+          op: action,
+          id: t.id,
+          rev: t.rev,
+          skill,
+          line: Number(line),
+          version: id,
+        });
+        if (current()?.id === t.id) await refresh(t.id);
+      } finally {
+        button.disabled = false;
+      }
     } else if (
       [
         "include-review",

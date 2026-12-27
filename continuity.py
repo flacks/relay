@@ -162,8 +162,8 @@ def change(c, engine, task, data):
             raise ValueError("Refresh this task before removing its handoff.")
         c.execute("DELETE FROM task_handoffs WHERE task=?", (tid,))
         return
-    if saved or len(reviews.attached(c, tid)) >= 2:
-        raise ValueError("Remove a handoff or prior review first.")
+    if saved or reviews.slots(c, tid) >= 2:
+        raise ValueError("Remove a context item first.")
     packet = preview(c, engine, task["project"], task)
     if not packet["text"] or packet["version"] != data["version"]:
         raise ValueError("Project handoff changed. Preview it again.")

@@ -182,6 +182,7 @@ Respond with ONE JSON object, no fences. Use backticks for quoted code. Escape d
             break
         }
     }
+    prompt.push(selected_guides(input))
     for i in 0..std.num.min(input.skills.len(),3) {
         prompt.push("Approved project skill: ${clip(input.skills[i],1200)}\n")
     }

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import adapters
 import continuity
 import git_project
+import guides
 import learning
 import library
 import project_bundle
@@ -66,7 +67,7 @@ def load_projects(directory):
 
 
 def load_source(path):
-    if path.stat().st_size > 768 * 1024:
+    if path.stat().st_size > 896 * 1024:
         raise ValueError("Oversized snapshot.")
     data = json.loads(path.read_bytes())
     if (
@@ -518,6 +519,29 @@ def apply(c, t, op, **kw):
     return d
 
 
+def find_guides(tid, rev, query=""):
+    if type(tid) is not int or not 0 < tid < 2**63 or type(rev) is not int:
+        raise ValueError("Choose a Ready task.")
+    if LIBRARY_EDITOR:
+        refresh_library()
+    with transaction() as c:
+        t = task(c, tid)
+        if t["rev"] != rev or t["stage"] != "Ready":
+            raise ValueError("Task changed. Refresh before choosing a skill.")
+        if reviews.slots(c, tid) >= 2:
+            return []
+        selected = {r["id"] for r in guides.attached(c, tid)}
+        plan = project_plan.snapshot(c, tid)
+        paths = list(
+            json.loads(
+                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+            )
+        )
+    return guides.find(
+        LIBRARY, t, paths, plan["title"] if plan else "", selected, query, engine
+    )
+
+
 def find_reviews(tid, query=""):
     if (
         type(tid) is not int
@@ -605,6 +629,8 @@ def change(data):
                 investigation=(info, files, data["key"]),
                 assignment=selected,
             )
+    if op == "include-guide" and LIBRARY_EDITOR:
+        refresh_library()
     if op == "assign":
         data = {**data, **adapters.selection(data)}
     if op == "start":
@@ -671,6 +697,9 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
+        if op in ("include-guide", "remove-guide"):
+            guides.change(c, t, LIBRARY, data)
+            return apply(c, t, op)["task"]
         if op in ("include-handoff", "remove-handoff"):
             continuity.change(c, engine, t, data)
             return apply(c, t, op)["task"]
@@ -870,6 +899,7 @@ def packet(c, t):
         "readonly": list(files if pinned else readonly),
         "events": history,
         "skills": skills,
+        "guides": [g["text"] for g in guides.attached(c, t["id"])],
         "memory": memories,
     }
 
@@ -1084,6 +1114,17 @@ def cli(args):
             "rev": int(args[2]),
             "action": args[3],
             "text": args[4] if len(args) == 5 else "",
+        }
+    if op in ("include-guide", "remove-guide"):
+        if len(args) != 6:
+            raise ValueError("Use ID REV SKILL LINE VERSION from a guide preview.")
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "skill": args[3],
+            "line": int(args[4]),
+            "version": args[5],
         }
     if op in ("include-handoff", "remove-handoff"):
         if len(args) != 4:
@@ -1322,6 +1363,7 @@ def read(path, before=2**63 - 1):
             return {
                 "task": t,
                 "scope": git_project.scope_info(t, files),
+                "guides": guides.attached(c, tid),
                 "references": reviews.attached(c, tid)
                 if git_project.is_code(t)
                 else None,
@@ -1416,6 +1458,7 @@ class Browser(BaseHTTPRequestHandler):
                             "/api/library/search",
                             "/api/library/read",
                             "/api/reviews",
+                            "/api/guides",
                             "/api/source/ask",
                         )
                     )
@@ -1435,6 +1478,16 @@ class Browser(BaseHTTPRequestHandler):
                     result = library_request(path, data)
                 elif path == "/api/source/ask":
                     result = ask_source(data)
+                elif path == "/api/guides":
+                    if not isinstance(data, dict) or set(data) != {
+                        "id",
+                        "rev",
+                        "query",
+                    }:
+                        raise ValueError("Choose a task and search its skills.")
+                    result = find_guides(data["id"], data["rev"], data["query"])
+                elif path == "/api/cli" and len(data) in (3, 4) and data[0] == "guides":
+                    result = find_guides(int(data[1]), int(data[2]), *data[3:])
                 elif path == "/api/reviews":
                     if set(data) != {"id", "query"}:
                         raise ValueError("Choose a task to search its project.")

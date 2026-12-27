@@ -129,7 +129,7 @@ function prose(row, line, skill) {
   }
   row.append(line.slice(start));
 }
-function display(text, skill, line) {
+function display(text, skill, line, last = line) {
   const fragment = document.createDocumentFragment();
   const lines = text.split(/\r?\n/);
   const end = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
@@ -174,7 +174,7 @@ function display(text, skill, line) {
       }
       fragment.append(row);
     }
-    if (i + 1 === line) row.classList.add("match");
+    if (i + 1 >= line && i + 1 <= last) row.classList.add("match");
   }
   content.replaceChildren(fragment);
   page.focus();
@@ -182,7 +182,7 @@ function display(text, skill, line) {
   $("#content .match")?.scrollIntoView({ block: "center" });
 }
 
-async function openFile(skill, path, line) {
+async function openFile(skill, path, line, last) {
   if (!valid(skill, path)) return;
   const ticket = ++readId;
   selected = { id: skill.id, path };
@@ -217,7 +217,7 @@ async function openFile(skill, path, line) {
     message.textContent = "";
     original = data.text;
     $("#file-actions").hidden = !editable;
-    display(data.text, skill, line);
+    display(data.text, skill, line, last);
   } catch (e) {
     if (ticket === readId) message.textContent = e.message;
   }
@@ -273,7 +273,20 @@ function updateCatalog(data) {
   search();
 }
 request()
-  .then(updateCatalog)
+  .then((data) => {
+    updateCatalog(data);
+    const link = /^#guide\/([0-9a-f]{40})\/([^/]+\/[^/]+)\/(\d+)-(\d+)$/.exec(
+      location.hash,
+    );
+    if (!link) return;
+    const [, saved, id, first, last] = link;
+    if (saved !== revision || !catalog.has(id)) {
+      $("#status").textContent =
+        "Library changed. See the saved excerpt in the task.";
+      return;
+    }
+    return openFile(catalog.get(id), "SKILL.md", Number(first), Number(last));
+  })
   .catch((e) => {
     $("#status").textContent = e.message;
   });

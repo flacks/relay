@@ -11,6 +11,7 @@ const esc = (v) =>
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
   jump: "M12 4v13m-5-5 5 5 5-5M6 21h12",
+  "Relay code": "M8 7 3 12l5 5m8-10 5 5-5 5M14 3l-4 18",
   "Relay docs": "M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3",
   download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
   Relay: "M8 6l-6 6 6 6m8-12 6 6-6 6M14 4l-4 16",
@@ -223,7 +224,7 @@ function activity(t) {
   const latest = (kind) => rows.findLast((e) => e.kind === kind);
   const lastRun = latest("started")?.seq || 0;
   const report = latest("report"),
-    checks = latest("checks"),
+    checks = rows.findLast((e) => ["checks", "findings"].includes(e.kind)),
     suggestion = latest("suggestion");
   const finished =
     ["Review", "Done"].includes(t.stage) &&
@@ -237,6 +238,7 @@ function activity(t) {
     history: "Git history",
     edit: "Edited",
     checks: item.investigation ? "Read-only review" : "Checks passed",
+    findings: "Read-only findings",
     testing: "Git worktree",
     repair: "Repair attempt",
     blocked: "Needs you",
@@ -469,15 +471,14 @@ function changes(t) {
   const r = item.review;
   const filename = Object.keys(item.files)[0];
   const snapshot = `<p>${btn("tab", "Browse files", "", "Files")}</p>`;
-  const refs = revisions(t, r?.commit);
-  if (!r)
-    return (
-      refs +
-      snapshot +
-      (t.sourceRev
-        ? docsNote(t.sourceRev)
-        : "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>")
-    );
+  const refs = revisions(t, r?.commit) + codeScope(t);
+  if (!r) {
+    if (t.project === "Relay code") return refs + snapshot;
+    const note = t.sourceRev
+      ? sourceNote(t.project, t.sourceRev)
+      : "<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>";
+    return refs + snapshot + note;
+  }
   const files = r.diff
     ? (r.patches || [{ path: filename, diff: r.diff }]).map(gitDiff)
     : [];
@@ -616,7 +617,8 @@ document.addEventListener("input", (e) => {
 });
 
 function panel(t) {
-  if (tab === "Files" && (t.base || item.investigation)) return filesPanel(t);
+  if (tab === "Files" && (t.base || item.investigation))
+    return codeScope(t, t.sourceRev) + filesPanel(t);
   if (tab === "Changes") return changes(t);
   if (tab === "Activity") return activity(t);
   if (tab === "Files")
@@ -639,7 +641,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${item.investigation ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -803,11 +805,24 @@ async function refresh(id, soft = false, linked = "") {
     $(focus).setSelectionRange(pos, pos);
   }
 }
-function docsNote(rev) {
-  return `<p>Source <code>${shortID(rev)}</code> · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
+const codeAccess =
+  "The model sees only this file and task context. The other Blood files stay local. Relay runs the build and checks in isolation.";
+function sourceLabel(rev) {
+  return `Source <code title="${esc(rev)}">${shortID(rev)}</code>`;
+}
+function codeScope(t, rev) {
+  if (t.project !== "Relay code") return "";
+  return `<details class="code-scope" data-seq="code-scope"><summary>${rev ? sourceLabel(rev) + " · " : ""}Edit scope · <code>docs.blood</code></summary><p>${codeAccess}</p></details>`;
+}
+function sourceNote(project, rev) {
+  const scope =
+    project === "Relay code"
+      ? `<code>docs.blood</code> is the only editable file. ${codeAccess}`
+      : "<code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.";
+  return `<p>${sourceLabel(rev)} · ${scope}</p>`;
 }
 function startNote(t) {
-  if (t?.sourceRev) return docsNote(t.sourceRev);
+  if (t?.sourceRev) return sourceNote(t.project, t.sourceRev);
   if (!t?.base) return "";
   const check = ["Folio", "Parcel"].includes(t.project)
     ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with"
@@ -818,11 +833,22 @@ let submit;
 function form(op) {
   const t = current();
   const catalog = cfg.providers;
+  const sources = new Map([
+    ["Relay docs", cfg.docs],
+    ["Relay code", cfg.code],
+  ]);
+  const canRepair =
+    t?.project === "Relay code" ||
+    (["Folio", "Parcel"].includes(t?.project) && t.worker === "strata");
+  const access =
+    t?.project === "Relay code"
+      ? "Task context includes enabled project skills."
+      : "The worker can inspect this snapshot, the context shown in the task and enabled project skills.";
   const forms = {
     add: [
       "New task",
       "Create task",
-      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label><div id="docs-source" hidden>${cfg.docs ? docsNote(cfg.docs) : ""}</div><p class="assignment">Ready · ${esc(Providers.summary(catalog, catalog.default))}. You can change the model before starting.</p>`,
+      `<label>Project<select name="project">${cfg.projects.map((p) => `<option ${p === filter ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label><div id="project-source" aria-live="polite"></div><p class="assignment">Ready · ${esc(Providers.summary(catalog, catalog.default))}. You can change the model before starting.</p>`,
       "Task title",
     ],
     fork: [
@@ -842,7 +868,7 @@ function form(op) {
         : "") +
         (item?.investigation
           ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-          : `<p>The worker can inspect this snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${startNote(t)}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
+          : `${startNote(t)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`),
     ],
     accept: [
       "Accept review",
@@ -867,11 +893,11 @@ function form(op) {
   $("#fields").innerHTML =
     `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
   const repair = $('#fields input[name="repair"]');
-  const revision = cfg.docs;
-  if (op === "add" && revision) {
+  if (op === "add") {
     const select = $('#fields select[name="project"]');
     select.onchange = () => {
-      $("#docs-source").hidden = select.value !== "Relay docs";
+      const rev = sources.get(select.value);
+      $("#project-source").innerHTML = rev ? sourceNote(select.value, rev) : "";
     };
     select.onchange();
   }
@@ -903,7 +929,7 @@ function form(op) {
       id: t?.id,
       rev: t?.rev,
       project: values.project,
-      sourceRev: values.project === "Relay docs" ? revision : undefined,
+      sourceRev: sources.get(values.project),
       text: values.text,
       ...selection?.(),
       edit: !!values.edit,

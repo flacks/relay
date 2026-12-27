@@ -105,6 +105,10 @@ python3 browser_test.py
 
 Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the six-call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
 
+A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** opens just `docs.blood` for the worker. The other package files stay local. Relay builds the CLI and tests Markdown examples in isolation. A read-only task reports existing failures. Edits must pass every check. You can allow one correction within the same six calls, including for cloud workers.
+
+For both projects, a fork keeps the files and Activity history. Give it fresh instructions before starting.
+
 ## Context and learning
 
 Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, review evidence before enabling a suggestion. Editing an enabled skill returns it to review. Shared memory and Matrix delivery remain local previews.

@@ -14,6 +14,10 @@ import parcel
 
 DOCS = "Relay docs"
 DOC_PATHS = ("README.md", "peek/README.md")
+CODE = "Relay code"
+# Only these files are visible to the worker. The compiler separately
+# receives a closed set of local inputs from the same source revision.
+PINNED = {DOCS: DOC_PATHS, CODE: ("docs.blood",)}
 PROJECT = "Cadence"
 FILE = "presets.json"
 CHECK = Path(__file__).with_name("cadence_check.py").resolve()
@@ -56,10 +60,10 @@ def git(repo, *args, message=None):
 
 
 def repository(state, project=PROJECT, source_rev=""):
-    if project == DOCS:
+    if project in PINNED:
         if not re.fullmatch("[0-9a-f]{40}", source_rev):
-            raise ValueError("No pinned documentation revision.")
-        return state / ("docs-" + source_rev)
+            raise ValueError("No pinned source revision.")
+        return state / (("docs-" if project == DOCS else "code-") + source_rev)
     if project not in REGISTERED:
         raise ValueError("Project not registered.")
     return state / project.lower()
@@ -70,16 +74,24 @@ def task_repository(state, task):
 
 
 def writable(project):
-    return DOC_PATHS if project == DOCS else REGISTERED[project].keys()
+    if project in PINNED:
+        return PINNED[project]
+    return REGISTERED[project].keys()
 
 
-def seed(state, project, source_rev="", documents=None):
+def pinned_inputs(project):
+    if project == CODE:
+        return blood.RELAY_SOURCES
+    return PINNED[project]
+
+
+def seed(state, project, source_rev="", snapshot=None):
     """Initialise only under the lab state directory. No discovery or remotes."""
     repo = repository(state, project, source_rev)
-    if project == DOCS:
-        if not documents or set(documents) != set(DOC_PATHS):
-            raise ValueError("Expected both READMEs.")
-        sources = documents
+    if project in PINNED:
+        if not snapshot or set(snapshot) != set(pinned_inputs(project)):
+            raise ValueError("Incomplete source snapshot.")
+        sources = snapshot
     else:
         sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
     if not repo.exists():
@@ -93,8 +105,8 @@ def seed(state, project, source_rev="", documents=None):
             code = [p for p in sources if not p.startswith("docs/")]
             git(tmp, "add", "--", *code)
             subject = (
-                f"Relay documentation from {source_rev}"
-                if project == DOCS
+                f"{project} from {source_rev}"
+                if project in PINNED
                 else f"Initial {project} fixture"
             )
             git(tmp, "commit", "-qm", subject)
@@ -173,6 +185,11 @@ def verify(state, task, files, docs_suite=None):
         if not docs_suite:
             raise ValueError("No Markdown checks configured.")
         return compare(repo, task, files, docs_suite, "Markdown checks")
+    if project == CODE:
+        with BUILD_SLOT:
+            return compare(
+                repo, task, files, blood.relay_tests, "isolated Relay checks"
+            )
     if project in READ_ONLY:
         with BUILD_SLOT:
             return compare(
@@ -181,11 +198,24 @@ def verify(state, task, files, docs_suite=None):
     return compare(repo, task, files, tests, "timer tests")
 
 
+def verify_source_base(repo, base):
+    """Follow-ups may inherit edits, never a new harness or build input."""
+    entries = git(repo, "ls-tree", "-r", base).splitlines()
+    modes = {line.split("\t", 1)[1]: line.split()[0] for line in entries}
+    if modes != {name: "100644" for name in blood.RELAY_SOURCES}:
+        raise ValueError("Unexpected Relay build files.")
+    fixed = [name for name in blood.RELAY_SOURCES if name not in PINNED[CODE]]
+    if git(repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed):
+        raise ValueError("Pinned build inputs changed.")
+
+
 def compare(repo, task, files, suite, suite_name):
     names = sorted(writable(task["project"]))
     base = task["base"]
     if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
+    if task["project"] == CODE:
+        verify_source_base(repo, base)
     with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"
         git(repo, "worktree", "add", "--quiet", "--detach", wt, base)
@@ -209,7 +239,7 @@ def compare(repo, task, files, suite, suite_name):
                 if patch:
                     patches.append({"path": name, "diff": patch})
             diff = "".join(p["diff"] for p in patches)
-            after = suite(wt)
+            after = before if not diff and task["project"] == CODE else suite(wt)
             passed = sum(t["pass"] for t in after)
             ok = passed == len(after)
             report = f"{passed} of {len(after)} {suite_name} passed."

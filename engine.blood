@@ -111,6 +111,9 @@ fn act(input: Input) -> Decision {
         if op == "checkpoint" { job.brief = text.clone() }
         return Decision { task: job, kind: op.clone(), text }
     }
+    if op=="memory" && (job.project=="Relay docs" || job.project=="Relay code") {
+        return invalid("Pinned tasks use project skills and the selected files.")
+    }
     if op == "memory" && job.stage == "Ready" {
         job.recall = !job.recall
         let message=if job.recall {"Include matching project memories"} else {"Exclude project memories"}
@@ -136,7 +139,8 @@ fn act(input: Input) -> Decision {
         job.commit = ""
         job.turn = 1
         job.edit = input.edit
-        job.repair = input.repair && input.edit && (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
+        let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
+        job.repair = input.repair && input.edit && (local_repair || job.project=="Relay code")
         return Decision { kind: "started", text: route(job), task: job, effect: "generate" }
     }
     if op == "stop" && running {
@@ -158,6 +162,10 @@ fn act(input: Input) -> Decision {
             text:"Checks failed. Correct the edit, then finish again. Test output: $text"}
     }
     if op == "failed" && running { return block(job, text) }
+    if op=="findings" && running && !job.edit && job.project=="Relay code" {
+        job.stage = "Review"
+        return Decision { alert: "Review requested", task: job, kind: "findings", text }
+    }
     if op == "passed" && running {
         if !job.base.is_empty() && job.edit {
             if input.oid.len()!=40 {return invalid("No verified Git commit.")}

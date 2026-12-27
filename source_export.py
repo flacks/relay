@@ -24,6 +24,8 @@ BASE_FILES = [
     "contracts.blood",
     "domain.blood",
     "docs.blood",
+    "test_code.py",
+    "test_source_build.py",
     "test_docs.py",
     "engine.blood",
     "git_project.py",

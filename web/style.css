@@ -670,6 +670,15 @@ label {
 label.check {
   display: flex;
   align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+label.check input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--orange);
 }
 label textarea,
 label select {
@@ -1335,6 +1344,13 @@ article h2 {
   background: #ffeff1;
   color: #952830;
   border-color: #eec6cd;
+}
+.code-scope {
+  margin: 6px 0 12px;
+  font-size: 13px;
+}
+.code-scope summary {
+  color: var(--soft);
 }
 .revisions summary,
 .path,

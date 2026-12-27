@@ -57,7 +57,7 @@ test "an edited checkout needs the tested commit at review and acceptance" {
     assert act(Input{op:"accept",rev:1,task:ready,oid}).task.stage=="Done"
 }
 
-test "repair is local, opt-in and cannot exceed the six calls" {
+test "fixture repair is local, opt-in and cannot exceed the six calls" {
     let input=Input{task:Task{project:"Folio"},op:"start",edit:true,repair:true}
     let job=act(input).task
     assert job.repair
@@ -69,4 +69,14 @@ test "repair is local, opt-in and cannot exceed the six calls" {
     assert act(Input{task:Task{turn:5,..job},op:"check_failed",rev:1}).task.stage=="Blocked"
     assert !act(Input{task:Task{project:"Folio"},op:"start",edit:true}).task.repair
     assert !act(Input{task:Task{project:"Folio",worker:"openai"},op:"start",confirm:true,edit:true,repair:true}).task.repair
+}
+
+test "a cloud source repair requires a confirmed edit and explicit opt-in" {
+    let job = Task { project: "Relay code", worker: "openai" }
+    assert !act(Input { task: job.clone(), op: "start", edit: true, repair: true }).error.is_empty()
+    let start = Input { task: job, op: "start", confirm: true, edit: true, repair: true }
+    assert act(start.clone()).task.repair
+    assert !act(Input { edit: false, ..start.clone() }).task.repair
+    assert !act(Input { repair: false, ..start.clone() }).task.repair
+    assert !act(Input { task: Task { project: "Relay docs", worker: "openai" }, ..start }).task.repair
 }

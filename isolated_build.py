@@ -1,4 +1,4 @@
-"""Bounded, two-stage Blood builds for the disposable projects."""
+"""Bounded, two-stage Blood builds for the fixtures and pinned Relay sources."""
 
 import json
 import os
@@ -42,6 +42,22 @@ CASES = (
     ("Full page", 20),
     ("Partial page", 21),
     ("Max u64", 2**64 - 1),
+)
+# Only reviewed package inputs are mounted in the compiler namespace.
+RELAY_SOURCES = (
+    "archive.blood",
+    "context.blood",
+    "contracts.blood",
+    "docs.blood",
+    "domain.blood",
+    "engine.blood",
+    "investigation.blood",
+    "main.blood",
+    "navigation.blood",
+    "package.blood",
+    "source.blood",
+    "tests.blood",
+    "tools.blood",
 )
 MIB = 1024**2
 
@@ -119,14 +135,17 @@ def namespace(config, *, compile_stage):
     return command
 
 
-def invoke(cmd, seconds):
+def invoke(cmd, seconds, *, payload=None):
+    if payload is not None and len(payload) > 4096:
+        raise ValueError("Engine input too large.")
     # Do not let build or program output fill a pipe in memory. The child
     # inherits a hard file size limit, and the board only gets a short prefix.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
             status = subprocess.run(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if payload is None else None,
+                input=payload,
                 stdout=out,
                 stderr=err,
                 env={},
@@ -139,7 +158,16 @@ def invoke(cmd, seconds):
 
         def read(stream):
             stream.seek(0)
-            return stream.read(4096).decode(errors="replace")
+            data = stream.read(4097)
+            if payload is None:
+                return data[:4096].decode(errors="replace")
+            # Never accept a truncated or misencoded JSON response.
+            if len(data) <= 4096:
+                try:
+                    return data.decode()
+                except UnicodeDecodeError:
+                    pass
+            return "Invalid engine output."
 
         return status, read(out), read(err)
 
@@ -166,7 +194,7 @@ def build(config, src, dest, sources=(FILE, *FIXED)):
     return invoke(cmd, 35)
 
 
-def execute(config, program, count):
+def execute(config, program, *args, payload=None):
     if not stat.S_ISREG(program.lstat().st_mode):
         raise ValueError("Expected one regular executable.")
     cmd = namespace(config, compile_stage=False)
@@ -179,10 +207,10 @@ def execute(config, program, count):
             "/",
             "--",
             "/folio",
-            str(count),
+            *map(str, args),
         ]
     )
-    return invoke(cmd, 4)
+    return invoke(cmd, 4, payload=payload)
 
 
 def tests(worktree, project=PROJECT):
@@ -276,4 +304,102 @@ def run_suite(worktree, fixed, sources, cases, expect, input_label, labels):
                         )
                     ],
                 }
+        return checks
+
+
+DOC_CHECKS = (
+    "Documentation files",
+    "Page titles",
+    "Code fences",
+    "Local links",
+    "Whitespace",
+)
+RELAY_CASES = (
+    ("Ordinary link", "[Peek](peek/README.md)", True),
+    ("Broken link", "[Bad](missing.md)", False),
+    (
+        "Inline code example",
+        "Écrire `[foo](missing.md)` → [Aperçu](peek/README.md)",
+        True,
+    ),
+    ("Double backtick example", "Try ``a` [foo](missing.md)``", True),
+    ("Broken link before code", "[Bad](missing.md) and `example`", False),
+    ("Broken link after code", "`example` and [Bad](missing.md)", False),
+    ("Mismatched closing run", "Try `[Bad](missing.md)``", False),
+    ("Unclosed code span", "An unmatched ` before [Bad](missing.md)", False),
+    ("Fenced example", "```md\n[foo](missing.md)\n```", True),
+)
+
+
+def valid_doc_reply(raw, links_ok):
+    # Treat the candidate's report as untrusted. A malformed reply is never
+    # evidence that the engine rejected a broken link.
+    try:
+        rows = json.loads(
+            raw,
+            object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 3 else None,
+        )
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(rows, list)
+        and len(rows) == len(DOC_CHECKS)
+        and all(
+            isinstance(row, dict)
+            and row.get("name") == label
+            and row.get("pass") is (links_ok if label == "Local links" else True)
+            and isinstance(row.get("detail"), str)
+            and row["detail"].strip()
+            for row, label in zip(rows, DOC_CHECKS, strict=True)
+        )
+    )
+
+
+def relay_tests(worktree):
+    """Compile only the pinned package and exercise its public docs protocol."""
+    config = configuration()
+    for name in RELAY_SOURCES:
+        if not stat.S_ISREG((worktree / name).lstat().st_mode):
+            raise ValueError("Expected regular Relay source files.")
+    with tempfile.TemporaryDirectory(prefix="relay-package-") as tmp:
+        dest = Path(tmp)
+        status, _, _ = build(config, worktree, dest, RELAY_SOURCES)
+        exe = dest / "folio"
+        compiled = status == 0 and not exe.is_symlink() and exe.is_file()
+        # Reports can be sent to a worker on retry. Never include diagnostics
+        # or candidate output, which may contain source outside its edit scope.
+        detail = "Release build succeeded" if compiled else "Release build failed"
+        if status == -1:
+            detail = "Release build timed out"
+        checks = [{"name": "Blood build", "pass": compiled, "detail": detail}]
+        for name, body, links_ok in RELAY_CASES:
+            if not compiled:
+                checks.append(
+                    {
+                        "name": name,
+                        "pass": False,
+                        "skipped": True,
+                        "detail": "Skipped after build failure",
+                    }
+                )
+                continue
+            payload = json.dumps(
+                {
+                    "snapshots": [
+                        {"path": "README.md", "text": f"# Relay\n{body}\n"},
+                        {"path": "peek/README.md", "text": "# Peek\n"},
+                    ]
+                },
+                ensure_ascii=False,
+            ).encode()
+            status, out, err = execute(config, exe, "engine", "docs", payload=payload)
+            ok = status == 0 and not err and valid_doc_reply(out, links_ok)
+            detail = (
+                "Expected valid links" if links_ok else "Expected broken link detection"
+            )
+            if status == -1:
+                detail = "Documentation check timed out"
+            elif status or err:
+                detail = "Documentation check failed to run"
+            checks.append({"name": name, "pass": ok, "detail": detail})
         return checks

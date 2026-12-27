@@ -27,7 +27,7 @@ from adapters import (
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
-# The viewer is separate from PROJECTS, task copies and provider requests.
+# Set only from an offline, operator-supplied source export.
 SOURCE = None
 
 
@@ -123,7 +123,20 @@ def log(c, tid, before):
     return [dict(e) for e in reversed(rows[:60])], len(rows) > 60
 
 
-def matches(c, tid, phrase, limit):
+def worker_start(c, t):
+    # Activity stays searchable by the operator across forks. A worker on a
+    # pinned fork gets the inherited files and its own instructions only.
+    if not t["parent"] or t["project"] not in git_project.PINNED:
+        return 0
+    seq = c.execute(
+        "SELECT max(seq) FROM events WHERE task=? AND kind='fork'", (t["id"],)
+    ).fetchone()[0]
+    if seq is None:
+        raise ValueError("Fork boundary missing.")
+    return seq
+
+
+def matches(c, tid, phrase, limit, first=0):
     # Return citations and full events for the UI. The model receives only
     # an excerpt around each match, including hits late in a long event.
     phrase = phrase.strip()
@@ -134,10 +147,10 @@ def matches(c, tid, phrase, limit):
         for r in c.execute(
             """
         SELECT seq,kind,text,at,instr(lower(text),lower(?)) AS idx
-        FROM events WHERE task=? AND kind NOT IN ('recall','skill','suggestion')
+        FROM events WHERE task=? AND seq>=? AND kind NOT IN ('recall','skill','suggestion')
         AND instr(lower(text),lower(?))>0 ORDER BY seq DESC LIMIT ?
     """,
-            (phrase, tid, phrase, limit),
+            (phrase, tid, first, phrase, limit),
         )
     ]
 
@@ -171,21 +184,28 @@ def import_transcript(project, title, raw):
         return t
 
 
-def documentation():
+def pinned_snapshot(project):
     # A trusted offline export supplies the only project files. Neither a
     # browser request nor a worker may supply checkout names or contents.
     if not SOURCE or not re.fullmatch("[0-9a-f]{40}", SOURCE["revision"]):
         return None
-    rows = [f for f in SOURCE.get("files", []) if f["path"] in git_project.DOC_PATHS]
+    if project == git_project.CODE and not os.environ.get("RELAY_BUILD_TOOLS"):
+        return None
+    paths = git_project.pinned_inputs(project)
+    rows = [f for f in SOURCE.get("files", []) if f["path"] in paths]
     files = {row["path"]: row["text"] for row in rows}
-    if len(rows) != 2 or not valid_docs(files):
+    if (
+        len(rows) != len(paths)
+        or set(files) != set(paths)
+        or not valid_edit(project, {p: files[p] for p in git_project.writable(project)})
+    ):
         return None
     return files
 
 
-def valid_docs(files):
+def valid_edit(project, files):
     return (
-        set(files) == set(git_project.DOC_PATHS)
+        set(files) == set(git_project.writable(project))
         and all("\x00" not in v and "\r" not in v for v in files.values())
         and sum(len(v.encode()) for v in files.values()) <= 13000
     )
@@ -194,19 +214,21 @@ def valid_docs(files):
 def new(
     c, project, title, parent=0, *, investigation=None, assignment=None, source_rev=""
 ):
-    docs = project == git_project.DOCS
+    snapshot = None
+    tracked = project in git_project.PINNED
     pinned = project == "Relay" and (bool(parent) or investigation is not None)
-    if (project not in PROJECTS and not pinned and not docs) or not 1 <= len(
+    if (project not in PROJECTS and not pinned and not tracked) or not 1 <= len(
         title.strip()
     ) <= 240:
         raise ValueError("Choose a project and a short task title.")
     files = PROJECTS.get(project)
-    if docs and not parent:
-        files = documentation()
-        if not files or SOURCE["revision"] != source_rev:
-            raise ValueError("Documentation snapshot changed. Reload the board.")
-    elif not docs and source_rev:
-        raise ValueError("This project has no documentation snapshot.")
+    if tracked and not parent:
+        snapshot = pinned_snapshot(project)
+        if not snapshot or SOURCE["revision"] != source_rev:
+            raise ValueError("Source snapshot changed. Reload the board.")
+        files = {path: snapshot[path] for path in git_project.writable(project)}
+    elif not tracked and source_rev:
+        raise ValueError("This project has no source snapshot.")
     choice = assignment or adapters.DEFAULT
     if investigation:
         info, files, key = investigation
@@ -228,7 +250,7 @@ def new(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
     base = ""
-    if docs or project in git_project.REGISTERED:
+    if tracked or project in git_project.REGISTERED:
         if parent and source.get("commit"):
             run = last_start(c, parent)
             base = source["commit"]
@@ -237,9 +259,7 @@ def new(
             base = (
                 source["base"]
                 if parent
-                else git_project.seed(
-                    DB.parent, project, source_rev, files if docs else None
-                )
+                else git_project.seed(DB.parent, project, source_rev, snapshot)
             )
     tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
     record = {
@@ -269,7 +289,8 @@ def new(
                 "INSERT INTO investigations(task,data) SELECT ?,data FROM investigations WHERE task=?",
                 (tid, parent),
             )
-        record["brief"] = source["brief"]
+        if not tracked:
+            record["brief"] = source["brief"]
         c.execute(
             "INSERT INTO events(task,kind,text,at) SELECT ?,kind,text,at FROM events WHERE task=? ORDER BY seq",
             (tid, parent),
@@ -524,6 +545,15 @@ def verify_checkout(t, run_id, files, lesson):
             if result["passed"]
             else ("check_failed" if result["diff"] else "failed")
         )
+        if (
+            t["project"] == git_project.CODE
+            and not t["edit"]
+            and not result["passed"]
+            and not result["diff"]
+        ):
+            outcome = "findings"
+            summary = "Read-only findings. " + summary
+            result["summary"] = "Read-only findings. " + result["summary"]
         decision = apply(c, t, outcome, text=summary[:1800], oid=result["commit"])
         if decision["effect"] == "retry":
             return True
@@ -547,11 +577,13 @@ def packet(c, t):
     ]
     # UI paging and worker history are independent. Never pipe an entire
     # multi-megabyte thread through the engine just to display the last page.
-    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND kind NOT IN ('suggestion','skill')"
+    first = worker_start(c, t)
+    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND seq>=? AND kind NOT IN ('suggestion','skill')"
 
     def recent(extra, params, limit):
         return c.execute(
-            base + extra + " ORDER BY seq DESC LIMIT ?", (t["id"], *params, limit)
+            base + extra + " ORDER BY seq DESC LIMIT ?",
+            (t["id"], first, *params, limit),
         )
 
     pool = {r["seq"]: dict(r) for r in recent("", [], 12)}
@@ -564,14 +596,9 @@ def packet(c, t):
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
     source = {}
-    if t["project"] == git_project.DOCS:
-        if t["parent"]:
-            # The task's log retains the earlier discussion. Only directions
-            # given since the fork can steer its documentation worker.
-            fork = c.execute(
-                "SELECT max(seq) FROM events WHERE task=? AND kind='fork'", (t["id"],)
-            ).fetchone()[0]
-            history = [row for row in history if row["seq"] >= fork]
+    if t["project"] in git_project.PINNED:
+        if not valid_edit(t["project"], files):
+            raise ValueError("Saved task files no longer match the project.")
         source["snapshots"] = snapshots(t, files, set(files))
     if pinned:
         info = investigation(c, t["id"])
@@ -687,7 +714,7 @@ def work(tid, run_id, opened=None):
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 files, params = packet(c, t)
-                if t["project"] == git_project.DOCS:
+                if t["project"] in git_project.PINNED:
                     opened.update(files)
                 request = engine(op="request", **params)
             raw = completion(t["worker"], request)
@@ -724,6 +751,7 @@ def work(tid, run_id, opened=None):
                             (
                                 "Building and running isolated checks against "
                                 if t["project"] in git_project.READ_ONLY
+                                or t["project"] == git_project.CODE
                                 else "Checking the detached worktree against "
                             )
                             + t["base"][:9],
@@ -743,7 +771,7 @@ def work(tid, run_id, opened=None):
                         suggest(c, t, step["lesson"])
                     return
                 if effect == "recall":
-                    hits = matches(c, tid, step["path"], 4)
+                    hits = matches(c, tid, step["path"], 4, worker_start(c, t))
                     excerpts = []
                     for hit in hits:
                         pos = max(0, hit["idx"] - 100)
@@ -767,14 +795,15 @@ def work(tid, run_id, opened=None):
                         if effect == "patch"
                         else [{"path": step["path"], "text": d["result"]}]
                     )
-                    if t["project"] == git_project.DOCS and not valid_docs(
-                        {**files, **{row["path"]: row["text"] for row in changes}}
+                    if t["project"] in git_project.PINNED and not valid_edit(
+                        t["project"],
+                        {**files, **{row["path"]: row["text"] for row in changes}},
                     ):
                         apply(
                             c,
                             t,
                             "failed",
-                            text="Use LF text and keep the two documentation files within 13,000 bytes combined.",
+                            text="Use LF text and keep the editable files within 13,000 bytes combined.",
                         )
                         return
                     result = update_files(c, tid, files, opened, changes)
@@ -827,7 +856,7 @@ def cli(args):
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
     if op == "add":
         result = {"op": op, "project": args[1], "text": args[2]}
-        if args[1] == git_project.DOCS and documentation():
+        if args[1] in git_project.PINNED and pinned_snapshot(args[1]):
             result["sourceRev"] = SOURCE["revision"]
         return result
     return {
@@ -870,12 +899,15 @@ def read(path, before=2**63 - 1):
                 )
             ]
         if path == "/api/settings":
-            docs = SOURCE["revision"] if documentation() else None
+            pinned = {
+                p: SOURCE["revision"] for p in git_project.PINNED if pinned_snapshot(p)
+            }
             return {
                 "providers": providers,
                 "peek": (PEEK / "surface.wasm").is_file(),
-                "projects": list(PROJECTS) + ([git_project.DOCS] if docs else []),
-                "docs": docs,
+                "projects": list(PROJECTS) + list(pinned),
+                "docs": pinned.get(git_project.DOCS),
+                "code": pinned.get(git_project.CODE),
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": [

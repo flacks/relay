@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -39,6 +39,17 @@ const assert = require("node:assert/strict");
     const model = p.locator(".provider-picker [name=model]");
     const effort = p.locator(".provider-picker [name=effort]");
     const speed = p.locator(".provider-picker [name=speed]");
+    const checkRepairConsent = async () => {
+      const repair = p.locator('#fields input[name="repair"]');
+      const edit = p.locator('#fields input[name="edit"]');
+      assert.ok(await repair.isDisabled());
+      await edit.check();
+      assert.ok(!(await repair.isChecked()));
+      await repair.check();
+      await edit.uncheck();
+      assert.ok(await repair.isDisabled());
+      assert.ok(!(await repair.isChecked()));
+    };
     const route = p.locator(".provider-route");
     const usage = p.locator(".provider-usage");
     assert.deepEqual(catalog.default, {
@@ -246,14 +257,7 @@ const assert = require("node:assert/strict");
       await p.locator("#submit").click();
       await p.locator(".facts").filter({ hasText: "Strata" }).waitFor();
       await button("Start worker").click();
-      const repair = p.locator('#fields input[name="repair"]');
-      const edit = p.locator('#fields input[name="edit"]');
-      assert.ok(await repair.isDisabled());
-      await edit.check();
-      await repair.check();
-      await edit.uncheck();
-      assert.ok(await repair.isDisabled());
-      assert.ok(!(await repair.isChecked()));
+      await checkRepairConsent();
       await button("Cancel").click();
       console.log(
         "Folio release, full-range test, skipped case and failure views passed",
@@ -604,10 +608,10 @@ const assert = require("node:assert/strict");
       await p.locator("#add").click();
       const project = p.locator('#fields [name="project"]');
       await project.selectOption("Relay docs");
-      const docs = p.locator("#docs-source");
-      assert.ok((await docs.innerText()).includes(snap.revision.slice(0, 9)));
+      const note = p.locator("#project-source");
+      assert.ok((await note.innerText()).includes(snap.revision.slice(0, 9)));
       await project.selectOption("Cadence");
-      assert.ok(await docs.isHidden());
+      assert.ok(await note.isHidden());
       await project.selectOption("Relay docs");
       await p.locator("#fields textarea").fill("Clarify links in both guides");
       const add = p.waitForRequest("**/api/action");
@@ -628,6 +632,49 @@ const assert = require("node:assert/strict");
       assert.equal(await download.count(), 0);
       await viewport(320);
       console.log("Docs pin, Markdown checks and source revision passed");
+      const { code, projects } = await p.evaluate(async () =>
+        (await fetch("/api/settings")).json(),
+      );
+      assert.equal(projects.includes("Relay code"), !!code);
+      if (code) {
+        const verifyScope = async (root) => {
+          const text = await root.innerText();
+          assert.ok(text.includes(code.slice(0, 9)));
+          assert.match(text, /docs\.blood/);
+          assert.match(text, /only this file and task context/);
+          assert.match(text, /other Blood files stay local/);
+          assert.match(text, /build and checks in isolation/);
+          assert.doesNotMatch(text, /README\.md|timer presets/);
+        };
+        await button("Back").click();
+        await p.locator("#add").click();
+        await project.selectOption("Relay docs");
+        await project.selectOption("Relay code");
+        await verifyScope(note);
+        await viewport(320);
+        await p.locator("#fields textarea").fill("Check inline link handling");
+        const pending = p.waitForRequest("**/api/action");
+        await button("Create task").click();
+        assert.equal((await pending).postDataJSON().sourceRev, code);
+        await button("Start worker").click();
+        await verifyScope(p.locator("#fields"));
+        assert.match(await route.innerText(), /OpenAI · Simulation/);
+        await checkRepairConsent();
+        await viewport(320);
+        await button("Cancel").click();
+        for (const tab of ["Changes", "Files"]) {
+          await button(tab).click();
+          await p.locator(".code-scope summary").click();
+          await verifyScope(p.locator("article"));
+          for (const width of [320, 390, 1280]) await viewport(width);
+        }
+        const files = p.locator("#file-rows .entry");
+        assert.equal(await files.count(), 1);
+        assert.equal(await files.textContent(), "docs.blood");
+        console.log(
+          "Code pin, isolated checks, file scope and repair consent passed",
+        );
+      }
     } else assert.equal(await sourceLink.count(), 0);
 
     console.log(

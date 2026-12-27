@@ -10,7 +10,7 @@ from pathlib import Path
 from git_project import GIT_ENV, git, recent_commits
 
 # Review this inventory before exporting another commit. No globs or filesystem walks.
-LIMIT = 896 * 1024
+LIMIT = 960 * 1024
 BASE_FILES = [
     "AGENTS.md",
     "README.md",
@@ -55,6 +55,7 @@ BASE_FILES = [
     "LIBRARY.md",
     "test_learning.py",
     "reviews.py",
+    "related.py",
     "test_reviews.py",
     "test_retrieval.py",
     "subq_checks.py",

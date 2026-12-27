@@ -23,6 +23,7 @@ import learning
 import library
 import project_bundle
 import project_plan
+import related
 import reviews
 import source_ask
 from adapters import (
@@ -67,7 +68,7 @@ def load_projects(directory):
 
 
 def load_source(path):
-    if path.stat().st_size > 896 * 1024:
+    if path.stat().st_size > 960 * 1024:
         raise ValueError("Oversized snapshot.")
     data = json.loads(path.read_bytes())
     if (
@@ -468,6 +469,7 @@ def init(seed=False, recover=True):
         reviews.init(c)
         guides.init(c)
         learning.init(c, engine)
+        related.init(c)
         if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
             new(
                 c,
@@ -505,7 +507,7 @@ def apply(c, t, op, **kw):
     if d["kind"] == "guide":
         learning.direction(c, t, d, seq)
     if d["kind"] == "accepted":
-        learning.accept(c, engine, t, last_start(c, tid), seq)
+        learning.accept(c, engine, t, last_start(c, tid), seq, related.enabled())
     if op == "memory" and d["task"]["recall"]:
         req, _ = memory_search(t["project"], t["title"])
         c.execute(
@@ -677,6 +679,8 @@ def change(data):
                     c, created["id"], created["project"], data["planRev"]
                 )
             return created
+        if op == "related":
+            return related.decide(c, engine, data)
         if op == "skill":
             row = c.execute(
                 "SELECT * FROM lessons WHERE id=?", (data["id"],)
@@ -759,6 +763,8 @@ def change(data):
             },
         )
         run_id = last_start(c, tid) if op == "start" else 0
+    if op == "accept" and related.enabled():
+        related.WAKE.set()
     if run_id:
         threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
     return d["task"]
@@ -1119,6 +1125,13 @@ def work(tid, run_id, opened=None):
 
 def cli(args):
     op = args[0]
+    if op == "related" and len(args) == 4:
+        return {
+            "op": op,
+            "left": int(args[1]),
+            "right": int(args[2]),
+            "choice": args[3],
+        }
     if op == "skill":
         if not (
             (len(args) == 5 and args[3] == "save")
@@ -1426,6 +1439,7 @@ def read(path, before=2**63 - 1):
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": learning.skills(c),
+                "related": related.read(c),
                 "guideFeedback": guides.recent(c),
                 "library": {
                     "revision": LIBRARY.revision,
@@ -1611,6 +1625,9 @@ class Browser(BaseHTTPRequestHandler):
                 elif path == "/api/cli" and len(data) in (1, 2) and data[0] == "skills":
                     with transaction() as c:
                         result = learning.skills(c, data[1] if len(data) == 2 else None)
+                elif path == "/api/cli" and data == ["related"]:
+                    with transaction() as c:
+                        result = related.read(c)
                 elif path == "/api/cli" and data == ["feedback"]:
                     with transaction() as c:
                         result = guides.recent(c)
@@ -1753,4 +1770,5 @@ if __name__ == "__main__":
         LIBRARY = library.load(Path(library_path))
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)
+    related.start(transaction, engine)
     server.serve_forever()

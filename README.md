@@ -6,7 +6,7 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.24](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. A Python standard library host serves the board and manages SQLite, worker runs and model connections. Build the engine before running host tests. The board needs no JavaScript build step.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. A Python standard library host serves the board and manages SQLite, worker runs and model connections. Build the engine before running host tests. The board needs no JavaScript build step.
 
 ```sh
 blood check

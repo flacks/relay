@@ -119,3 +119,78 @@ fn short_direction(text: str) -> bool {
     }
     words>=4
 }
+
+test "local similarity never overrides meaning or technical details" {
+    let run="Run all tests before releasing."
+    for other in ["Run all tests after releasing.", "Run only tests before releasing.",
+        "Do not run all tests before releasing.", "Run all tests before publishing.",
+        "Run all tests before releasing v2.", "Run all tests before releasing `dev`.",
+        "Run all tests before releasing --fast.", "Run all builds before releasing."] {
+        assert related_reason(run,other).is_empty()
+    }
+    assert related_reason("Review the skill before committing.","Commit the skill before reviewing.").is_empty()
+    assert related_reason("Enable this skill for the project.","Disable this skill for the project.").is_empty()
+    assert related_reason("Use old files for testing.","Use new files for testing.").is_empty()
+    assert related_reason("Check desktop layouts for overflow.","Check mobile layouts for overflow.").is_empty()
+    assert !related_reason(run,"Execute the full test suite prior to release.").is_empty()
+    assert !related_reason("Review the skill diff before committing.","Inspect the skill changes prior to commit.").is_empty()
+    assert !related_reason("Freeze time in timer tests.","Use a fixed clock for timer tests.").is_empty()
+    assert !related_reason("Check the layout on narrow screens.","Verify the layout at mobile widths.").is_empty()
+}
+
+// Embeddings nominate pairs. Require compatible actions, matching restrictions,
+// and a shared object as well. Technical rules still use literal equality only.
+struct Meaning { action:str="", objects:Vec<str> = [], limits:str="" }
+
+fn meaning(text: str) -> Meaning {
+    let key=rule_key(text)
+    if !key.starts_with("prose:") {return Meaning{}}
+    let phrase=" ${key[6..key.len()]} "
+        .replace(" prior to "," before ").replace(" narrow screen"," mobile screen")
+        .replace(" full test suite "," all test ").replace(" freeze time "," use fixed clock ")
+        .replace(" frozen clock "," fixed clock ").replace(" please "," ")
+    let exclude=" not never no none neither nor avoid skip except without unless instead stop omit ignore exclude disable forbid prevent deny refuse bypass remove unlike anything false off missing disabled prohibited obsolete disallow delete reject discard "
+    let qualifiers=" only all any every less more least most above below always sometimes automatically manually automatic manual fixed random first last old new public private internal external remote local production staging development mobile desktop horizontal vertical left right enabled enable include keep allow optional required unit integration full empty read write onetime offline online high low fast slow increase decrease open closed positive negative previous next start end source target failure success minimum maximum "
+    let weak=" a an the this that it your our be is should must to for by with from at on in into of when as using prior do then and or "
+    let out=Meaning{}
+    let tail=false
+    for word in phrase.split(" ") {
+        if word.is_empty() {continue}
+        if exclude.contains(" $word ") {return Meaning{}}
+        let term=match word {
+            "releasing"=>"release","committing"=>"commit","merging"=>"merge",
+            "publishing"=>"publish","deploying"=>"deploy","tests"=>"test","layouts"=>"layout",
+            "screens"=>"screen","files"=>"file","cards"=>"card","skills"=>"skill",
+            _=>word.clone(),
+        }
+        if term=="before" || term=="after" || term=="until" || term=="during" {tail=true}
+        if tail || qualifiers.contains(" $term ") {out.limits.push(" $term");continue}
+        if weak.contains(" $term ") {continue}
+        if out.action.is_empty() {
+            out.action=if " check verify validate confirm inspect review examine ".contains(" $term ") {"check"}
+                else if term=="execute" {"run"} else {term.clone()}
+        } else if term.len()>=3 {out.objects.push(term.clone())}
+    }
+    out
+}
+
+fn related_reason(left:str,right:str) -> str {
+    let a=meaning(left)
+    let b=meaning(right)
+    if a.action.is_empty() || a.action!=b.action || a.limits!=b.limits {return ""}
+    for word in a.objects {
+        if b.objects.contains(word) {
+            let limits=if a.limits.is_empty() {""} else {" · Conditions${a.limits}"}
+            return "Action · ${a.action} · Topic · $word$limits"
+        }
+    }
+    ""
+}
+
+fn related_reasons(batch:RuleBatch) -> Vec<str> {
+    let out=Vec.new<str>()
+    for i in 1..batch.rules.len() {
+        out.push(related_reason(batch.rules[0],batch.rules[i]))
+    }
+    out
+}

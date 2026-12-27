@@ -2199,7 +2199,16 @@ article h2 {
   color: var(--mint, #176343);
   font-weight: 580;
 }
-[data-do="skillview"] .meta {
+#comparison .review-card:has(:checked) {
+  border-color: var(--orange);
+}
+#comparison .check {
+  cursor: pointer;
+  min-height: 44px;
+  margin-top: 4px;
+  font-size: 14px;
+}
+:is([data-do="compare"], [data-do="skillview"]) .meta {
   flex-wrap: wrap;
   overflow-wrap: anywhere;
 }

@@ -79,6 +79,18 @@ Relay starts tracking new requests after the upgrade. Use a single line of at le
 
 Open the suggestion to see the original corrections, check results and a proposed bullet. The six evidence slots show your latest corrections first, followed by worker suggestions. Relay looks for matching skills locally. It also considers guides you attached to at least two of the corrected tasks. **Find skill** searches the library independently. Dismiss a suggestion to keep it from recurring. Enabling a project rule and editing a shared guide are separate decisions. No correction is sent to shared memory.
 
+## Compare different wordings
+
+**Learning → Related corrections** lets you compare two approved instructions side by side. For example, “Freeze time in timer tests.” and “Use a fixed clock for timer tests.” can describe the same fix. Open either task to check the intent. Choose one wording and **Suggest rule**, or choose **Keep separate**. Both sources remain visible after confirmation. Enabling the rule or changing a shared skill still requires a separate decision.
+
+This optional feature is off by default. Set `RELAY_EMBED_URL` on the host to your private Ollama endpoint, for example `http://127.0.0.1:11434/api/embed`, with `nomic-embed-text` already installed. Use HTTPS beyond loopback. Only configure a server you control. Requests bypass environment proxies and refuse redirects.
+
+After approval, Relay compares each eligible new direction with up to 16 recent unmatched corrections in that project. It starts with approvals made while the feature is enabled. Blood requires compatible actions and a shared topic, checks timing and scope words, and skips technical literals and common negations. These English rules favor precision and will miss some paraphrases.
+
+Only surviving correction texts with a fixed clustering prefix go to Ollama. Task titles, files, reports and skills stay out of the request. Relay discards the vectors and shows up to ten pairs with cosine similarity of at least 0.850. Similarity measures closeness of the wording. It cannot prove agreement. The board keeps approval independent of model availability and never switches to a cloud model for comparisons.
+
+Use `relay related` to list candidates. For a pair with task IDs 3 and 5, `relay related 3 5 right` keeps the second wording. Substitute `left` for the first or `separate` to dismiss the pair.
+
 ## Turn a project rule into a library edit
 
 Open **Learning** and select a rule. Recurring suggestions come first. Each needs at least two distinct accepted reviews in that project. You can also open a one-off rule with one accepted review. Check the evidence before applying the rule more widely. A pending review, a dismissed rule or a rewrite without supporting reviews cannot start this flow.

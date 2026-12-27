@@ -94,7 +94,8 @@ function nav() {
     [
       "Learning",
       "learn",
-      cfg.skills.filter((x) => x.state === "Suggested").length,
+      cfg.skills.filter((x) => x.state === "Suggested").length +
+        (cfg.related?.pairs?.length || 0),
     ],
     ["Completed", "done", tasks.filter((t) => t.stage === "Done").length],
   ];
@@ -146,6 +147,86 @@ function visible() {
 }
 const ratingLabel = (rating) =>
   rating === "helpful" ? "Helpful" : "Not useful";
+function relatedRows() {
+  const { pairs = [], state } = cfg.related || {};
+  const note =
+    state === "checking"
+      ? "Local Ollama is checking for related corrections. Reopen Learning for results."
+      : state === "unavailable"
+        ? "Local comparison unavailable. Exact matches still work."
+        : "";
+  if (!pairs.length && !note) return "";
+  return `<div class="group"><h3>Related corrections <b>${pairs.length}</b></h3>
+    ${note ? `<p class="skill-hint">${note}</p>` : ""}
+    ${pairs
+      .map((p, i) =>
+        btn(
+          "compare",
+          `<span class="meta">${project(p.project)}<b>#${Number(p.left.task)} · #${Number(p.right.task)}</b></span>
+      <strong>${esc(p.left.text)}</strong><span class="worker">Compare wording →</span>`,
+          item?.pair === p ? "row selected" : "row",
+          i,
+        ),
+      )
+      .join("")}</div>`;
+}
+
+function compareCorrections(p) {
+  const decimal = (n) => (n / 1000).toFixed(3);
+  const option = (side) => {
+    const row = p[side];
+    return `<div class="review-card">
+      <a href="#task/${Number(row.task)}/activity" class="open-source" target="_blank" rel="noopener">#${Number(row.task)} · ${esc(row.title)} ↗</a>
+      <label class="check"><input type="radio" name="wording" value="${side}">
+      <span class="review-quote">${esc(row.text)}</span></label></div>`;
+  };
+  $("#detail").innerHTML =
+    `<div class="bar">${back()}<div class="meta">${ico("learn")} Learning</div></div>
+    <article class="learning" id="comparison">
+    <h2>Compare corrections</h2><p class="meta">${project(p.project)} · 2 accepted tasks</p>
+    <p id="wording-hint">If both corrections mean the same thing, choose the wording to keep.</p>
+    <div role="radiogroup" aria-labelledby="wording-hint">${option("left")}${option("right")}</div>
+    <div class="buttons">${btn("separate", "Keep separate")}<button class="primary" data-do="suggest" disabled>Suggest rule</button></div>
+    <p>You can review the suggested rule before enabling it or updating a skill.</p>
+    <h3>Why Relay paired these</h3><p>${esc(p.reason)}</p>
+    <small>Local Ollama · Cosine similarity ${decimal(p.score)} · Minimum ${decimal(p.threshold)}</small></article>`;
+  $("#comparison").onchange = () => {
+    $('#comparison [data-do="suggest"]').disabled = false;
+  };
+}
+
+async function decidePair(action) {
+  const panel = $("#comparison"),
+    p = item?.pair;
+  const choice =
+    action === "separate"
+      ? "separate"
+      : panel?.querySelector(":checked")?.value;
+  if (!choice || !p) return;
+  const controls = panel.querySelectorAll("input:enabled,button:enabled");
+  for (const control of controls) control.disabled = true;
+  try {
+    const result = await api("action", {
+      op: "related",
+      left: p.left.task,
+      right: p.right.task,
+      choice,
+    });
+    if (!panel.isConnected) return;
+    await refresh(result.id);
+    say(
+      result.id
+        ? "Rule suggested in Learning."
+        : "Kept these corrections separate.",
+    );
+  } catch (e) {
+    if (panel.isConnected) await refresh(0);
+    throw e;
+  } finally {
+    for (const control of controls) control.disabled = false;
+  }
+}
+
 function feedbackHistory() {
   const rows = cfg.guideFeedback;
   if (!rows?.length) return "";
@@ -174,12 +255,18 @@ function recurrence(s) {
 function list() {
   if (mode === "Learning") {
     const hint =
+      !cfg.related?.pairs?.length &&
       cfg.skills.some((s) => s.state === "Suggested") &&
       !cfg.skills.some((s) => s.recurring)
         ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
         : "";
+    const related = relatedRows();
     $("#list").innerHTML =
-      feedbackHistory() +
+      related +
+        feedbackHistory() +
+        (related && cfg.skills.length
+          ? '<div class="group"><h3>Project skills</h3></div>'
+          : "") +
         hint +
         cfg.skills
           .map((s) =>
@@ -239,7 +326,11 @@ function skillEvidence(s) {
     s.evidence
       .map((e) => {
         const meta = [
-          e.correction ? "Your correction" : "Worker suggestion",
+          e.paraphrase
+            ? "Confirmed paraphrase"
+            : e.correction
+              ? "Your correction"
+              : "Worker suggestion",
           e.revision && sourceLabel(e.revision),
           e.checks > 0 && `${esc(e.passed)}/${esc(e.checks)} checks passed`,
           esc(e.milestone),
@@ -306,6 +397,7 @@ function bindLessonGuides(s, picker) {
 }
 
 function learning() {
+  if (item?.pair) return compareCorrections(item.pair);
   const s = cfg.skills.find((s) => s.id === item?.skill);
   const enabled = s?.state === "Enabled";
   const active = cfg.skills.filter(
@@ -1233,7 +1325,8 @@ async function refresh(id, soft = false, linked = "") {
   }
   nav();
   if (mode === "Learning") {
-    item = { skill: id || cfg.skills[0]?.id };
+    const first = cfg.related?.pairs?.[0];
+    item = !id && first ? { pair: first } : { skill: id || cfg.skills[0]?.id };
   } else {
     id =
       id ||
@@ -1551,7 +1644,7 @@ function form(op) {
       "What should change?",
       "Return to Ready",
       t?.stage === "Review" && t.base
-        ? "<p>Repeated short corrections can appear in Learning after you accept two tasks that pass checks in this project.</p>"
+        ? `<p>Short corrections can appear in Learning after you accept two tasks that pass checks in this project.${cfg.related && cfg.related.state !== "disabled" ? " Local Ollama compares eligible corrections after approval." : ""}</p>`
         : "",
       "Direction for the next run",
     ],
@@ -1665,6 +1758,21 @@ document.addEventListener("click", async (e) => {
       document.body.classList.remove("reading");
       await refresh(action === "learning" ? +id : 0);
       if (action === "learning") document.body.classList.add("reading");
+    } else if (action === "compare") {
+      const rule = $("#rule");
+      document.body.classList.add("reading");
+      if (rule && rule.value !== rule.defaultValue) {
+        rule.focus();
+        return say("Save or undo your edit before comparing corrections.");
+      }
+      const pair = cfg.related?.pairs?.[+id];
+      if (!pair || item?.pair === pair) return;
+      ++seq;
+      item = { pair };
+      list();
+      detail();
+    } else if (action === "suggest" || action === "separate") {
+      await decidePair(action);
     } else if (["open", "source", "skillview"].includes(action)) {
       if (action === "source") {
         mode =

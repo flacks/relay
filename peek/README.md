@@ -14,8 +14,8 @@ memory if a request fails and disappears when the page closes.
 
 ## Build
 
-Use Blood 0.0.24, LLVM’s `wasm-ld` and a local checkout of
-[Blood at d9cafe1](https://github.com/anomalyco/blood/tree/d9cafe102c9189f428b36daacfc0003bafd350c3).
+Use Blood 0.0.25, LLVM’s `wasm-ld` and a local checkout of
+[Blood at 427981f](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46).
 From the Relay repository root, run
 
 ```sh
@@ -27,7 +27,7 @@ result from `build/peek`. Packaging can pass a different destination as the
 first argument and install the result under `web/peek`. Keep `BLOOD-LICENSE.txt`
 alongside the generated module and the four upstream JavaScript files.
 
-The Blood [ui.web adapter](https://github.com/anomalyco/blood/blob/d9cafe102c9189f428b36daacfc0003bafd350c3/pkg/ui/web/README.md)
+The Blood [ui.web adapter](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/ui/web/README.md)
 handles surface layout and produces drawing commands and text runs. The
 read-only surface uses the host's UTF-8 input channel to receive stage names.
 The browser paints with Canvas 2D and mirrors the metrics as native buttons.

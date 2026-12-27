@@ -112,7 +112,7 @@ def direction(c, task, decision, seq):
         )
 
 
-def accept(c, engine, task, run, seq):
+def accept(c, engine, task, run, seq, compare=False):
     tid, project = task["id"], task["project"]
     c.execute(
         "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
@@ -151,8 +151,21 @@ def accept(c, engine, task, run, seq):
            AND task!=? LIMIT 1""",
         (project, fingerprint, tid),
     ).fetchone():
+        if compare and key.startswith("prose:"):
+            c.execute("INSERT INTO related_queue(task) VALUES(?)", (tid,))
         return
-    rule = suggestion(c, tid, project, text, key, reuse=True)
+    # A confirmed alternate remains evidence for the chosen proposal, even
+    # when it recurs verbatim. Never revive an edited or dismissed rule.
+    existing = c.execute(
+        """SELECT r.rule FROM review_corrections r
+        JOIN lesson_keys k ON k.id=r.rule JOIN lessons l ON l.id=k.lesson
+        WHERE r.project=? AND r.fingerprint=? AND k.current=1
+        AND l.state='Suggested' LIMIT 1""",
+        (project, fingerprint),
+    ).fetchone()
+    rule = (
+        existing[0] if existing else suggestion(c, tid, project, text, key, reuse=True)
+    )
     if rule:
         c.execute(
             """UPDATE review_corrections SET rule=? WHERE project=?
@@ -220,7 +233,7 @@ def check_change(c, engine, row, action, text):
 
 def skills(c, project=None, *, lesson=None):
     rows = c.execute(
-        """SELECT l.*, k.id active_rule, t.data origin,
+        """SELECT l.*, k.id active_rule,k.key active_key,t.data origin,
         coalesce(totals.n,0) accepted, coalesce(totals.corrections,0) corrections
         FROM lessons l LEFT JOIN lesson_keys k ON k.lesson=l.id AND k.current=1
         LEFT JOIN (SELECT rule,count(*) n,sum(correction) corrections
@@ -235,13 +248,15 @@ def skills(c, project=None, *, lesson=None):
     for row in rows:
         skill = dict(row)
         origin = skill.pop("origin")
+        key = skill.pop("active_key")
         sources = c.execute(
             """
             SELECT s.task, json_extract(t.data,'$.title') title, e.text rule,
                    json_extract(t.data,'$.sourceRev') revision,
-                   coalesce(p.title,'') milestone, s.checks, s.passed, s.correction
+                   coalesce(p.title,'') milestone, s.checks, s.passed, s.correction, r.fingerprint
             FROM lesson_evidence s JOIN events e ON e.seq=s.suggestion
             JOIN tasks t ON t.id=s.task LEFT JOIN task_plans p ON p.task=s.task
+            LEFT JOIN review_corrections r ON s.correction AND r.task=s.task
             WHERE s.rule=? ORDER BY s.correction DESC, s.accepted DESC LIMIT 6
         """,
             (skill.pop("active_rule"),),
@@ -249,8 +264,11 @@ def skills(c, project=None, *, lesson=None):
         evidence = []
         for source in sources:
             item = dict(source)
+            fingerprint = item.pop("fingerprint")
             if item.pop("correction"):
                 item["correction"] = True
+                if fingerprint != hashlib.sha256(key.encode()).digest():
+                    item["paraphrase"] = True
             evidence.append(item)
         result.append(
             {

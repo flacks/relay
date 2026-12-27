@@ -14,6 +14,8 @@ RULE = "Use a fixed clock."
 VARIANT = "use  a fixed clock"
 OTHER = "Check time zones."
 CORRECTION = "Check the clock before scheduling reminders."
+LEFT = "Run all tests before releasing."
+RIGHT = "Execute the full test suite prior to release."
 
 
 def skills():
@@ -31,6 +33,7 @@ class Learning(unittest.TestCase):
                 RELAY_CODEX_SOCKET="",
                 RELAY_SUBQ_URL="",
                 RELAY_STRATA="mock",
+                RELAY_EMBED_URL="",
             )
         )
         projects = {
@@ -129,6 +132,180 @@ class Learning(unittest.TestCase):
     def corrected(self, card, text=CORRECTION, worker=""):
         ready = action(self.finish(card, ""), "revise", text=text)
         return self.finish(ready, worker)
+
+    def enable_matching(self):
+        batches = []
+
+        def vectors(texts):
+            batches.append(list(texts))
+            return [[1.0, 0.0] for _ in texts]
+
+        self.enterContext(patch.object(host.related, "embed", vectors))
+        self.enterContext(
+            patch.dict(os.environ, RELAY_EMBED_URL="http://127.0.0.1:11434/api/embed")
+        )
+        return batches
+
+    def related(self):
+        host.related.drain(host.transaction, host.engine)
+        return host.read("/api/settings")["related"]["pairs"]
+
+    def pair(self):
+        sent = self.enable_matching()
+        a = action(self.corrected(self.new("First"), LEFT), "accept")
+        b = action(self.corrected(self.new("Second"), RIGHT), "accept")
+        self.assertEqual(sent, [])
+        (pair,) = self.related()
+        self.assertEqual({text for batch in sent for text in batch}, {LEFT, RIGHT})
+        self.assertEqual(pair["project"], PROJECT)
+        self.assertGreaterEqual(pair["score"], pair["threshold"])
+        self.assertTrue(pair["reason"])
+        for side, task, text in (("left", a, LEFT), ("right", b, RIGHT)):
+            row = pair[side]
+            self.assertEqual(row["title"], task["title"])
+            self.assertEqual((row["task"], row["text"]), (task["id"], text))
+        self.assertEqual(skills(), [])
+        return {"op": "related", "left": a["id"], "right": b["id"]}
+
+    def test_related_only_uses_new_accepted_corrections_in_the_same_project(self):
+        action(self.corrected(self.new("Historical"), LEFT), "accept")
+        self.assertEqual(host.read("/api/settings")["related"]["state"], "disabled")
+        sent = self.enable_matching()
+        action(self.corrected(self.new("First"), RIGHT), "accept")
+        self.corrected(self.new("Pending"), LEFT)
+        self.assertEqual(self.related(), [])
+        self.assertTrue(all(text == RIGHT for batch in sent for text in batch))
+        action(self.corrected(self.new("Elsewhere", "Other"), LEFT), "accept")
+        self.assertEqual(self.related(), [])
+        self.assertTrue(all(len(set(batch)) <= 1 for batch in sent))
+
+    def test_opposite_directions_stay_apart_even_with_identical_vectors(self):
+        self.enable_matching()
+        for text in (LEFT, "Run all tests after releasing."):
+            action(self.corrected(self.new("Release"), text), "accept")
+        self.assertEqual(self.related(), [])
+        self.assertEqual(skills(), [])
+
+    def test_related_choice_preserves_sources_and_dismissal(self):
+        request = dict(self.pair(), choice="right")
+        result = host.change(request)
+        (s,) = skills()
+        self.assertEqual(
+            (s["id"], s["state"], s["text"]), (result["id"], "Suggested", RIGHT)
+        )
+        self.assertEqual((s["accepted"], s["corrections"]), (2, 2))
+        self.assertEqual(
+            [
+                (e["rule"], bool(e.get("paraphrase")))
+                for e in s["evidence"]
+                if e["correction"]
+            ],
+            [(RIGHT, False), (LEFT, True)],
+        )
+        with self.assertRaises(ValueError):
+            host.change(request)
+        action(s, "skill", action="dismiss")
+        host.init()
+        for text in (LEFT, RIGHT):
+            action(self.corrected(self.new("Repeat"), text), "accept")
+        self.assertEqual(self.related(), [])
+        self.assertEqual(skills(), [])
+
+    def test_keep_separate_persists_without_blocking_exact_repeats(self):
+        request = dict(self.pair(), choice="separate")
+        self.assertEqual(host.change(request)["id"], 0)
+        host.init()
+        self.assertEqual(self.related(), [])
+        self.assertEqual(skills(), [])
+        action(self.corrected(self.new("Repeated"), LEFT), "accept")
+        (s,) = skills()
+        self.assertEqual((s["text"], s["accepted"]), (LEFT, 2))
+
+    def test_exact_repeat_supersedes_unconfirmed_pair(self):
+        request = dict(self.pair(), choice="left")
+        action(self.corrected(self.new("Repeated"), RIGHT), "accept")
+        with self.assertRaises(ValueError):
+            host.change(request)
+        self.assertEqual(self.related(), [])
+        self.assertEqual([s["text"] for s in skills()], [RIGHT])
+
+    def test_model_failure_and_recovery_leave_approval_usable(self):
+        self.enable_matching()
+        action(self.corrected(self.new("First"), LEFT), "accept")
+        second = action(self.corrected(self.new("Second"), RIGHT), "accept")
+        with patch.object(
+            host.related, "embed", side_effect=TimeoutError("Private error")
+        ):
+            self.assertEqual(self.related(), [])
+        self.assertEqual(
+            host.read("/api/settings")["related"], {"state": "unavailable", "pairs": []}
+        )
+        self.assertEqual(view(second)["task"]["stage"], "Done")
+        action(self.corrected(self.new("Repeat"), LEFT), "accept")
+        self.assertEqual(skills()[0]["accepted"], 2)
+
+    def test_threshold_and_bad_vectors(self):
+        for vectors in (
+            [],
+            [[1, 0]],
+            [[1, 0], [0, 0]],
+            [[1, 0], [1, 0, 1]],
+            [[1, 0], [1, float("nan")]],
+        ):
+            with (
+                patch.object(host.related, "embed", return_value=vectors),
+                self.assertRaises(ValueError),
+            ):
+                host.related.scores([LEFT, RIGHT])
+        for value, expected in ((0.8499, False), (0.8501, True)):
+            vectors = [[1, 0], [value, (1 - value**2) ** 0.5]]
+            with patch.object(host.related, "embed", return_value=vectors):
+                rows = host.related.compare(
+                    host.engine, {"task": 2, "text": RIGHT}, [{"task": 1, "text": LEFT}]
+                )
+                self.assertEqual(bool(rows), expected)
+
+    def test_later_exact_alternate_is_bound_to_confirmed_wording(self):
+        request = self.pair()
+        reply = host.change(
+            host.cli(["related", str(request["left"]), str(request["right"]), "left"])
+        )
+        action(self.corrected(self.new("Again"), RIGHT), "accept")
+        (s,) = skills()
+        self.assertEqual((reply["id"], s["text"], s["accepted"]), (s["id"], LEFT, 3))
+        self.assertTrue(s["evidence"][0]["paraphrase"])
+        self.assertNotIn(RIGHT, view(self.new("Next"))["context"])
+        self.assertEqual(self.related(), [])
+
+    def test_private_endpoint_gets_correction_text_only(self):
+        with (
+            patch.dict(os.environ, RELAY_EMBED_URL="http://127.0.0.1:11434/api/embed"),
+            patch("urllib.request.build_opener") as build,
+        ):
+            opener = build.return_value
+            response = opener.open.return_value.__enter__.return_value
+            response.read.return_value = (
+                b'{"model":"nomic-embed-text","embeddings":[[0,1],[1,0]]}'
+            )
+            self.assertEqual(host.related.scores([LEFT, RIGHT]), [0])
+            req = opener.open.call_args.args[0]
+            self.assertEqual(req.full_url, os.environ["RELAY_EMBED_URL"])
+            self.assertEqual(
+                json.loads(req.data),
+                {
+                    "input": ["clustering: " + t for t in (LEFT, RIGHT)],
+                    "model": "nomic-embed-text",
+                    "truncate": False,
+                    "keep_alive": "1m",
+                },
+            )
+            self.assertFalse(req.has_header("Authorization"))
+            self.assertEqual(build.call_args.args[0].proxies, {})
+            self.assertIsNone(build.call_args.args[1].redirect_request())
+            os.environ["RELAY_EMBED_URL"] = "http://example.test/api/embed"
+            with self.assertRaises(ValueError):
+                host.related.embed([LEFT, RIGHT])
+            opener.open.assert_called_once()
 
     def test_only_repeated_accepted_corrections_in_one_project_are_proposed(self):
         first = action(self.corrected(self.new("Early")), "accept")

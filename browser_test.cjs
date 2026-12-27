@@ -1625,6 +1625,106 @@ const assert = require("node:assert/strict");
       "Recurring review evidence, rule edits and project limits passed",
     );
 
+    // Similarity only puts a pair up for review. Choosing wording is still local.
+    const left = {
+      task: 21,
+      title: "Midnight <b>run</b>",
+      text: "Freeze time in timer tests.",
+    };
+    const right = {
+      task: 24,
+      title: "Timeout",
+      text: "Use a fixed clock for timer tests.",
+    };
+    const pair = {
+      project: "Clock",
+      left,
+      right,
+      score: 921,
+      threshold: 830,
+      reason: "Shared timer terms",
+    };
+    const pairs = [
+      pair,
+      {
+        ...pair,
+        left: {
+          task: 25,
+          title: "Calendar",
+          text: "Check all calendar dates before saving.",
+        },
+        right: {
+          task: 26,
+          title: "Save",
+          text: "Validate the dates before saving.",
+        },
+      },
+    ];
+    const decisions = [];
+    learning.related = { state: "ready", pairs };
+    await p.route("**/api/action", (call) => {
+      const data = call.request().postDataJSON();
+      decisions.push(data);
+      pairs.shift();
+      if (data.choice === "separate") return call.fulfill({ json: { id: 0 } });
+      learning.skills.push({
+        ...sample,
+        id: 112,
+        task: right.task,
+        text: right.text,
+        corrections: 2,
+        accepted: 2,
+        evidence: [left, right].map((x) => ({
+          ...x,
+          rule: x.text,
+          correction: true,
+          paraphrase: x === left,
+        })),
+      });
+      return call.fulfill({ json: { id: 112 } });
+    });
+    await viewport(1280);
+    await p.locator('[data-do="view"][data-id="Learning"]').click();
+    const compare = p.locator('[data-do="compare"]').first();
+    await compare.click();
+    const proposal = button("Suggest rule");
+    await proposal.waitFor();
+    const panel = p.locator("#comparison");
+    assert.deepEqual(await panel.locator(".review-quote").allTextContents(), [
+      left.text,
+      right.text,
+    ]);
+    const explanation = await panel.innerText();
+    assert.ok(explanation.includes(pair.reason));
+    assert.match(explanation, /0\.921.*0\.830/);
+    assert.equal(await panel.locator("a b").count(), 0);
+    assert.equal(
+      await panel.locator("a").last().getAttribute("href"),
+      "#task/24/activity",
+    );
+    assert.equal(await panel.locator("input:checked").count(), 0);
+    assert.ok(await proposal.isDisabled());
+    for (const width of [1280, 320]) await viewport(width);
+    await panel.locator('input[name="wording"][value="right"]').check();
+    assert.ok(await proposal.isEnabled());
+    assert.deepEqual(decisions, []);
+    await proposal.click();
+    await evidence.filter({ hasText: "Confirmed paraphrase" }).waitFor();
+    assert.equal(await rule.inputValue(), right.text);
+    const confirm = { op: "related", left: 21, right: 24, choice: "right" };
+    assert.deepEqual(decisions, [confirm]);
+    await button("Back").click();
+    await compare.click();
+    await button("Keep separate").click();
+    await compare.waitFor({ state: "detached" });
+    assert.deepEqual(decisions, [
+      confirm,
+      { op: "related", left: 25, right: 26, choice: "separate" },
+    ]);
+    console.log(
+      "Related corrections, manual wording and separate decisions passed",
+    );
+
     console.log(
       "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",
     );

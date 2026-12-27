@@ -473,7 +473,12 @@ function changes(t) {
   const r = item.review;
   const filename = Object.keys(item.files)[0];
   const snapshot = `<p>${btn("tab", "Browse files", "", "Files")}</p>`;
-  const refs = revisions(t, r?.commit) + codeScope();
+  const refs =
+    revisions(t, r?.commit) +
+    codeScope() +
+    (fileScope(item.scope)
+      ? "<p>Static checks only. Run the project tests before merging.</p>"
+      : "");
   if (!r) {
     if (item.scope) return refs + snapshot;
     const note = t.sourceRev
@@ -495,7 +500,7 @@ function changes(t) {
     (files.length ? files.map((f) => f.patch).join("") : snapshot) +
     `<div class="compare" id="checks" tabindex="-1"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
  ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
- <details data-seq="test-log" class="test-log"><summary>Test output</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
+ <details data-seq="test-log" class="test-log"><summary>${fileScope(item.scope) ? "Check details" : "Test output"}</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
   );
 }
 
@@ -813,14 +818,19 @@ function sourceLabel(rev) {
 function docsNote(rev) {
   return `<p>${sourceLabel(rev)} · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
 }
+const fileScope = (scope) => scope?.id.startsWith("files-");
 function scopeInfo(scope) {
   const files = scope.files
     .map((path) => `<code>${esc(path)}</code>`)
     .join(" ");
+  const staticOnly = fileScope(scope);
+  const verification = staticOnly
+    ? "Relay skips builds and test runs."
+    : "Relay runs the build and checks in isolation.";
   return `<div class="scope-info">
     <div class="scope-files">Editable ${files}</div>
-    <div>Checks · ${esc(scope.checks)}</div>
-    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local. Relay runs the build and checks in isolation.</div>
+    <div>${staticOnly ? "" : "Checks · "}${esc(scope.checks)}</div>
+    <div>The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local. ${verification}</div>
   </div>`;
 }
 function scopeNote(rev, scope) {
@@ -832,7 +842,8 @@ function codeScope(rev) {
   return `<details class="code-scope" data-seq="code-scope"><summary>${title} · ${esc(item.scope.label)}</summary>${scopeInfo(item.scope)}</details>`;
 }
 const projectPlan = (project) => cfg.plans?.find((p) => p.project === project);
-const progress = (m) => `${m.done}/${m.total} reviews accepted`;
+const progress = (m) =>
+  `${m.done}/${m.total} ${m.total === 1 ? "review" : "reviews"} accepted`;
 function planButton({ current }) {
   return btn(
     "plan",
@@ -854,6 +865,31 @@ function planSnapshot(plan, preview = false) {
     ${title ? `<div>Milestone</div><div class="plan-text">${esc(title)}</div>` : ""}
   </details>`;
 }
+function milestonePanel(m, label = m.title) {
+  return `<details class="milestone" data-milestone="${m.id}" data-seq="milestone-${m.id}">
+    <summary>${esc(label)} <small>${progress(m)}</small></summary>
+    <div aria-live="polite"></div></details>`;
+}
+function milestoneTasks({ counts, tasks, omitted }) {
+  if (!tasks.length) return "No tasks attached.";
+  const status = stages
+    .filter((stage) => counts[stage])
+    .map(
+      (stage) =>
+        `${counts[stage]} ${stage === "Review" ? "in review" : stage.toLowerCase()}`,
+    )
+    .join(" · ");
+  const rows = tasks.map((t) => {
+    const view = t.checks ? "changes" : "activity";
+    const checks = t.checks ? ` · ${t.passed}/${t.checks} checks passed` : "";
+    return `<a href="#task/${t.id}/${view}" target="_blank" rel="noopener" title="Open task in a new tab">
+      <span class="worker"><i class="${esc(t.stage)}"></i>${esc(t.stage)}${t.priority ? ico("star") : ""}${checks}</span>
+      <strong>${esc(t.title)} ↗</strong>
+      ${t.files.length ? `<small>${esc(t.files.join(" · "))}</small>` : ""}
+    </a>`;
+  });
+  return `<small>${status}</small>${rows.join("")}${omitted ? `<small>Showing ${tasks.length} of ${tasks.length + omitted} tasks</small>` : ""}`;
+}
 function editPlan(plan) {
   const { project, rev, brief, current, history } = plan;
   const fields = $("#fields"),
@@ -862,14 +898,33 @@ function editPlan(plan) {
   fields.innerHTML = `<h2>Project plan</h2><small class="plan-hint">${esc(project)} · New tasks include this plan only when you choose it.</small>
     <label class="plan-field"><span>Project brief<small></small></span><textarea rows="4" name="brief"></textarea></label>
     <label class="plan-field"><span>Current milestone<small></small></span><input type="text" name="title"></label>
-    ${current ? `<div class="milestone-actions"><small>${progress(current)}</small><button type="button" id="close-milestone">Close milestone…</button></div>` : ""}
+    ${current ? `<div class="milestone-actions">${milestonePanel(current, "Summary")}<button type="button" id="close-milestone">Close milestone…</button></div>` : ""}
     ${
       history.length
         ? `<details class="past-plans" data-seq="past"><summary>Past milestones · ${history.length}</summary>
-      ${history.map((m) => `<div>${esc(m.title)}<small>${progress(m)}</small></div>`).join("")}</details>`
+      ${history.map((m) => milestonePanel(m)).join("")}</details>`
         : ""
     }
     <div role="alert" class="plan-error"></div>`;
+  for (const panel of fields.querySelectorAll(".milestone")) {
+    let request = 0;
+    panel.ontoggle = async () => {
+      if (!panel.open) return;
+      const target = panel.lastElementChild;
+      const tick = ++request;
+      target.textContent = "Loading tasks…";
+      try {
+        const result = await api(
+          `milestone/${panel.dataset.milestone}?project=${encodeURIComponent(project)}`,
+        );
+        if (tick !== request) return;
+        panel.querySelector("summary small").textContent = progress(result);
+        target.innerHTML = milestoneTasks(result);
+      } catch (e) {
+        if (tick === request) target.textContent = e.message;
+      }
+    };
+  }
   const description = $('#fields [name="brief"]');
   const milestone = $('#fields [name="title"]');
   const close = $("#close-milestone");
@@ -999,7 +1054,12 @@ function form(op) {
         : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>",
       "Follow-up task",
     ],
-    assign: ["Assign a model", "Assign", '<div class="provider-picker"></div>'],
+    assign: [
+      "Assign a model",
+      "Assign",
+      '<div class="provider-picker"></div>' +
+        (item?.scope ? scopeNote(t.sourceRev, item.scope) : ""),
+    ],
     start: [
       "Start worker",
       "Start",

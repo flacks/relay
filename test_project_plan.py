@@ -13,6 +13,8 @@ class ProjectPlan(unittest.TestCase):
         c = self.c = self.enterContext(closing(sqlite3.connect(":memory:")))
         c.row_factory = sqlite3.Row
         c.execute("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")
+        c.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT)")
+        c.execute("CREATE TABLE git_reviews(run INTEGER PRIMARY KEY,result TEXT)")
         c.execute("BEGIN IMMEDIATE")
         plan.init(c)
         self.project = "SubQ Proxy"
@@ -32,8 +34,8 @@ class ProjectPlan(unittest.TestCase):
             self.c, {"op": "close-milestone", "project": self.project, "rev": rev}
         )
 
-    def task(self, project=None):
-        data = {"project": project or self.project, "stage": "Ready"}
+    def task(self, project=None, **fields):
+        data = {"project": project or self.project, "stage": "Ready", **fields}
         return self.c.execute(
             "INSERT INTO tasks(data) VALUES(?)", (json.dumps(data),)
         ).lastrowid
@@ -54,6 +56,92 @@ class ProjectPlan(unittest.TestCase):
                 "history": [],
             },
         )
+
+    def test_summary_counts_all_but_shows_work_first_and_recent_acceptances(self):
+        c = self.c
+        mid = self.save()["current"]["id"]
+        self.assertEqual(plan.summary(c, self.project, mid)["tasks"], [])
+        for wrong in [True, -1, 0, 2**63, 1.0, "1", mid + 1]:
+            with self.assertRaises(ValueError):
+                plan.summary(c, self.project, wrong)
+        for project in [None, [], "Other", ""]:
+            with self.assertRaises(ValueError):
+                plan.summary(c, project, mid)
+
+        def attach(stage, pinned=False):
+            tid = self.task(title="Selected", stage=stage, priority=pinned)
+            plan.attach(c, tid, self.project, 1)
+            return tid
+
+        pin, ready = attach("Ready", True), attach("Ready")
+        active = [attach(stage) for stage in ("Working", "Blocked", "Review")]
+        accepted = [attach("Done") for _ in range(15)]
+        for tid in reversed(accepted):
+            c.execute("INSERT INTO events(task,kind) VALUES(?,'accepted')", (tid,))
+        self.task(title="Unrelated")
+        self.close(1)
+        self.save(rev=2)
+        plan.attach(c, self.task(title="New goal"), self.project, 3)
+        before = c.total_changes
+        result = plan.summary(c, self.project, mid)
+        self.assertEqual(c.total_changes, before)
+        self.assertTrue(result["closed"])
+        self.assertEqual(
+            (result["total"], result["done"], result["omitted"]), (20, 15, 8)
+        )
+        self.assertEqual(
+            result["counts"],
+            {"Ready": 2, "Working": 1, "Blocked": 1, "Review": 1, "Done": 15},
+        )
+        ids = [task["id"] for task in result["tasks"]]
+        self.assertCountEqual(ids[:3], active)
+        self.assertEqual(ids[3:], [pin, ready, *accepted[:7]])
+
+    def test_summary_includes_only_the_current_matching_review_metadata(self):
+        c = self.c
+        mid = self.save()["current"]["id"]
+        patch = {"path": "lib/options.blood", "diff": "private"}
+        tests = [{"pass": True, "detail": "private"}, {"pass": False}]
+        review = {"base": "a", "commit": "b", "patches": [patch], "tests": tests}
+
+        def report(stage="Done", edit=True, **overrides):
+            tid = self.task(
+                title="Validate",
+                stage=stage,
+                edit=edit,
+                base="a",
+                commit="b" if edit else "",
+                brief="private",
+            )
+            plan.attach(c, tid, self.project, 1)
+            run = c.execute(
+                "INSERT INTO events(task,kind) VALUES(?,'started')", (tid,)
+            ).lastrowid
+            c.execute(
+                "INSERT INTO git_reviews VALUES(?,?)",
+                (run, json.dumps({**review, **overrides})),
+            )
+            return tid
+
+        ok = report()
+        findings = report("Review", False, commit="", patches=[])
+        stale = report()
+        c.execute("INSERT INTO events(task,kind) VALUES(?,'started')", (stale,))
+        for stage in ("Ready", "Working", "Blocked"):
+            report(stage)
+        report(commit="different")
+        report(base="different")
+        result = plan.summary(c, self.project, mid)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("Check aliases", json.dumps(result))
+        tasks = {t["id"]: t for t in result["tasks"]}
+        self.assertEqual(tasks[ok]["files"], [patch["path"]])
+        self.assertEqual(tasks[findings]["files"], [])
+        for tid, task in tasks.items():
+            expected = (1, 2) if tid in (ok, findings) else (0, 0)
+            self.assertEqual((task["passed"], task["checks"]), expected)
+            if tid != ok:
+                self.assertEqual(task["files"], [])
 
     def test_renaming_closing_and_tracking_the_original_tasks(self):
         c = self.c

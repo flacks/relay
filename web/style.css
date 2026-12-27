@@ -364,14 +364,48 @@ header button {
   margin-top: 10px;
   color: var(--orange);
 }
-.past-plans div,
+.past-plans > .milestone,
 .plan-snapshot[open] {
   border-top: 1px solid var(--line);
   margin-top: 8px;
   padding-top: 8px;
 }
-.past-plans small {
-  display: block;
+.milestone {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.milestone[open] {
+  width: 100%;
+}
+.milestone summary {
+  padding: 6px 0;
+  color: var(--ink);
+}
+.milestone summary small {
+  display: inline-block;
+  margin-left: 5px;
+}
+.milestone > div {
+  display: grid;
+  gap: 6px;
+  color: var(--soft);
+}
+.milestone a {
+  display: grid;
+  gap: 3px;
+  background: var(--paper);
+  color: var(--ink);
+  text-decoration: none;
+  border-radius: 8px;
+  border-left: 2px solid var(--line);
+  padding: 9px 12px;
+}
+.milestone a:hover,
+.milestone a:focus-visible {
+  border-color: var(--orange);
+}
+.milestone a strong {
+  font-weight: 580;
 }
 .plan-snapshot div:not(.plan-text) {
   color: var(--soft);

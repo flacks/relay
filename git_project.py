@@ -7,12 +7,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
 import isolated_build as blood
 import parcel
+import project_bundle
 import subq_checks
 
 DOCS = "Relay docs"
@@ -67,8 +69,62 @@ EXTERNAL = {
 }
 
 
+def selected(scope):
+    return isinstance(scope, str) and bool(re.fullmatch("files-[0-9a-f]{16}", scope))
+
+
+def external(scope):
+    return selected(scope) or scope in EXTERNAL
+
+
+def selection(scope, files):
+    # Bind the allowlist to the saved task, even after bundle replacement.
+    if project_bundle.files_scope(files) != scope:
+        raise ValueError("Selected paths differ from the saved project scope.")
+    return project_bundle.file_paths(files)
+
+
+def _invalid_constant(value):
+    raise ValueError("Nonstandard JSON number.")
+
+
+def file_checks(tree, paths):
+    """Check static data only. No scripts, imports or repository-defined hooks."""
+    results = []
+    for path in paths:
+        text = (tree / path).read_text()
+        suffix = Path(path).suffix.lower()
+        error = ""
+        detail = "Text checked for conflict markers"
+        try:
+            if any(
+                line.startswith(("<<<<<<< ", ">>>>>>> ")) for line in text.splitlines()
+            ):
+                error = "Resolve conflict markers"
+            elif suffix == ".json":
+                json.loads(text, parse_constant=_invalid_constant)
+                detail = "JSON syntax checked"
+            elif suffix == ".toml":
+                tomllib.loads(text)
+                detail = "TOML syntax checked"
+        except (ValueError, RecursionError):
+            error = f"Invalid or deeply nested {suffix[1:].upper()}"
+        results.append({"name": path, "pass": not error, "detail": error or detail})
+    return results
+
+
+def selected_scope(scope, files):
+    paths = selection(scope, files)
+    return CodeScope(
+        "Selected files",
+        paths,
+        "Text checks and JSON/TOML syntax only",
+        lambda tree: file_checks(tree, paths),
+    )
+
+
 def is_code(task):
-    return task["project"] == CODE or task.get("scope") in EXTERNAL
+    return task["project"] == CODE or external(task.get("scope"))
 
 
 def is_pinned(task):
@@ -81,17 +137,21 @@ def code_scope(key):
     return SCOPES[key or DEFAULT_SCOPE]
 
 
-def scope_info(task):
-    if not is_code(task):
-        return None
-    key = task.get("scope") or DEFAULT_SCOPE
-    return task_scope(task).describe(key)
+def scope_id(task):
+    return (task.get("scope") or DEFAULT_SCOPE) if is_code(task) else None
 
 
-def task_scope(task):
+def scope_info(task, files):
+    key = scope_id(task)
+    return task_scope(task, files).describe(key) if key else None
+
+
+def task_scope(task, files):
     key = task.get("scope", "")
     if task["project"] == CODE:
         return code_scope(key)
+    if selected(key):
+        return selected_scope(key, files)
     if key not in EXTERNAL:
         raise ValueError("No registered checks for this scope.")
     return EXTERNAL[key]
@@ -139,10 +199,10 @@ def git(repo, *args, message=None):
 
 
 def repository(state, project=PROJECT, source_rev="", scope=""):
-    if project in PINNED or scope in EXTERNAL:
+    if project in PINNED or external(scope):
         if not re.fullmatch("[0-9a-f]{40}", source_rev):
             raise ValueError("No pinned source revision.")
-        if scope in EXTERNAL:
+        if external(scope):
             # Never use a display name as a filesystem path.
             return state / f"project-{project.encode().hex()}-{scope}-{source_rev}"
         return state / (("docs-" if project == DOCS else "code-") + source_rev)
@@ -157,7 +217,9 @@ def task_repository(state, task):
     )
 
 
-def writable(project, scope=""):
+def writable(project, scope="", files=None):
+    if selected(scope):
+        return selection(scope, files)
     if project == CODE:
         return code_scope(scope).files
     if project == DOCS:
@@ -167,11 +229,11 @@ def writable(project, scope=""):
     return REGISTERED[project].keys()
 
 
-def pinned_inputs(project, scope=""):
+def pinned_inputs(project, scope="", files=None):
+    if selected(scope):
+        return selection(scope, files)
     if scope in EXTERNAL:
-        from project_bundle import PROFILES
-
-        return PROFILES[scope]
+        return project_bundle.PROFILES[scope]
     if project == CODE:
         return blood.RELAY_SOURCES
     return writable(project)
@@ -180,9 +242,11 @@ def pinned_inputs(project, scope=""):
 def seed(state, project, source_rev="", snapshot=None, scope=""):
     """Initialise only under the lab state directory. No discovery or remotes."""
     repo = repository(state, project, source_rev, scope)
-    pinned = project in PINNED or scope in EXTERNAL
+    pinned = project in PINNED or external(scope)
     if pinned:
-        if not snapshot or set(snapshot) != set(pinned_inputs(project, scope)):
+        if not snapshot or set(snapshot) != set(
+            pinned_inputs(project, scope, snapshot)
+        ):
             raise ValueError("Incomplete source snapshot.")
         sources = snapshot
     else:
@@ -195,7 +259,11 @@ def seed(state, project, source_rev="", snapshot=None, scope=""):
             for name, body in sources.items():
                 (tmp / name).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / name).write_text(body)
-            code = [p for p in sources if not p.startswith("docs/")]
+            code = [
+                p
+                for p in sources
+                if project != parcel.PROJECT or not p.startswith("docs/")
+            ]
             git(tmp, "add", "--", *code)
             subject = (
                 f"{project} from {source_rev}"
@@ -224,13 +292,19 @@ def history(state, task):
     if not task.get("base"):
         return []
     project = task["project"]
-    paths = sorted(
-        [*writable(project, task.get("scope", "")), *READ_ONLY.get(project, {})]
-    )
+    repo = task_repository(state, task)
+    key = task.get("scope", "")
+    if selected(key):
+        paths = selection(
+            key,
+            git(repo, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines(),
+        )
+    else:
+        paths = sorted([*writable(project, key), *READ_ONLY.get(project, {})])
     tip = task.get("commit") or task["base"]
     if not re.fullmatch("[0-9a-f]{40}", tip):
         raise ValueError("Missing task revision.")
-    return recent_commits(task_repository(state, task), tip, paths)
+    return recent_commits(repo, tip, paths)
 
 
 def recent_commits(repo, tip, paths):
@@ -281,7 +355,11 @@ def verify(state, task, files, docs_suite=None):
             raise ValueError("No Markdown checks configured.")
         return compare(repo, task, files, docs_suite, "Markdown checks")
     if is_code(task):
-        scope = task_scope(task)
+        scope = task_scope(task, files)
+        if selected(task.get("scope")):
+            return compare(
+                repo, task, files, scope.run, "static file checks (no build)"
+            )
         label = (
             "isolated Relay checks" if project == CODE else "isolated project checks"
         )
@@ -302,18 +380,23 @@ def verify_source_base(repo, base, names, inputs):
     if modes != {name: "100644" for name in inputs}:
         raise ValueError("Unexpected project build files.")
     fixed = [name for name in inputs if name not in names]
-    if git(repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed):
+    if fixed and git(
+        repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed
+    ):
         raise ValueError("Pinned build inputs changed.")
 
 
 def compare(repo, task, files, suite, suite_name):
-    names = sorted(writable(task["project"], task.get("scope", "")))
+    names = sorted(writable(task["project"], task.get("scope", ""), files))
     base = task["base"]
     if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
     if is_code(task):
         verify_source_base(
-            repo, base, names, pinned_inputs(task["project"], task.get("scope", ""))
+            repo,
+            base,
+            names,
+            pinned_inputs(task["project"], task.get("scope", ""), files),
         )
     with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"

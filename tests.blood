@@ -98,3 +98,12 @@ test "a pinned file at the limit leaves space for the selected plan and latest d
     assert prompt.contains("Milestone: Validate options")
     assert prompt.contains("follow the last instruction")
 }
+
+test "selected source prompts disclose static checks without promising a build" {
+    let job=Task{project:"Sample",scope:"files-0123456789abcdef",title:"Review options"}
+    let prompt=context(Input{task:job,snapshots:[Snapshot{path:"web/Cargo.toml",text:"[package]"}]})
+    assert prompt.contains("no build or code execution")
+    assert prompt.contains("Read only. Never edit.")
+    assert prompt.contains("web/Cargo.toml")
+    assert !prompt.contains("docs.blood")
+}

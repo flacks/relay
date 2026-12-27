@@ -1,5 +1,7 @@
 """Project milestones and the instructions attached to each task at creation."""
 
+import json
+
 
 def init(c):
     c.execute("""CREATE TABLE IF NOT EXISTS project_plans(
@@ -45,6 +47,80 @@ def read(c, project):
         else:
             result["current"] = item
     return result
+
+
+def summary(c, project, milestone_id):
+    """Count every attached task. Read receipts only for the visible reviews."""
+    if type(milestone_id) is not int or not 0 < milestone_id < 2**63:
+        raise ValueError("Invalid milestone ID.")
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError("Choose a project.")
+    args = (milestone_id, project)
+    milestone = c.execute(
+        "SELECT id,project,title,closed FROM milestones WHERE id=? AND project=?", args
+    ).fetchone()
+    if not milestone:
+        raise ValueError("Unknown milestone for this project.")
+
+    members = """
+        FROM task_plans a JOIN tasks t ON t.id=a.task
+        WHERE a.milestone=? AND json_extract(t.data,'$.project')=?
+    """
+    counts = dict(
+        c.execute(
+            "SELECT json_extract(t.data,'$.stage') AS stage,count(*) "
+            + members
+            + " GROUP BY stage",
+            args,
+        )
+    )
+    # Acceptance order can differ from task creation order.
+    rows = c.execute(
+        f"""
+        SELECT t.id,json_extract(t.data,'$.title') AS title,
+               json_extract(t.data,'$.stage') AS stage,
+               json_extract(t.data,'$.priority') AS priority,
+               json_extract(t.data,'$.base') AS base,
+               json_extract(t.data,'$.commit') AS oid
+        {members}
+        ORDER BY stage='Done',stage='Ready',
+                 CASE WHEN stage='Done' THEN
+                    (SELECT max(seq) FROM events WHERE task=t.id AND kind='accepted')
+                 ELSE priority END DESC,t.id DESC LIMIT 12
+        """,
+        args,
+    )
+    tasks = []
+    for row in rows:
+        item = {key: row[key] for key in ("id", "title", "stage")}
+        item.update(priority=bool(row["priority"]), files=[], passed=0, checks=0)
+        tasks.append(item)
+        if row["stage"] not in ("Review", "Done") or not row["base"]:
+            continue
+        receipt = c.execute(
+            """SELECT result FROM git_reviews WHERE run=(
+                   SELECT max(seq) FROM events WHERE task=? AND kind='started'
+               )""",
+            (row["id"],),
+        ).fetchone()
+        if receipt:
+            review = json.loads(receipt[0])
+            if review["base"] == row["base"] and review["commit"] == row["oid"]:
+                item.update(
+                    files=[patch["path"] for patch in review["patches"]],
+                    passed=sum(test["pass"] for test in review["tests"]),
+                    checks=len(review["tests"]),
+                )
+    total = sum(counts.values())
+    return {
+        **milestone,
+        "closed": bool(milestone["closed"]),
+        "counts": counts,
+        "total": total,
+        "done": counts.get("Done", 0),
+        "tasks": tasks,
+        "omitted": total - len(tasks),
+    }
 
 
 def _checked(c, project, rev):

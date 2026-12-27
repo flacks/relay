@@ -45,7 +45,7 @@ def load_projects(directory):
         bundle = project_bundle.load(path)
         name = bundle["project"]
         key = bundle["profile"]
-        if name.casefold() in reserved or key not in git_project.EXTERNAL:
+        if name.casefold() in reserved or key not in project_bundle.PROFILE_NAMES:
             raise ValueError("Duplicate project name or missing project checks.")
         reserved.add(name.casefold())
         bundles[name] = bundle
@@ -234,6 +234,16 @@ def available_scopes():
     ]
 
 
+def bundle_key(bundle):
+    if bundle["profile"] == "files":
+        return project_bundle.files_scope(bundle["files"])
+    return bundle["profile"]
+
+
+def available(bundle):
+    return bundle["profile"] == "files" or bool(os.environ.get("RELAY_BUILD_TOOLS"))
+
+
 def registered_projects():
     """The catalog discloses file names and test policy, never source text."""
     scopes = available_scopes()
@@ -246,24 +256,30 @@ def registered_projects():
                 "scopes": scopes,
             }
         )
-    if os.environ.get("RELAY_BUILD_TOOLS"):
-        for project, bundle in PROJECT_BUNDLES.items():
-            key = bundle["profile"]
+    for project, bundle in PROJECT_BUNDLES.items():
+        if available(bundle):
+            key = bundle_key(bundle)
+            scope = git_project.task_scope(
+                {"project": project, "scope": key}, bundle["files"]
+            )
             result.append(
                 {
                     "project": project,
                     "revision": bundle["revision"],
-                    "scopes": [git_project.EXTERNAL[key].describe(key)],
+                    "scopes": [scope.describe(key)],
                 }
             )
     return result
 
 
 def valid_edit(project, files, scope=""):
+    limit = project_bundle.MAX_SOURCE
+    if git_project.selected(scope):
+        limit -= sum(map(len, files))
     return (
-        set(files) == set(git_project.writable(project, scope))
-        and all("\x00" not in v and "\r" not in v for v in files.values())
-        and sum(len(v.encode()) for v in files.values()) <= 13000
+        set(files) == set(git_project.writable(project, scope, files))
+        and not any(re.search(r"[\x00-\x08\x0b-\x1f\x7f]", v) for v in files.values())
+        and sum(len(v.encode()) for v in files.values()) <= limit
     )
 
 
@@ -288,10 +304,10 @@ def new(
         raise ValueError("Choose a project and a short task title.")
     files = PROJECTS.get(project)
     if bundle is not None:
-        if not os.environ.get("RELAY_BUILD_TOOLS"):
+        if not available(bundle):
             raise ValueError("Project checks unavailable.")
         if not parent and (
-            scope != bundle["profile"] or source_rev != bundle["revision"]
+            scope != bundle_key(bundle) or source_rev != bundle["revision"]
         ):
             raise ValueError("Project snapshot changed. Refresh the project list.")
     elif project == git_project.CODE and not parent:
@@ -305,7 +321,10 @@ def new(
         )
         if not snapshot or (bundle is None and SOURCE["revision"] != source_rev):
             raise ValueError("Source snapshot changed. Reload the board.")
-        files = {path: snapshot[path] for path in git_project.writable(project, scope)}
+        files = {
+            path: snapshot[path]
+            for path in git_project.writable(project, scope, snapshot)
+        }
     elif not tracked and source_rev:
         raise ValueError("This project has no source snapshot.")
     choice = assignment or adapters.DEFAULT
@@ -326,7 +345,7 @@ def new(
         source_rev = source.get("sourceRev", "")
         if git_project.is_code(source):
             scope = source.get("scope") or git_project.DEFAULT_SCOPE
-            if bundle is not None and bundle["profile"] != scope:
+            if bundle is not None and bundle_key(bundle) != scope:
                 raise ValueError("Project policy changed. Start a new task.")
         choice = {k: source[k] for k in adapters.DEFAULT if k in source}
         files = json.loads(
@@ -500,19 +519,12 @@ def change(data):
             current = task(check_db, data["id"])
         # A tab from before scopes were introduced describes every code
         # task as docs.blood. It cannot confirm a different set of files.
-        scope = git_project.scope_info(current)
+        scope = git_project.scope_id(current)
         if scope and current["project"] != git_project.CODE:
             active = PROJECT_BUNDLES.get(current["project"])
-            if (
-                not active
-                or active["profile"] != scope["id"]
-                or not os.environ.get("RELAY_BUILD_TOOLS")
-            ):
+            if not active or bundle_key(active) != scope or not available(active):
                 raise ValueError("This project is no longer registered.")
-        if (
-            scope
-            and data.get("expectedScope", git_project.DEFAULT_SCOPE) != scope["id"]
-        ):
+        if scope and data.get("expectedScope", git_project.DEFAULT_SCOPE) != scope:
             raise ValueError("Refresh the task and confirm its edit scope.")
         adapters.selection(current)
         adapters.check_route(current["worker"], data)
@@ -985,14 +997,14 @@ def cli(args):
         with transaction() as c:
             current = task(c, int(args[1]))
             worker = current["worker"]
-            scope = git_project.scope_info(current)
+            scope = git_project.scope_id(current)
         return {
             "op": op,
             "id": int(args[1]),
             "rev": int(args[2]),
             "confirm": len(args) == 4,
             "expectedLive": adapters.live(worker),
-            **({"expectedScope": scope["id"]} if scope else {}),
+            **({"expectedScope": scope} if scope else {}),
         }
     if op == "accept" and len(args) == 4:
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
@@ -1016,7 +1028,7 @@ def cli(args):
         if args[1] in PROJECT_BUNDLES:
             bundle = PROJECT_BUNDLES[args[1]]
             result["sourceRev"] = bundle["revision"]
-            result.setdefault("scope", bundle["profile"])
+            result.setdefault("scope", bundle_key(bundle))
         if args[1] in git_project.PINNED and pinned_snapshot(
             args[1], result.get("scope", "")
         ):
@@ -1035,6 +1047,18 @@ def download(tid, expected):
         t = task(c, tid)
         run = last_start(c, tid)
         return git_project.approved_patch(DB.parent, t, run, receipt(c, run), expected)
+
+
+def milestone(project, mid=None):
+    if not any(row["project"] == project for row in registered_projects()):
+        raise ValueError("Choose a registered code project.")
+    with transaction() as c:
+        if mid is None:
+            current = project_plan.read(c, project)["current"]
+            if not current:
+                raise ValueError("No current milestone.")
+            mid = current["id"]
+        return project_plan.summary(c, project, mid)
 
 
 def read(path, before=2**63 - 1):
@@ -1101,7 +1125,7 @@ def read(path, before=2**63 - 1):
             events, more = log(c, tid, before)
             return {
                 "task": t,
-                "scope": git_project.scope_info(t),
+                "scope": git_project.scope_info(t, files),
                 "plan": project_plan.snapshot(c, tid),
                 "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
                 "investigation": investigation(c, tid)
@@ -1205,6 +1229,14 @@ class Browser(BaseHTTPRequestHandler):
                         raise ValueError("Choose a registered code project.")
                     with transaction() as c:
                         result = project_plan.read(c, data[1])
+                elif (
+                    path == "/api/cli"
+                    and data[0] == "milestone"
+                    and len(data) in (2, 3)
+                ):
+                    result = milestone(
+                        data[1], int(data[2]) if len(data) == 3 else None
+                    )
                 elif path == "/api/cli" and data == ["projects"]:
                     result = registered_projects()
                 elif path == "/api/cli" and data == ["scopes"]:
@@ -1231,6 +1263,11 @@ class Browser(BaseHTTPRequestHandler):
                     "text/x-patch",
                     f"relay-{match[1]}-{match[2][:9]}.patch",
                 )
+            elif match := re.fullmatch(r"/api/milestone/([1-9][0-9]{0,17})", path):
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) != {"project"} or len(query["project"]) != 1:
+                    raise ValueError("Choose one project.")
+                result = milestone(query["project"][0], int(match[1]))
             elif path.startswith("/peek/"):
                 name = path[6:] or "index.html"
                 if name not in PEEK_ASSETS or not (PEEK / name).is_file():

@@ -226,3 +226,164 @@ class Registration(unittest.TestCase):
             self.assertIn("updated", inspect(child)["files"][PATH])
             self.assertNotIn("apples", inspect(child)["context"])
             self.assertEqual(child["scope"], KEY)
+
+
+class SelectedFiles(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(host, "DB", root / "state.db"))
+        self.enterContext(patch.object(host, "SOURCE", None))
+        self.enterContext(
+            patch.dict(os.environ, RELAY_BUILD_TOOLS="", RELAY_CODEX_SOCKET="")
+        )
+        self.project = "Sample"
+        self.files = {
+            "docs/guide.md": "Section\n=======\n",
+            "web/ui.json": '{"x":1}\n',
+            "web/Cargo.toml": "x=1\n",
+        }
+        self.bundle = {
+            "project": self.project,
+            "profile": "files",
+            "revision": PIN,
+            "files": self.files,
+        }
+        (root / "relay-project-sample").write_text(json.dumps(self.bundle))
+        self.enterContext(
+            patch.object(host, "PROJECT_BUNDLES", host.load_projects(root))
+        )
+        host.init()
+        self.add = host.cli(["add", self.project, "Review selected files"])
+        self.key = self.add["scope"]
+
+    def execute(self, t, edits=()):
+        tid = t["id"]
+        with patch.object(host.threading, "Thread"):
+            host.change(
+                {
+                    **host.cli(["start", str(tid), str(t["rev"]), "--confirm-cloud"]),
+                    "edit": bool(edits),
+                }
+            )
+        with host.transaction() as c:
+            run = host.last_start(c, tid)
+        replies = ([{"action": "patch", "edits": edits}] if edits else []) + [
+            {"action": "finish", "summary": "Fixture report"}
+        ]
+        with patch.object(host, "completion", side_effect=map(json.dumps, replies)):
+            host.work(tid, run)
+        return inspect(t)
+
+    def test_static_review_edit_and_follow_up(self):
+        config = host.read("/api/settings")
+        self.assertEqual(
+            [item["project"] for item in config["registered"]], [self.project]
+        )
+        scope = config["registered"][0]["scopes"][0]
+        self.assertRegex(scope["id"], "^files-[0-9a-f]{16}$")
+        self.assertEqual(scope["id"], self.key)
+        self.assertEqual(list(scope["files"]), sorted(self.files))
+        self.assertNotIn("Section", str(config))
+        host.change(
+            {
+                "op": "plan",
+                "rev": 0,
+                "project": self.project,
+                "title": "Test",
+                "brief": "Inspect both data files.",
+            }
+        )
+        card = host.change({**self.add, "planRev": 1})
+        view = inspect(card)
+        self.assertEqual(view["files"], self.files)
+        self.assertIn("no build or code execution", view["context"])
+        self.assertEqual(view["scope"], scope)
+        self.assertIn(
+            "docs/guide.md", host.read(f"/api/commits/{card['id']}")[0]["paths"]
+        )
+        view = self.execute(
+            card,
+            [
+                {"path": "web/ui.json", "before": "1", "after": "2"},
+                {
+                    "path": "docs/guide.md",
+                    "before": "Section",
+                    "after": "Updated section",
+                },
+            ],
+        )
+        t = view["task"]
+        self.assertEqual(t["stage"], "Review")
+        self.assertTrue(view["review"]["passed"])
+        self.assertIn("no build", view["review"]["summary"])
+        self.assertEqual(host.milestone(self.project)["tasks"][0]["passed"], 3)
+        done = host.change(
+            {"op": "accept", "id": t["id"], "rev": t["rev"], "oid": t["commit"]}
+        )
+        self.assertEqual(host.download(t["id"], t["commit"]), view["review"]["diff"])
+        summary = host.milestone(self.project)
+        self.assertEqual(summary["done"], 1)
+        self.assertEqual(summary["tasks"][0]["files"], ["docs/guide.md", "web/ui.json"])
+        child = host.change(
+            {"op": "fork", "id": done["id"], "rev": done["rev"], "text": "Recheck"}
+        )
+        self.assertEqual(child["base"], t["commit"])
+        follow = self.execute(child)
+        self.assertEqual(follow["task"]["stage"], "Review")
+        self.assertEqual(follow["files"]["web/ui.json"], '{"x":2}\n')
+        self.assertNotIn("Inspect both data files.", follow["context"])
+        self.assertEqual(summary, host.milestone(self.project, summary["id"]))
+
+    def test_changing_selected_paths_at_same_pin_keeps_history_but_requires_new_consent(
+        self,
+    ):
+        old = host.change(self.add)
+        replacement = {"docs/new.md": "Replacement\n"}
+        host.PROJECT_BUNDLES[self.project]["files"] = replacement
+        with self.assertRaises(ValueError):
+            host.change(self.add)
+        with self.assertRaises(ValueError):
+            host.change(host.cli(["start", str(old["id"]), "0", "--confirm-cloud"]))
+        self.assertEqual(inspect(old)["files"], self.files)
+        self.assertNotIn("Replacement", inspect(old)["context"])
+        new = host.change(host.cli(["add", self.project, "Fresh"]))
+        self.assertNotEqual(new["scope"], self.key)
+        self.assertEqual(inspect(new)["files"], replacement)
+        self.assertEqual(inspect(old)["scope"]["files"], tuple(sorted(self.files)))
+        with self.assertRaises(ValueError):
+            git_project.verify(host.DB.parent, new, self.files)
+        with self.assertRaises(ValueError):
+            host.change(
+                {
+                    **host.cli(["start", str(new["id"]), "0", "--confirm-cloud"]),
+                    "expectedScope": self.key,
+                }
+            )
+
+    def test_static_findings_and_invalid_edit(self):
+        self.files.update(
+            {
+                "web/ui.json": "NaN\n",
+                "web/Cargo.toml": "[bad\n",
+                "docs/guide.md": "<<<<<<< incoming\n",
+            }
+        )
+        host.PROJECT_BUNDLES[self.project]["files"] = self.files
+        result = self.execute(host.change(self.add))
+        self.assertEqual(result["task"]["stage"], "Review")
+        self.assertFalse(any(t["pass"] for t in result["review"]["tests"]))
+        self.assertFalse(result["review"]["commit"])
+        edit = self.execute(
+            host.change(self.add),
+            [{"path": "web/ui.json", "before": "NaN", "after": "{"}],
+        )
+        self.assertEqual(edit["task"]["stage"], "Blocked")
+        self.assertFalse(edit["task"]["commit"])
+
+    def test_static_profile_byte_limit_includes_paths(self):
+        limit = 13_000 - sum(map(len, self.files))
+        files = dict.fromkeys(self.files, "")
+        files["docs/guide.md"] = "x" * limit
+        self.assertTrue(host.valid_edit(self.project, files, self.key))
+        files["docs/guide.md"] += "x"
+        self.assertFalse(host.valid_edit(self.project, files, self.key))

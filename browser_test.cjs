@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.milestone,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -662,7 +662,10 @@ const assert = require("node:assert/strict");
             assert.equal(await files.nth(i).innerText(), path);
           assert.match(text, /only (this file|these files) and task context/);
           assert.match(text, /Other project files stay local/);
-          assert.match(text, /build and checks in isolation/);
+          if (scope.id.startsWith("files-")) {
+            assert.match(text, /skips builds and test runs/);
+            assert.doesNotMatch(text, /build and checks in isolation/);
+          } else assert.match(text, /build and checks in isolation/);
           assert.doesNotMatch(text, /README\.md|timer presets/);
         };
         // Only a task that explicitly opts in receives a saved plan.
@@ -688,6 +691,12 @@ const assert = require("node:assert/strict");
         await button("Save plan").click();
         await closed();
         assert.match(await plan.innerText(), /0\/0 accepted/);
+        const summary = p.locator(".milestone > summary");
+        const taskLink = p.locator(".milestone a");
+        await plan.click();
+        await summary.click();
+        await p.getByText("No tasks attached.", { exact: true }).waitFor();
+        await button("Cancel").click();
         await p.locator("#add").click();
         assert.ok(!(await include.isChecked()));
         await p.locator("#fields .plan-snapshot summary").click();
@@ -704,15 +713,27 @@ const assert = require("node:assert/strict");
         await p.locator("article .plan-snapshot summary").click();
         assert.equal(await snapshot.first().textContent(), description);
         assert.equal(await snapshot.last().textContent(), milestone);
+        const plannedID = new URL(p.url()).hash.split("/")[1];
         await viewport(1280);
         await filtered.click();
         await plan.click();
         assert.match(
           await p.locator("#fields").innerText(),
-          /0\/1 reviews accepted/,
+          /0\/1 review accepted/,
         );
         await brief.fill("An unsaved edit");
         assert.ok(await p.locator("#close-milestone").isDisabled());
+        await summary.click();
+        assert.match(await taskLink.innerText(), /Review the saved brief/);
+        assert.equal(
+          await taskLink.getAttribute("href"),
+          `#task/${plannedID}/activity`,
+        );
+        assert.equal(await taskLink.getAttribute("target"), "_blank");
+        assert.match(await p.locator(".milestone").innerText(), /1 ready/);
+        await viewport(320);
+        await summary.click();
+        assert.equal(await brief.inputValue(), "An unsaved edit");
         await brief.fill(description);
         await button("Close milestone…").click();
         await viewport(320);
@@ -722,7 +743,9 @@ const assert = require("node:assert/strict");
         assert.equal(await brief.inputValue(), description);
         assert.equal(await title.inputValue(), "");
         assert.equal(await p.locator(".past-plans[open]").count(), 0);
-        await p.locator(".past-plans summary").click();
+        await p.locator(".past-plans > summary").click();
+        await summary.click();
+        assert.match(await taskLink.innerText(), /Review the saved brief/);
         assert.ok(
           (await p.locator(".past-plans").innerText()).includes(milestone),
         );
@@ -862,6 +885,43 @@ const assert = require("node:assert/strict");
         console.log(
           "Single-scope project, independent revision and retained scope passed",
         );
+        // Generic profiles never claim a build or test run.
+        Object.assign(scope, {
+          id: "files-0123456789abcdef",
+          label: "Selected files",
+          files: ["docs/" + "a".repeat(110) + ".md", "config.toml"],
+          checks: "Text checks and JSON/TOML syntax only",
+        });
+        saved.task.scope = scope.id;
+        saved.files = {
+          [scope.files[0]]: "# Title",
+          "config.toml": "test = true",
+        };
+        settings.projects.push(external.project);
+        settings.registered.push(external);
+        await viewport(1280);
+        await p.reload();
+        await button("Start worker").waitFor();
+        await p.locator("#add").click();
+        await project.selectOption(external.project);
+        await verifyScope(note, scope, external.revision);
+        await viewport(320);
+        await button("Cancel").click();
+        for (const action of ["Assign", "Start worker"]) {
+          await button(action).click();
+          await verifyScope(p.locator("#fields"), scope, external.revision);
+          await viewport(320);
+          await button("Cancel").click();
+        }
+        await button("Changes").click();
+        await p.locator(".code-scope summary").click();
+        await verifyScope(p.locator("article"), scope, external.revision);
+        assert.match(
+          await p.locator("article").innerText(),
+          /Static checks only/,
+        );
+        await viewport(320);
+        console.log("Static file selection and scope disclosure passed");
       }
     } else assert.equal(await sourceLink.count(), 0);
 

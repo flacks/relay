@@ -126,10 +126,104 @@ class ProjectBundle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.load(self.path)
 
+    def test_named_scope_is_stable_and_only_covers_selected_paths(self):
+        selection = {"docs/example.md": "abc", "src/file.go": "file"}
+        paths = tuple(selection)
+        scope = bundle.files_scope(selection)
+        self.assertEqual(bundle.file_paths(reversed(paths)), paths)
+        self.assertRegex(scope, r"^files-[0-9a-f]{16}$")
+        self.assertEqual(scope, bundle.files_scope(reversed(paths)))
+        self.assertNotEqual(scope, bundle.files_scope(paths[:1]))
+        self.assertEqual(len(bundle.file_paths([f"x{i}.nix" for i in range(8)])), 8)
+        for names in (
+            (),
+            None,
+            [1],
+            [*paths, paths[0]],
+            ["a.md", "a.md/b.md"],
+            [f"p{i}.ts" for i in range(9)],
+        ):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                bundle.files_scope(names)
+
+    def test_named_paths_checked_again_at_load(self):
+        for name in (
+            ".env",
+            ".git/config.json",
+            "src/.config/foo.toml",
+            "../a.md",
+            "x/../a.py",
+            "x/./a.rs",
+            "/src/main.go",
+            "src//file.go",
+            "-x.ts",
+            "src/--help.py",
+            "dir\\name.css",
+            "a\nb.html",
+            "src/*.py",
+            "x[0].md",
+            "x:23.go",
+            "bin/proxy",
+            "a.pem",
+            "id_rsa.txt",
+            "cloud/API_key.json",
+            "App/credentials.TOML",
+            "secrets/host.yaml",
+            "token.json",
+            "a" * 118 + ".js",
+        ):
+            with self.subTest(name=name):
+                files = {name: "x"}
+                self.path.write_text(
+                    json.dumps({**self.data, "profile": "files", "files": files})
+                )
+                with self.assertRaises(ValueError):
+                    bundle.load(self.path)
+                with self.assertRaises(ValueError):
+                    bundle.file_paths(files)
+
+    def test_named_budget_includes_utf8_source_and_paths(self):
+        name = "a" * 117 + ".js"
+        body = "é" * 6440
+        data = {**self.data, "profile": "files", "files": {name: body}}
+        self.path.write_text(json.dumps(data, ensure_ascii=False))
+        self.assertEqual(bundle.load(self.path), data)
+        data["files"][name] += "x"
+        self.path.write_text(json.dumps(data, ensure_ascii=False))
+        with self.assertRaises(ValueError):
+            bundle.load(self.path)
+
+    def test_named_export_uses_only_selected_blobs(self):
+        repo = self.repo()
+        selected = "policy/routing.blood"
+        (repo / selected).write_text("unsaved")
+        rev = self.data["revision"]
+        data = bundle.export(repo, rev, PROJECT, "files", [selected])
+        self.assertEqual(
+            data,
+            {**self.data, "profile": "files", "files": {selected: FILES[selected]}},
+        )
+        for names in (["missing.md"], ["*.md"], []):
+            with self.assertRaises(ValueError):
+                bundle.export(repo, rev, PROJECT, "files", names)
+        with self.assertRaises(ValueError):
+            bundle.export(repo, rev, PROJECT, PROFILE, [selected])
+        (repo / "link.md").symlink_to(selected)
+        git(repo, "add", "link.md")
+        git(repo, "commit", "-qm", "Symlink")
+        with self.assertRaises(ValueError):
+            bundle.export(
+                repo,
+                git(repo, "rev-parse", "HEAD").strip(),
+                PROJECT,
+                "files",
+                ["link.md"],
+            )
+
     def test_cli_private_output_and_no_overwrite(self):
         repo = self.repo()
 
-        def invoke(*args):
+        def invoke(*args, profile=PROFILE):
             return subprocess.run(
                 [
                     sys.executable,
@@ -140,7 +234,7 @@ class ProjectBundle(unittest.TestCase):
                     "--project",
                     PROJECT,
                     "--profile",
-                    PROFILE,
+                    profile,
                     "--revision",
                     self.data["revision"],
                     *args,
@@ -165,3 +259,12 @@ class ProjectBundle(unittest.TestCase):
         self.assertNotEqual(invoke("--output", self.path).returncode, 0)
         self.assertEqual(self.path.read_text(), "original")
         self.assertEqual(set(self.root.iterdir()), {repo, self.path})
+        self.assertNotEqual(invoke("--dry-run", profile="files").returncode, 0)
+        args = [arg for name in FILES for arg in ["--file", name]]
+        self.assertNotEqual(invoke(*args, "--dry-run").returncode, 0)
+        result = invoke(*args, "--output", self.root / "named", profile="files")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Confidential", result.stdout)
+        self.assertEqual(
+            bundle.load(self.root / "named"), {**self.data, "profile": "files"}
+        )

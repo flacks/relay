@@ -7,6 +7,7 @@ struct Snapshot {
     path: str = ""
     text: str = ""
     opened: bool = false
+    writable: bool = true
 }
 
 fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
@@ -16,7 +17,7 @@ fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
             return Decision { task: job.clone(), kind: "read", text: step.path.clone(), effect: "read", step: step.clone(),
                 result: "${step.path}\n${clip(file.text,2400)}" }
         }
-        if step.action=="replace" && job.edit && !step.before.is_empty() &&
+        if step.action=="replace" && file.writable && job.edit && !step.before.is_empty() &&
            step.before!=step.after && step.before.len()+step.after.len()<=8000 {
             if !file.opened || file.text.split(step.before).len()!=2 {
                 return block(job,"Read the file and match one exact occurrence first.")

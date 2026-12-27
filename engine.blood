@@ -25,6 +25,7 @@ struct Input {
     skills: Vec<str> = []
     files: Vec<str> = []
     snapshots: Vec<Snapshot> = []
+    readonly: Vec<str> = []
     memory: Vec<str> = []
 }
 
@@ -36,6 +37,8 @@ struct Step {
     after: str = ""
     summary: str = ""
     lesson: str = ""
+    query: str = ""
+    edits: Vec<Edit> = []
 }
 
 @derive(std.Json)
@@ -48,6 +51,8 @@ struct Decision {
     effect: str = ""
     alert: str = ""
     step: Step = Step {}
+    changes: Vec<Snapshot> = []
+    opened: Vec<str> = []
 }
 
 fn invalid(reason: str) -> Decision { Decision { error: reason.clone() } }
@@ -68,6 +73,11 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
         return block(job, clip(step.summary, 2000))
     }
     if job.turn >= 6 { return block(job, "Six model calls used. Review progress before continuing.") }
+    if step.action=="patch" {return patch(job,step,files)}
+    if step.action=="list" || step.action=="search" || step.action=="history" ||
+        (step.action=="read" && step.path.ends_with("/")) {
+        return browse(job,step,files)
+    }
     if step.action == "recall" && step.path.trim().len() >= 4 && step.path.len() <= 100 {
         return Decision { task: job.clone(), kind: "recall", text: step.path.clone(), effect: "recall", step }
     }
@@ -114,7 +124,7 @@ fn act(input: Input) -> Decision {
         job.commit = ""
         job.turn = 1
         job.edit = input.edit
-        job.repair = input.repair && input.edit && job.project=="Folio" && job.worker=="strata"
+        job.repair = input.repair && input.edit && (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
         return Decision { kind: "started", text: "${job.worker} · ${job.model}", task: job, effect: "generate" }
     }
     if op == "stop" && running {

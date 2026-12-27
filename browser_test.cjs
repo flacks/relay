@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions",
+            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.compare,.test-log,.revisions,.file-bar,#file-rows,.git-list,.code-view,.walkthrough",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -162,6 +162,69 @@ const assert = require("node:assert/strict");
       await button("Cancel").click();
       console.log(
         "Folio release, full-range test, skipped case and failure views passed",
+      );
+
+      await p.locator('[data-do="view"][data-id="Board"]').click();
+      await p
+        .locator(".row")
+        .filter({ hasText: "Include shipping in checkout" })
+        .click();
+      await button("Changes").click();
+      assert.equal(await p.locator(".patch").count(), 2);
+      const pick = p.locator("#case-picker");
+      await pick.selectOption({ label: "Below threshold" });
+      const values = () => p.locator(".pair b").allTextContents();
+      assert.deepEqual(await values(), ["500", "500", "4999", "5499"]);
+      await button("Next case").click();
+      assert.deepEqual(await values(), ["500", "0", "5000", "5000"]);
+      await button("Previous case").click();
+      assert.deepEqual(await values(), ["500", "500", "4999", "5499"]);
+      await pick.selectOption({ label: "Max u64" });
+      assert.equal(
+        await p.locator(".sample-in b").innerText(),
+        "18446744073709551615",
+      );
+      for (const w of [320, 390, 790, 820, 1040, 1280]) await viewport(w);
+      await p.locator(".sample-out button").first().click();
+      assert.match(
+        await p.locator(".code-view").innerText(),
+        /fn shipping_cents/,
+      );
+      await button("Changes").click();
+      assert.equal(
+        await p.locator(".sample-in b").innerText(),
+        "18446744073709551615",
+      );
+      await p.locator(".path-link").first().click();
+      assert.match(await p.locator(".code-view").innerText(), /shipping_cents/);
+      const tree = p.locator('[data-do="tree"]');
+      await tree.click();
+      const folder = p.locator(".folder").filter({ hasText: "src/" });
+      await folder.click();
+      assert.equal(await p.locator(".entry").count(), 3);
+      await folder.click();
+      assert.equal(await p.locator(".entry").count(), 5);
+      await p.locator("#code-search").fill("shipping_cents");
+      for (const w of [320, 390, 790, 820, 1040, 1280]) await viewport(w);
+      await p.locator(".hit").first().click();
+      assert.match(
+        await p.locator(".focus-line").innerText(),
+        /shipping_cents/,
+      );
+      await viewport(320);
+      await tree.click();
+      assert.equal(
+        await p.locator("#code-search").inputValue(),
+        "shipping_cents",
+      );
+      await button("History").click();
+      await p.locator(".git-list details").first().waitFor();
+      assert.equal(await p.locator(".git-list details").count(), 3);
+      assert.match(await p.locator(".git-list").innerText(), /inclusive/);
+      await p.locator(".git-list summary").first().click();
+      for (const w of [320, 390, 820, 1280]) await viewport(w);
+      console.log(
+        "Two-file review, directory, source lines, search and history passed",
       );
     }
     console.log(

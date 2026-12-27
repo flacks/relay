@@ -4,7 +4,7 @@ A private, single-operator coding workspace. The board opens on work that needs 
 
 ## Try the lab
 
-The lab uses disposable task copies stored in SQLite. Cadence and Folio each have a private test repository managed by the host. Workers only see files registered for the task. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
+The lab uses disposable task copies stored in SQLite. Cadence, Folio and Parcel each have a private test repository managed by the host. Workers only see files registered for the task. Approving a task marks it Done locally. Forking copies the current files, checkpoint, worker selection and saved events into a separate Ready task. Workers start only on request.
 
 Build with [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Clang, Python 3.12+, Git and curl. No npm install is needed for the board.
 
@@ -40,7 +40,7 @@ Choose Cadence and create a task called “Fix the 25-minute focus timer”. Cho
 
 New tasks use the original broken preset. This intentionally leaves the lab repeatable. Never point the fixture at a personal repository.
 
-## Run the isolated Blood fixture
+## Run the isolated Blood fixtures
 
 Folio tests a function that counts pages of 20 items. Only pages.blood is editable. The host supplies a fixed manifest, entry point, test arguments and expected values. A passing edit creates a local Git review in the same way as Cadence.
 
@@ -55,20 +55,38 @@ python3 browser_test.py
 python3 host.py
 ```
 
-Without the manifest, new boards omit Folio. There is no execution fallback if sandbox setup fails. Use a dedicated service user with memory and task limits. The private trial has a 1 GiB service limit, 64 tasks and one build slot. Stopping a task discards the pending result. A check in progress can finish inside its time limit.
+Without the manifest, new boards omit Folio and Parcel. There is no execution fallback if sandbox setup fails. Use a dedicated service user with memory and task limits. The private trial has a 1 GiB service limit, 64 tasks and one build slot. Stopping a task discards the pending result. A check in progress can finish inside its time limit.
 
-The compiler gets the three read-only source files, its Nix closure, private scratch space and a temporary output directory. Each program invocation gets a new set of namespaces with the executable, its libc and a single numeric input. Neither receives the checkout, Git metadata, operator home, credential directory or host network. The compiler has a 35-second deadline. Each test has a four-second deadline and an 8 KiB output file limit. The host checks exit status and exact output independently.
+The compiler gets the registered Blood files as read-only inputs, its Nix closure, private scratch space and a temporary output directory. Each program invocation gets a new set of namespaces with the executable, its libc and a single numeric input. Neither receives the checkout, Git metadata, operator home, credential directory or host network. The compiler has a 35-second deadline. Each test has a four-second deadline and an 8 KiB output file limit. The host checks exit status and exact output independently.
 
 In Start worker, allow edits and optionally one repair. After a failing edit, local Strata can use the test feedback to try again if at least two of the six calls remain. Only the final verified edit can produce a commit or a suggested lesson.
 
-This is an experimental lab for a bounded source file. The processes share the Linux kernel. Keep unrelated checkouts, arbitrary build scripts, dependency resolution and untrusted third-party projects outside this trial.
+This is an experimental lab for small sets of registered files. The processes share the Linux kernel. Keep unrelated checkouts, arbitrary build scripts, dependency resolution and untrusted third-party projects outside this trial.
+
+## Review changes across files
+
+With the build manifest enabled, create a Parcel task called “Include shipping in checkout”. The policy lives in `docs/shipping.md`. Shipping costs 500 cents below 5000 cents. The checkout should include the fee once. The worker can inspect the latest eight commits on the task’s ancestry, search for a literal string and read the small `src/` directory in a single call. Only `src/shipping.blood` and `src/checkout.blood` are editable.
+
+A patch may replace one unique match per file in up to four previously opened files. Relay validates the entire patch before updating the task copy. It builds and tests the combined result, then creates at most one local review commit. Failed tests keep the attempted copy and produce no commit.
+
+Open **Changes** and step between **Below threshold** and **At threshold**. The diagram pairs recorded program outputs from the base and the task for each input. Select an output to open its source, or select a filename in the diff. The test harness supplies the output labels and file links. The diagram shows observed values, without inferring internal call order. It appears on new Parcel and Folio checks with comparable numeric outputs. Older reviews and build failures still show the test table and log.
+
+**Files** searches names and lines in the task copy. Select a match to jump to that line, or open **History** to inspect commits. The same read-only operations are available from the CLI. Replace ID with a task number.
+
+```sh
+./relay files ID src
+./relay read ID src/
+./relay search ID shipping_cents
+./relay history ID
+```
+
 
 ## What runs
 
 - Blood owns the CLI, transition rules, context selection and budget, request formats, tool validation, file transformations, lesson approval and transcript decoding. The CLI uses curl to talk to the local service.
 - Python's standard library hosts the HTTP and SQLite adapters, worker loop, independent fixture checks, diff generation and Strata HTTPS transport. It runs the compiled Blood engine with a minimal environment. No Codex executable or Rust build is involved.
 - Strata is simulated by default. The private trial sets RELAY_STRATA=live and supplies the local service credential named strata via systemd. Only that route makes real model calls. OpenAI Responses and SubQ chat are protocol fixtures with a small fixed model list. Matrix alerts and memory-mcp calls produce local previews only.
-- Before a run, inspect Context and optionally include a simulated project memory match. The preview shows current state. Starting a run adds a start event and applies the selected edit mode. Tools can read registered files, recall earlier evidence or replace one unique match in a previously read file when edits are enabled. The host checks a completed result. The Sundial edit fixture requires a zero minimum width and the original clock color. The remaining checks cover file presence and balanced braces. No arbitrary shell commands run.
+- Before a run, inspect Context and optionally include a simulated project memory match. The preview shows current state. Starting a run adds a start event and applies the selected edit mode. Tools can read registered files, recall earlier evidence or patch previously read files when edits are enabled. The host checks a completed result. The Sundial edit fixture requires a zero minimum width and the original clock color. The remaining checks cover file presence and balanced braces. No arbitrary shell commands run.
 - Each run has six model calls. Send a Guide during a run to supersede a pending response. Stopping discards late replies. On a host restart, interrupted tasks become Blocked for manual review. A check failure keeps the attempted snapshot for inspection.
 
 ## Long tasks and learning

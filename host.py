@@ -417,13 +417,86 @@ def packet(c, t):
             pool[r["seq"]] = dict(r)
     history = [pool[i] for i in sorted(pool)]
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
+    readonly = git_project.READ_ONLY.get(t["project"], {})
     return files, {
         "task": t,
-        "files": list(files),
+        "files": list(files) + list(readonly),
+        "readonly": list(readonly),
         "events": history,
         "skills": skills,
         "memory": memories,
     }
+
+
+def snapshots(t, files, opened):
+    readonly = git_project.READ_ONLY.get(t["project"], {})
+    return [
+        {
+            "path": name,
+            "text": text,
+            "opened": name in opened,
+            "writable": name not in readonly,
+        }
+        for name, text in {**files, **readonly}.items()
+    ]
+
+
+def commit_summary(t):
+    rows = git_project.history(DB.parent, t)
+    return (
+        "\n".join(
+            f"{r['oid'][:9]} {r['title']}  ({', '.join(r['paths'])})" for r in rows
+        )
+        or "No Git history."
+    )
+
+
+def inspect_task(args):
+    action, tid = args[0], int(args[1])
+    with transaction() as c:
+        t = task(c, tid)
+        files, _ = packet(c, t)
+    if action == "history":
+        return commit_summary(t)
+    value = args[2] if len(args) > 2 else ""
+    request = {
+        "action": "list" if action == "files" else action,
+        "query": value,
+        "path": value,
+    }
+    if request["action"] not in ("list", "read", "search"):
+        raise ValueError("Unknown tool.")
+    decision = engine(
+        op="answer",
+        task={**t, "stage": "Working", "turn": 1, "edit": False},
+        rev=t["rev"],
+        text=dump(request),
+        snapshots=snapshots(t, files, set()),
+    )
+    if decision["effect"] not in ("read", "inspect"):
+        raise ValueError(decision["text"])
+    return decision["result"]
+
+
+def update_files(c, tid, files, opened, changes):
+    diffs = []
+    next_files = files.copy()
+    for change in changes:
+        name = change["path"]
+        if name not in opened or name not in files or files[name] != next_files[name]:
+            raise ValueError("Invalid edit target.")
+        next_files[name] = change["text"]
+        diffs.extend(
+            difflib.unified_diff(
+                files[name].splitlines(),
+                change["text"].splitlines(),
+                name,
+                name,
+                lineterm="",
+            )
+        )
+    c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(next_files), tid))
+    return "\n".join(diffs)
 
 
 def work(tid, run_id, opened=None):
@@ -459,10 +532,7 @@ def work(tid, run_id, opened=None):
                     t,
                     "answer",
                     text=raw,
-                    snapshots=[
-                        {"path": p, "text": body, "opened": p in opened}
-                        for p, body in files.items()
-                    ],
+                    snapshots=snapshots(t, files, opened),
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "check":
@@ -473,7 +543,7 @@ def work(tid, run_id, opened=None):
                             "testing",
                             (
                                 "Building and running isolated checks against "
-                                if t["project"] == "Folio"
+                                if t["project"] in git_project.READ_ONLY
                                 else "Checking the detached worktree against "
                             )
                             + t["base"][:9],
@@ -495,25 +565,23 @@ def work(tid, run_id, opened=None):
                     text = "\n".join(excerpts)
                     apply(c, t, "observed", text=text or "No matching event.")
                     continue
-                if effect not in ("read", "replace"):
-                    return
-                path = step["path"]
-                if effect == "read":
-                    opened.add(path)
+                if effect == "history":
+                    result = commit_summary(t)
+                elif effect == "inspect":
+                    opened.update(d["opened"])
                     result = d["result"]
-                else:
-                    old = files[path]
-                    files[path] = d["result"]
-                    c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(files), tid))
-                    result = "\n".join(
-                        difflib.unified_diff(
-                            old.splitlines(),
-                            files[path].splitlines(),
-                            path,
-                            path,
-                            lineterm="",
-                        )
+                elif effect == "read":
+                    opened.add(step["path"])
+                    result = d["result"]
+                elif effect in ("replace", "patch"):
+                    changes = (
+                        d["changes"]
+                        if effect == "patch"
+                        else [{"path": step["path"], "text": d["result"]}]
                     )
+                    result = update_files(c, tid, files, opened, changes)
+                else:
+                    return
                 apply(c, t, "observed", text=result)
         if verify_checkout(t, run_id, files, step["lesson"]):
             work(tid, run_id, opened)
@@ -566,6 +634,8 @@ def read(path, before=2**63 - 1):
                     )
                 ],
             }
+        if path.startswith("/api/commits/"):
+            return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
         if path.startswith("/api/task/"):
             tid = int(path.split("/")[-1])
             t = task(c, tid)
@@ -573,7 +643,8 @@ def read(path, before=2**63 - 1):
             events, more = log(c, tid, before)
             return {
                 "task": t,
-                "files": files,
+                "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
+                "readonly": params["readonly"],
                 "events": events,
                 "more": more,
                 "review": receipt(c, last_start(c, tid)) if t.get("base") else None,
@@ -631,6 +702,16 @@ class Browser(BaseHTTPRequestHandler):
                 if path == "/api/history":
                     with transaction() as c:
                         result = matches(c, data["id"], data["phrase"], 20)
+                elif path == "/api/cli" and data[0] in (
+                    "files",
+                    "read",
+                    "search",
+                    "history",
+                ):
+                    output = inspect_task(data)
+                    result = "".join(
+                        ch for ch in output if ch.isprintable() or ch in "\n\t"
+                    )
                 else:
                     result = change(cli(data) if path == "/api/cli" else data)
             elif path in ("/", "/app.js", "/theme.js", "/style.css", "/mark.svg"):

@@ -1,4 +1,4 @@
-"""Bounded, two-stage Blood builds for the disposable Folio project."""
+"""Bounded, two-stage Blood builds for the disposable projects."""
 
 import json
 import os
@@ -6,6 +6,8 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
+
+import parcel
 
 PROJECT = "Folio"
 FILE = "pages.blood"
@@ -142,9 +144,9 @@ def invoke(cmd, seconds):
         return status, read(out), read(err)
 
 
-def build(config, src, dest):
+def build(config, src, dest, sources=(FILE, *FIXED)):
     cmd = namespace(config, compile_stage=True)
-    for name in [FILE, *FIXED]:
+    for name in sources:
         cmd.extend(["--ro-bind", src / name, "/src/" + name])
     cmd.extend(
         [
@@ -183,16 +185,41 @@ def execute(config, program, count):
     return invoke(cmd, 4)
 
 
-def tests(worktree):
+def tests(worktree, project=PROJECT):
+    if project == parcel.PROJECT:
+        return run_suite(
+            worktree,
+            parcel.FIXED,
+            tuple(parcel.SOURCES),
+            parcel.CASES,
+            parcel.expected,
+            "Subtotal · cents",
+            ("Shipping", "Total"),
+        )
+    if project == PROJECT:
+        return run_suite(
+            worktree,
+            FIXED,
+            (FILE,),
+            CASES,
+            lambda n: str((n + 19) // 20),
+            "Items",
+            ("Pages",),
+        )
+    raise ValueError("No build registered.")
+
+
+def run_suite(worktree, fixed, sources, cases, expect, input_label, labels):
     config = configuration()
-    for name, body in FIXED.items():
+    for name, body in fixed.items():
         if (worktree / name).is_symlink() or (
             worktree / name
         ).read_bytes() != body.encode():
-            raise ValueError("Folio harness differs from its registered version.")
+            raise ValueError("Blood harness differs from its registered version.")
     with tempfile.TemporaryDirectory(prefix="relay-blood-") as tmp:
         dest = Path(tmp)
-        status, stdout, stderr = build(config, worktree, dest)
+        inputs = (*sources, *(p for p in fixed if p.endswith(".blood")))
+        status, stdout, stderr = build(config, worktree, dest, inputs)
         exe = dest / "folio"
         compiled = status == 0 and exe.exists() and stat.S_ISREG(exe.lstat().st_mode)
         checks = [
@@ -204,8 +231,8 @@ def tests(worktree):
                 else (stderr or stdout or f"Compiler exited {status}").strip()[:1400],
             }
         ]
-        for name, count in CASES:
-            expected = (count + 19) // 20
+        for name, count in cases:
+            expected = expect(count)
             if not compiled:
                 checks.append(
                     {
@@ -227,7 +254,26 @@ def tests(worktree):
                 {
                     "name": name,
                     "pass": ok,
-                    "detail": f"{count} items, expected {expected}, got {actual[:90]!r}",
+                    "detail": f"Input {count}, expected {expected}, got {actual[:90]!r}",
                 }
             )
+            # Compare measured integer outputs only. Preserve u64 as decimal strings.
+            parts = stdout.rstrip("\n").split(" ")
+            if (
+                status == 0
+                and not stderr
+                and len(parts) == len(labels)
+                and stdout == " ".join(parts) + "\n"
+                and all(v.isascii() and v.isdecimal() and len(v) <= 20 for v in parts)
+            ):
+                checks[-1]["sample"] = {
+                    "input": str(count),
+                    "label": input_label,
+                    "values": [
+                        {"label": label, "path": path, "actual": v, "expected": want}
+                        for label, path, v, want in zip(
+                            labels, sources, parts, expected.split(), strict=True
+                        )
+                    ],
+                }
         return checks

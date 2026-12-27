@@ -31,7 +31,13 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     replay(cadence["id"])
     if os.environ.get("RELAY_BUILD_TOOLS"):
+        import test_navigation
         from test_isolated_build import exercise
+
+        parcel = host.change(
+            {"op": "add", "project": "Parcel", "text": "Include shipping in checkout"}
+        )
+        test_navigation.replay(parcel["id"], test_navigation.CHANGES)
 
         for title, fix in (
             (

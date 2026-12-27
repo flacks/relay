@@ -1,0 +1,98 @@
+namespace relay
+
+@derive(std.Json)
+struct Edit {
+    path: str = ""
+    before: str = ""
+    after: str = ""
+}
+
+fn matches_dir(path: str, dir: str) -> bool {
+    if dir.is_empty() || dir=="." {return true}
+    if dir.ends_with("/") {return path.starts_with(dir)}
+    path.starts_with("$dir/")
+}
+
+// Only the bounded, host-supplied task snapshot is searchable. Never pass
+// a user or model query through to the filesystem or a shell.
+fn browse(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
+    let label=step.path.clone()
+    let result=""
+    let paths=Vec.new<str>()
+    let query=std.text.ascii_lower_str(step.query.trim())
+    let reading=step.action=="read"
+    let searching=step.action=="search"
+    if searching {
+        if query.is_empty() || query.len()>100 {return block(job,"Use a short search phrase.")}
+        label=step.query.clone()
+    }
+    if step.action=="history" {
+        if job.base.is_empty() {return block(job,"This project has no Git base.")}
+        return Decision{task:job.clone(),effect:"history",kind:"history",text:"Recent commits",step:step.clone()}
+    }
+    if step.action=="list" && label.is_empty(){label="."}
+    for file in files {
+        if searching {
+            let line_no:u64=0
+            for line in file.text.lines(){
+                line_no+=1
+                if std.text.ascii_lower_str(line).contains(query) {
+                    result.push("${file.path}:$line_no: ${clip(line,160)}\n")
+                }
+                if result.len()>900 {break}
+            }
+        } else if matches_dir(file.path,step.path) {
+            if reading {
+                result.push("${file.path}\n${file.text}\n")
+                paths.push(file.path.clone())
+            } else {
+                let suffix=if file.writable {""}else{" (read only)"}
+                result.push("${file.path}$suffix\n")
+            }
+        }
+        if !reading && result.len()>900 {break}
+    }
+    if reading && (paths.is_empty() || result.len()>980) {
+        return block(job,"Choose a registered file or a smaller directory.")
+    }
+    if result.is_empty(){result="No matches."}
+    Decision{task:job.clone(),kind:step.action.clone(),text:label,effect:"inspect",
+        step:step.clone(),result:clip(result,980),opened:paths}
+}
+
+// A patch is fully validated before the host receives any replacement.
+fn patch(job:Task, step:Step, files:Vec<Snapshot>) -> Decision {
+    if !job.edit || step.edits.is_empty() || step.edits.len()>4 {
+        return block(job,"A patch needs edit access and one to four files.")
+    }
+    let names=Vec.new<str>()
+    let changes=Vec.new<Snapshot>()
+    for edit in step.edits {
+        if names.contains(edit.path){return block(job,"Use one change per file in a patch.")}
+        let request=Step{action:"replace",path:edit.path.clone(),before:edit.before.clone(),after:edit.after.clone()}
+        let d=tool(job,request,files)
+        if d.effect!="replace" {return d}
+        names.push(edit.path.clone())
+        changes.push(Snapshot{path:edit.path.clone(),text:d.result.clone()})
+    }
+    Decision{task:job.clone(),kind:"edit",text:std.text.join(names,", "),effect:"patch",changes}
+}
+
+test "directory reads, literal matches and bounded patches use only registered files" {
+    let job=Task{stage:"Working",edit:true}
+    let files:Vec<Snapshot>=[Snapshot{path:"src/a",text:"first\nNeedle",opened:true},
+        Snapshot{path:"src/b",text:"second",opened:true},Snapshot{path:"docs/c",text:"rule",writable:false,opened:true}]
+    let read=answer(job,r#"{"action":"read","path":"src/"}"#,files)
+    assert read.opened.len()==2
+    assert !read.result.contains("docs/c")
+    assert answer(job,r#"{"action":"search","query":"needle"}"#,files).result.contains("src/a:2")
+    assert answer(job,r#"{"action":"list"}"#,files).result.contains("docs/c (read only)")
+    let ok=answer(job,r#"{"action":"patch","edits":[{"path":"src/a","before":"first","after":"new"},{"path":"src/b","before":"second","after":"updated"}]}"#,files)
+    assert ok.changes.len()==2
+    assert ok.changes[1].text=="updated"
+    for path in ["docs/c","src/a","../host","src/b"] {
+        let rejected=patch(job, Step{edits:[Edit{path:"src/a",before:"first",after:"one"},Edit{path:path.clone(),before:"rule",after:"two"}]},files)
+        assert rejected.task.stage=="Blocked"
+        assert rejected.changes.is_empty()
+    }
+}

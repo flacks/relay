@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 
 import isolated_build as blood
+import parcel
 
 PROJECT = "Cadence"
 FILE = "presets.json"
@@ -22,8 +23,10 @@ INITIAL = """{
 """
 # Only an operator-provided manifest enables executable builds.
 REGISTERED = {PROJECT: {FILE: INITIAL}}
+READ_ONLY = {blood.PROJECT: blood.FIXED, parcel.PROJECT: parcel.FIXED}
 if os.environ.get("RELAY_BUILD_TOOLS"):
     REGISTERED[blood.PROJECT] = {blood.FILE: blood.INITIAL}
+    REGISTERED[parcel.PROJECT] = parcel.SOURCES
 BUILD_SLOT = threading.Lock()
 GIT_ENV = {
     "PATH": os.environ["PATH"],
@@ -59,24 +62,61 @@ def repository(state, project=PROJECT):
 def seed(state, project):
     """Initialise only under the lab state directory. No discovery or remotes."""
     repo = repository(state, project)
-    sources = REGISTERED[project].copy()
-    if project == blood.PROJECT:
-        sources.update(blood.FIXED)
+    sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
     if not repo.exists():
         with tempfile.TemporaryDirectory(dir=state) as staging:
             tmp = Path(staging) / project.lower()
             tmp.mkdir()
             git(tmp, "init", "-q", "--initial-branch=main", "--object-format=sha1")
             for name, body in sources.items():
+                (tmp / name).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / name).write_text(body)
-            git(tmp, "add", "--", *sources)
+            code = [p for p in sources if not p.startswith("docs/")]
+            git(tmp, "add", "--", *code)
             git(tmp, "commit", "-qm", f"Initial {project} fixture")
+            if project == parcel.PROJECT:
+                git(tmp, "add", "--", "docs/shipping.md")
+                git(
+                    tmp,
+                    "commit",
+                    "-qm",
+                    "Clarify free shipping from 5000 cents, inclusive",
+                )
             tmp.rename(repo)
     base = git(repo, "rev-parse", "--verify", "refs/heads/main").strip()
     for name, body in sources.items():
         if git(repo, "show", base + ":" + name) != body:
             raise ValueError(f"{project} seed has changed.")
     return base
+
+
+def history(state, task):
+    """Only the task tip and ancestors. Never enumerate other refs or identities."""
+    if not task.get("base"):
+        return []
+    project = task["project"]
+    paths = sorted({**REGISTERED[project], **READ_ONLY.get(project, {})})
+    tip = task.get("commit") or task["base"]
+    if not re.fullmatch("[0-9a-f]{40}", tip):
+        raise ValueError("Missing task revision.")
+    log = git(
+        repository(state, project),
+        "log",
+        "-8",
+        "--format=%H%x00%s",
+        "--name-only",
+        tip,
+        "--",
+        *paths,
+    )
+    rows = []
+    for line in log.splitlines():
+        if "\x00" in line:
+            oid, subject = line.split("\x00", 1)
+            rows.append({"oid": oid, "title": subject[:240], "paths": []})
+        elif line in paths and rows:
+            rows[-1]["paths"].append(line)
+    return rows
 
 
 def tests(worktree):
@@ -100,34 +140,43 @@ def tests(worktree):
 def verify(state, task, files):
     """Test a detached checkout. Return a tree ID, never a mutable path."""
     repo = repository(state, task["project"])
-    executable = task["project"] == blood.PROJECT
-    filename = next(iter(REGISTERED[task["project"]]))
-    if executable:
+    project = task["project"]
+    if project in READ_ONLY:
         with BUILD_SLOT:
-            return compare(repo, task, files, filename, blood.tests, "Blood checks")
-    return compare(repo, task, files, filename, tests, "timer tests")
+            return compare(
+                repo, task, files, lambda wt: blood.tests(wt, project), "Blood checks"
+            )
+    return compare(repo, task, files, tests, "timer tests")
 
 
-def compare(repo, task, files, filename, suite, suite_name):
+def compare(repo, task, files, suite, suite_name):
+    names = sorted(REGISTERED[task["project"]])
     base = task["base"]
-    if not re.fullmatch("[0-9a-f]{40}", base) or set(files) != {filename}:
+    if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
         raise ValueError("Unregistered snapshot.")
     with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
         wt = Path(parent) / "checkout"
         git(repo, "worktree", "add", "--quiet", "--detach", wt, base)
         try:
-            if git(wt, "ls-tree", "HEAD", "--", filename).split()[:2] != [
-                "100644",
-                "blob",
-            ]:
-                raise ValueError("Expected the registered file to be a regular file.")
+            for name in names:
+                if git(wt, "ls-tree", "HEAD", "--", name).split()[:2] != [
+                    "100644",
+                    "blob",
+                ]:
+                    raise ValueError("Expected a tracked regular file.")
             before = suite(wt)
-            (wt / filename).write_bytes(files[filename].encode())
-            git(wt, "add", "--", filename)
+            for name in names:
+                (wt / name).write_bytes(files[name].encode())
+            git(wt, "add", "--", *names)
             tree = git(wt, "write-tree").strip()
-            diff = git(
-                wt, "diff", "--no-ext-diff", "--cached", "--no-color", "--", filename
-            )
+            patches = []
+            for name in names:
+                patch = git(
+                    wt, "diff", "--no-ext-diff", "--cached", "--no-color", "--", name
+                )
+                if patch:
+                    patches.append({"path": name, "diff": patch})
+            diff = "".join(p["diff"] for p in patches)
             after = suite(wt)
             passed = sum(t["pass"] for t in after)
             ok = passed == len(after)
@@ -143,6 +192,7 @@ def compare(repo, task, files, filename, suite, suite_name):
                 "suite": suite_name,
                 "tree": tree,
                 "diff": diff,
+                "patches": patches,
                 "before": before,
                 "tests": after,
                 "passed": ok,
@@ -150,10 +200,8 @@ def compare(repo, task, files, filename, suite, suite_name):
                 "commit": "",
             }
         finally:
-            # Only our disposable worktree's one registered file can be dirty.
-            git(
-                wt, "restore", "--staged", "--worktree", "--source=HEAD", "--", filename
-            )
+            # Restore only the registered paths in this temporary checkout.
+            git(wt, "restore", "--staged", "--worktree", "--source=HEAD", "--", *names)
             git(repo, "worktree", "remove", wt)
 
 

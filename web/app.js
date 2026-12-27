@@ -10,6 +10,8 @@ const esc = (v) =>
   );
 const code = (v) => esc(v).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 const paths = {
+  Parcel: "M3 7l9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5",
+  folder: "M3 5h7l2 3h9v11H3z",
   Folio: "M5 3h11v14H5zM9 20h10V7M8 7h5m-5 4h5",
   Cadence:
     "M12 6v6l4 2M9 2h6M12 2v2M19 5l2 2M21 13a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
@@ -199,6 +201,9 @@ function activity(t) {
   const labels = {
     started: "Worker started",
     read: "Read",
+    search: "Searched code",
+    list: "Listed files",
+    history: "Git history",
     edit: "Edited",
     checks: "Checks passed",
     testing: "Git worktree",
@@ -237,12 +242,15 @@ function activity(t) {
     if (
       skip.has(e) ||
       (e.kind === "evidence" &&
-        ["read", "edit", "recall"].includes(rows[i - 1]?.kind))
+        ["read", "edit", "recall", "search", "list", "history"].includes(
+          rows[i - 1]?.kind,
+        ))
     )
       return "";
     const obs =
-      ["read", "edit", "recall"].includes(e.kind) &&
-      rows[i + 1]?.kind === "evidence"
+      ["read", "edit", "recall", "search", "list", "history"].includes(
+        e.kind,
+      ) && rows[i + 1]?.kind === "evidence"
         ? rows[i + 1]
         : null;
     const label = esc(labels[e.kind] || e.kind);
@@ -319,12 +327,74 @@ function gitDiff(filename, diff) {
       return `<span class="${cls}">${esc(line)}</span>`;
     })
     .join("");
-  return `<div class="patch"><div class="path">${ico("file")}${esc(filename)} <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
+  return `<div class="patch"><div class="path">${btn("file", ico("file") + esc(filename), "path-link", Object.keys(item.files).sort().indexOf(filename))} <span class="added">+${plus}</span><span class="removed">−${minus}</span></div><pre>${body}</pre></div>`;
 }
+
+// A case is a recorded pair of program outputs. No generated diagram code runs.
+function samples(r) {
+  return r.tests.flatMap((test, i) => {
+    const base = r.before[i]?.sample,
+      change = test.sample;
+    return base && change && base.input === change.input
+      ? [{ name: test.name, base, change }]
+      : [];
+  });
+}
+function caseView(r) {
+  const cases = samples(r);
+  if (!cases.length) return "";
+  const changed = cases.findIndex((c) =>
+    c.change.values.some((v, i) => c.base.values[i].actual !== v.actual),
+  );
+  const selected = browseState(current()).selectedCase;
+  const index = cases[selected] ? selected : Math.max(0, changed);
+  const options = cases
+    .map(
+      ({ name }, i) =>
+        `<option value="${i}" ${i === index ? "selected" : ""}>${esc(name)}</option>`,
+    )
+    .join("");
+  return `<section class="walkthrough"><div class="case-head"><strong>Test cases</strong><div>
+  <button data-do="step" data-id="-1" aria-label="Previous case">${ico("back")}</button>
+  <select aria-label="Test case" id="case-picker">${options}</select>
+  <button data-do="step" data-id="1" aria-label="Next case">${ico("back")}</button></div></div>
+  <div class="case-body" aria-live="polite">${drawCase(cases[index])}</div></section>`;
+}
+function drawCase({ base, change }) {
+  const fields = change.values.map(({ label, path, actual, expected }, i) => {
+    const was = base.values[i].actual;
+    const file = Object.keys(item.files).sort().indexOf(path);
+    return `<button data-do="file" data-id="${file}" title="Open ${esc(path)}">
+      <span>${esc(label)}${ico("file")}</span>
+      <span class="pair"><b class="${was === expected ? "" : "removed"}">${esc(was)}</b>
+      <span class="arrow">→</span><b class="${actual !== expected ? "removed" : was === actual ? "" : "added"}">${esc(actual)}</b></span>
+      ${actual !== expected ? `<small>Expected ${esc(expected)}</small>` : ""}
+    </button>`;
+  });
+  const wide = change.values.some(
+    (v, i) => Math.max(v.actual.length, base.values[i].actual.length) > 10,
+  );
+  return `<div class="sample-in"><span>${esc(change.label)}</span><b>${esc(change.input)}</b></div>
+    <div class="sample-out${wide ? " wide" : ""}">${fields.join("")}</div>
+    <small>Base → ${item.review.commit ? "Commit" : "Task copy"}</small>`;
+}
+function chooseCase(direction = 0) {
+  const select = $("#case-picker"),
+    count = select.options.length;
+  select.selectedIndex = (select.selectedIndex + count + direction) % count;
+  const r = item.review;
+  browseState(current()).selectedCase = select.selectedIndex;
+  const selected = samples(r)[select.selectedIndex];
+  $(".case-body").innerHTML = drawCase(selected);
+}
+document.addEventListener("change", (e) => {
+  if (e.target.id === "case-picker") chooseCase();
+});
+
 function changes(t) {
   const r = item.review;
-  const [filename, source] = Object.entries(item.files)[0];
-  const snapshot = `<h3>Task copy · ${esc(filename)}</h3><pre>${esc(source)}</pre>`;
+  const filename = Object.keys(item.files)[0];
+  const snapshot = `<p>${btn("tab", "Browse files", "", "Files")}</p>`;
   const refs = `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}<span>Base <code>${shortID(t.base)}</code></span>${r?.commit ? ` → <span>Commit <code>${shortID(r.commit)}</code></span>` : ""}</summary><pre>Base    ${esc(t.base)}${r?.commit ? "\nCommit  " + esc(r.commit) : ""}</pre></details>`;
   if (!r)
     return (
@@ -338,14 +408,131 @@ function changes(t) {
       : `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
   return (
     refs +
-    (r.diff ? gitDiff(filename, r.diff) : snapshot) +
+    caseView(r) +
+    (r.diff
+      ? (r.patches || [{ path: filename, diff: r.diff }])
+          .map((p) => gitDiff(p.path, p.diff))
+          .join("")
+      : snapshot) +
     `<div class="compare"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
  ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
  <details data-seq="test-log" class="test-log"><summary>Test output</summary><pre>${r.tests.map((test, i) => esc(test.name + "\n  Base    " + r.before[i].detail + "\n  Result  " + test.detail)).join("\n\n")}</pre></details>`
   );
 }
 
+// File navigation is local to the current task. No arbitrary filesystem paths.
+let explorer = {};
+function browseState(t) {
+  if (explorer.id !== t.id)
+    explorer = { id: t.id, query: "", closed: new Set() };
+  const tip = t.commit || t.base;
+  if (explorer.tip !== tip)
+    Object.assign(explorer, { tip, history: null, selectedCase: null });
+  return explorer;
+}
+function markMatch(text, q) {
+  if (!q) return esc(text);
+  const i = text.toLowerCase().indexOf(q);
+  if (i < 0) return esc(text);
+  return (
+    esc(text.slice(0, i)) +
+    "<mark>" +
+    esc(text.slice(i, i + q.length)) +
+    "</mark>" +
+    esc(text.slice(i + q.length))
+  );
+}
+function fileRows() {
+  const q = explorer.query.trim().toLowerCase(),
+    files = Object.keys(item.files).sort();
+  const groups = new Map();
+  const changed = new Set(item.review?.patches?.map((p) => p.path) || []);
+  let count = 0;
+  for (const [index, path] of files.entries()) {
+    const slash = path.lastIndexOf("/"),
+      dir = path.slice(0, slash + 1);
+    const name = q ? path : path.slice(slash + 1);
+    const results = [];
+    if (q) {
+      const lines = item.files[path].split("\n");
+      for (let i = 0; i < lines.length && results.length < 6; i++)
+        if (lines[i].toLowerCase().includes(q)) {
+          results.push(
+            btn(
+              "file",
+              `<span>${i + 1}</span><code>${markMatch(lines[i], q)}</code>`,
+              "hit",
+              index + "-" + (i + 1),
+            ),
+          );
+        }
+      if (!results.length && !name.toLowerCase().includes(q)) continue;
+    }
+    const note = item.readonly.includes(path)
+      ? "Read only"
+      : changed.has(path)
+        ? "Changed"
+        : "";
+    const row = btn(
+      "file",
+      ico("file") + `<span>${markMatch(name, q)}</span><small>${note}</small>`,
+      "entry",
+      index,
+    );
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(row + results.join(""));
+    count++;
+  }
+  let body = "";
+  for (const [dir, rows] of groups) {
+    if (dir && !q) {
+      const shut = explorer.closed.has(dir);
+      body += btn(
+        "folder",
+        (shut ? "▸" : "▾") +
+          ico("folder") +
+          esc(dir) +
+          `<small>${rows.length}</small>`,
+        "folder",
+        esc(dir),
+      );
+      if (shut) continue;
+    }
+    body += `<div class="${dir && !q ? "nested" : ""}">${rows.join("")}</div>`;
+  }
+  return count ? body : "<p>No matching files or lines.</p>";
+}
+function filesPanel(t) {
+  const state = browseState(t);
+  if (state.file) {
+    const path = state.file,
+      lines = item.files[path].split("\n");
+    if (!lines.at(-1)) lines.pop();
+    return `<div class="file-bar">${btn("tree", ico("back") + "Files")}<strong>${esc(path)}</strong><small>${item.readonly.includes(path) ? "Read only" : "Task copy"}</small></div><pre class="code-view">${lines.map((line, i) => `<span data-line="${i + 1}" class="${i + 1 === state.line ? "focus-line" : ""}">${markMatch(line, state.query.trim().toLowerCase()) || " "}</span>`).join("\n")}</pre>`;
+  }
+  if (state.history) {
+    return `<div class="file-bar">${btn("tree", ico("back") + "Files")}<strong>Git history</strong></div>
+    <p>Latest commits on this task’s revision.</p><div class="git-list">${state.history.map((row) => `<details data-seq="git-${row.oid}"><summary><code>${shortID(row.oid)}</code> ${esc(row.title)}</summary><pre>${esc(row.oid + "\n\n" + row.paths.join("\n"))}</pre></details>`).join("")}</div>`;
+  }
+  return `<div class="file-bar"><input type="search" id="code-search" aria-label="Find a file or code" placeholder="Find a file or code…" maxlength="100" value="${esc(state.query)}">${btn("commits", ico("commit") + "History")}</div>
+    <div id="file-rows">${fileRows()}</div>`;
+}
+function showFiles() {
+  tab = "Files";
+  document.body.classList.add("reading");
+  detail();
+  bookmark();
+  $(".focus-line")?.scrollIntoView({ block: "nearest" });
+}
+document.addEventListener("input", (e) => {
+  if (e.target.id === "code-search") {
+    explorer.query = e.target.value;
+    $("#file-rows").innerHTML = fileRows();
+  }
+});
+
 function panel(t) {
+  if (tab === "Files" && t.base) return filesPanel(t);
   if (tab === "Changes") return changes(t);
   if (tab === "Activity") return activity(t);
   if (tab === "Files")
@@ -452,7 +639,8 @@ const restoreEvents = (opened) =>
 // Bookmarks contain only a task number and view. Opening one cannot run an action.
 const taskTabs = (t) => [
   "Activity",
-  t.base ? "Changes" : "Files",
+  ...(t.base ? ["Changes"] : []),
+  "Files",
   "Context",
   "Delivery",
 ];
@@ -512,7 +700,11 @@ async function refresh(id, soft = false, linked = "") {
     item = next;
   }
   const scroll = soft ? $("#detail article")?.scrollTop : 0;
-  const focus = soft && document.activeElement === $("#note input");
+  const focus =
+    soft &&
+    ["#note input", "#code-search"].find(
+      (s) => document.activeElement === $(s),
+    );
   const pos = focus ? document.activeElement.selectionStart : 0;
   const opened = soft ? openEvents() : new Set();
   list();
@@ -520,9 +712,9 @@ async function refresh(id, soft = false, linked = "") {
   bookmark();
   restoreEvents(opened);
   if (scroll) $("#detail article").scrollTop = scroll;
-  if (focus && $("#note input")) {
-    $("#note input").focus();
-    $("#note input").setSelectionRange(pos, pos);
+  if (focus && $(focus)) {
+    $(focus).focus();
+    $(focus).setSelectionRange(pos, pos);
   }
 }
 let submit;
@@ -557,7 +749,7 @@ function form(op) {
     start: [
       "Start worker",
       "Start",
-      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${t.project === "Folio" ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${t?.project === "Folio" && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
+      `<p>${esc(t?.model)} · ${t ? where(t) : ""}</p><p>The worker can inspect this disposable snapshot, the context shown in the task and enabled project skills. Six model calls maximum.</p>${t?.base ? `<p>${["Folio", "Parcel"].includes(t.project) ? "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with" : "Relay will check the timer presets against"} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>` : ""}<label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${["Folio", "Parcel"].includes(t?.project) && t.worker === "strata" ? '<label class="check"><input type="checkbox" name="repair" disabled> Try one repair if checks fail, within six calls</label>' : ""}`,
     ],
     accept: [
       "Accept review",
@@ -681,6 +873,29 @@ document.addEventListener("click", async (e) => {
       tab = "Activity";
       document.body.classList.add("reading");
       await refresh(+id);
+    } else if (action === "step") {
+      chooseCase(Number(id));
+    } else if (action === "file") {
+      const state = browseState(t),
+        [index, line] = id.split("-").map(Number);
+      state.file = Object.keys(item.files).sort()[index];
+      state.line = line;
+      state.history = null;
+      showFiles();
+    } else if (action === "folder") {
+      const { closed } = browseState(t);
+      if (closed.has(id)) closed.delete(id);
+      else closed.add(id);
+      $("#file-rows").innerHTML = fileRows();
+    } else if (action === "tree") {
+      Object.assign(browseState(t), { file: null, history: null });
+      showFiles();
+    } else if (action === "commits") {
+      const currentPage = item;
+      const data = await api("commits/" + t.id);
+      if (item !== currentPage || tab !== "Files") return;
+      browseState(t).history = data;
+      showFiles();
     } else if (action === "tab") {
       tab = id;
       document.body.classList.add("reading");

@@ -371,7 +371,8 @@ const assert = require("node:assert/strict");
       await button("Clear").click();
       assert.equal(await p.locator(".citation").count(), 0);
       assert.equal(await p.locator("#question").inputValue(), "");
-      await p.locator("#question").fill("explain an_absent_identifier_xyz");
+      // This test is itself searchable in a current Relay snapshot.
+      await p.locator("#question").fill("explain z" + Date.now().toString(36));
       await button("Ask Strata").click();
       await p
         .locator("#ask-status")

@@ -1,0 +1,44 @@
+namespace relay
+
+// Decode a deliberately small interchange format. Tool payloads, system
+// messages, hidden reasoning, login data and session metadata never enter it.
+@derive(std.Json)
+struct Part { r#type: str="", text: str="" }
+@derive(std.Json)
+struct Payload { r#type: str="", role: str="", content: Vec<Part> =[], message: str="" }
+@derive(std.Json)
+struct Row { r#type: str="", payload: Payload=Payload{} }
+
+fn archive(raw: str) -> Vec<Event> {
+    let primary=Vec.new<Event>()
+    let fallback=Vec.new<Event>()
+    for line in raw.lines() {
+        let row=std.json.decode<Row>(line) catch { _ => continue }
+        let body=row.payload
+        if row.r#type=="response_item" && body.r#type=="message" &&
+            (body.role=="assistant" || body.role=="user") {
+            let text=""
+            for part in body.content {
+                if part.r#type=="input_text" || part.r#type=="output_text" {
+                    text.push(part.text)
+                }
+            }
+            if !text.trim().is_empty(){primary.push(Event { kind:body.role.clone(),text })}
+        }
+        if row.r#type=="event_msg" && !body.message.trim().is_empty() &&
+            (body.r#type=="user_message" || body.r#type=="agent_message"){
+            fallback.push(Event {kind:if body.r#type=="user_message"{"user"}else{"assistant"},text:body.message.clone()})
+        }
+    }
+    if primary.is_empty(){fallback}else{primary}
+}
+
+test "import keeps visible messages once and excludes non-chat events" {
+    let raw=r#"{"type":"event_msg","payload":{"type":"user_message","message":"copy"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}
+{"type":"response_item","payload":{"type":"message","role":"system","content":[{"type":"input_text","text":"omit"}]}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"omit"}}"#
+    let got=archive(raw)
+    assert got.len()==1
+    assert got[0].text=="hello"
+}

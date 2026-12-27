@@ -1,0 +1,48 @@
+namespace relay
+
+test "running and stale writes require deliberate actions" {
+    let ready = Task { id: 1, project: "clock", title: "Review" }
+    let start = act(Input { task: ready.clone(), op: "start" })
+    assert start.task.stage == "Working"
+    assert start.effect == "generate"
+    assert !act(Input { task: start.task.clone(), op: "accept" }).error.is_empty()
+    assert !act(Input { task: ready.clone(), op: "start", rev: 1 }).error.is_empty()
+    assert !act(Input { task: Task { worker: "openai", ..ready }, op: "start" }).error.is_empty()
+}
+
+test "model actions cannot approve, edit a review or promote a skill" {
+    let job = Task { id: 2, stage: "Working" }
+    for raw in [r#"{"action":"accept"}"#, r#"{"action":"replace","path":"a","before":"a","after":"b"}"#, "invalid"] {
+        let d = act(Input { task: job.clone(), op: "answer", text: raw.clone() })
+        assert d.task.stage == "Blocked"
+        assert d.effect == ""
+    }
+}
+
+test "relevant history is bounded and distinct from recent work" {
+    let events = Vec.new<Event>()
+    for i in 0..1000 {
+        events.push(Event { kind: "note", text: "old $i · details", seq: i })
+    }
+    events[2].text = "rollover evidence"
+    let prompt = context(Input { task: Task { title: "rollover on clock" }, events })
+    assert prompt.contains("rollover evidence")
+    assert prompt.contains("old 999")
+    assert !prompt.contains("old 300")
+    assert prompt.len() < 20000
+}
+
+test "a busy prompt preserves approved rules and the newest observation" {
+    let chunk=""
+    for i in 0..1190 { chunk.push("x") }
+    let events=Vec.new<Event>()
+    for i in 0..15 {
+        events.push(Event{kind:"note",text:"clock $i $chunk"})
+    }
+    events[1].kind="guide"
+    let prompt=context(Input{task:Task{title:"clock",brief:"$chunk$chunk"}, events,
+        skills:[chunk.clone(),chunk.clone(),"$chunk final"],memory:[chunk.clone(),chunk.clone()]})
+    assert prompt.len()<=20000
+    assert prompt.contains("clock 14")
+    assert prompt.contains(" final")
+}

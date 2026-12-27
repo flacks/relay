@@ -1,0 +1,52 @@
+namespace relay
+
+@derive(std.Json)
+struct Message { role: str, content: str }
+@derive(std.Json)
+struct Chat { model: str, messages: Vec<Message>, max_tokens: u64 = 1800, stream: bool = false }
+@derive(std.Json)
+struct Responses { model: str, input: str, store: bool = false, max_output_tokens: u64 = 1800 }
+
+fn request(input: Input) -> str {
+    let prompt=context(input)
+    let model=input.task.model.clone()
+    if input.task.worker=="openai" {
+        return std.json.encode(Responses { model, input: prompt })
+    }
+    std.json.encode(Chat { model, messages: [Message { role: "user", content: prompt }] })
+}
+
+// Lessons remain suggestions until an operator turns one into a project rule.
+// Disabling keeps its provenance without injecting it in any more runs.
+@derive(std.Json)
+struct Insight {
+    state: str = "Suggested"
+    text: str = ""
+    rev: u64 = 0
+    error: str = ""
+}
+
+fn lesson(input: Input) -> Insight {
+    let state=input.state
+    let text=input.text.trim()
+    if text.len()>1200 || text.is_empty() {return Insight {error:"Use 1–1,200 bytes for a skill."}}
+    let next=match input.action {
+        "save" => if state=="Enabled" {"Suggested"}else{state.clone()},
+        "enable" => "Enabled",
+        "disable" => "Disabled",
+        "dismiss" => "Dismissed",
+        _ => "",
+    }
+    if next.is_empty() || state=="Dismissed" {return Insight {error:"Refresh this suggestion."}}
+    Insight { state:next,text,rev:input.rev+1 }
+}
+
+test "approved skills require review again after editing" {
+    assert lesson(Input {state:"Enabled",action:"save",text:"new"}).state=="Suggested"
+    assert lesson(Input {state:"Suggested",action:"enable",text:"new"}).state=="Enabled"
+}
+
+test "cloud and local models get their own request shape" {
+    assert request(Input {task:Task {worker:"openai"}}).contains(r#""store":false"#)
+    assert request(Input {task:Task {worker:"subq"}}).contains(r#""messages":"#)
+}

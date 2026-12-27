@@ -1,0 +1,609 @@
+"""Single-operator loopback host. Run the Blood engine on each state transition."""
+
+import difflib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from adapters import (
+    MODELS,
+    PROJECTS,
+    STRATA,
+    check,
+    completion,
+    matrix_preview,
+    memory_preview,
+    memory_search,
+)
+
+ROOT = Path(__file__).resolve().parent
+DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
+PUBLIC = {
+    "memory",
+    "note",
+    "checkpoint",
+    "priority",
+    "assign",
+    "start",
+    "stop",
+    "accept",
+    "guide",
+    "revise",
+}
+
+
+def dump(x):
+    return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+
+
+def engine(**data):
+    out = subprocess.run(
+        [ROOT / "relay", "engine"],
+        input=dump(data),
+        capture_output=True,
+        text=True,
+        env={"LANG": "C.UTF-8"},
+        timeout=8,
+        check=True,
+    )
+    result = json.loads(out.stdout)
+    if isinstance(result, dict) and result.get("error"):
+        raise ValueError(result["error"])
+    return result
+
+
+@contextmanager
+def transaction(write=False):
+    c = sqlite3.connect(DB, timeout=8, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    try:
+        c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield c
+        c.commit()
+    finally:
+        c.close()
+
+
+def task(c, tid):
+    row = c.execute("SELECT data FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row:
+        raise ValueError("Unknown task")
+    return json.loads(row[0])
+
+
+def event(c, tid, kind, text):
+    return c.execute(
+        "INSERT INTO events(task,kind,text) VALUES(?,?,?)", (tid, kind, text)
+    ).lastrowid
+
+
+def log(c, tid, before):
+    rows = c.execute(
+        "SELECT * FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT 61",
+        (tid, before),
+    ).fetchall()
+    return [dict(e) for e in reversed(rows[:60])], len(rows) > 60
+
+
+def matches(c, tid, phrase, limit):
+    # Return citations and full events for the UI. The model receives only
+    # an excerpt around each match, including hits late in a long event.
+    phrase = phrase.strip()
+    if not 2 <= len(phrase) <= 100:
+        raise ValueError("Use 2–100 characters.")
+    return [
+        dict(r)
+        for r in c.execute(
+            """
+        SELECT seq,kind,text,at,instr(lower(text),lower(?)) AS idx
+        FROM events WHERE task=? AND kind NOT IN ('recall','skill','suggestion')
+        AND instr(lower(text),lower(?))>0 ORDER BY seq DESC LIMIT ?
+    """,
+            (phrase, tid, phrase, limit),
+        )
+    ]
+
+
+def import_transcript(project, title, raw):
+    if len(raw) > 7500000:
+        raise ValueError("Choose a JSONL export under 7.5 MB.")
+    result = subprocess.run(
+        [ROOT / "relay", "engine", "archive"],
+        input=raw,
+        env={"LANG": "C.UTF-8"},
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    messages = json.loads(result.stdout)
+    if not messages:
+        raise ValueError("No visible messages in export.")
+    with transaction(True) as c:
+        t = new(c, project, title)
+        for msg in messages:
+            text = msg["text"]
+            for i in range(0, len(text), 4000):
+                event(c, t["id"], msg["kind"], text[i : i + 4000])
+        event(
+            c,
+            t["id"],
+            "import",
+            f"{len(messages)} visible messages. No native session state or tools.",
+        )
+        return t
+
+
+def new(c, project, title, parent=0):
+    if project not in PROJECTS or not 1 <= len(title.strip()) <= 240:
+        raise ValueError("Choose a project and a short task title.")
+    files, worker, model = PROJECTS[project], "strata", STRATA
+    if parent:
+        source = task(c, parent)
+        if source["stage"] == "Working" or source["project"] != project:
+            raise ValueError("Stop the parent first.")
+        worker, model = source["worker"], source["model"]
+        files = json.loads(
+            c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
+        )
+    tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
+    record = {
+        "id": tid,
+        "title": title.strip(),
+        "stage": "Ready",
+        "worker": worker,
+        "model": model,
+        "project": project,
+        "parent": parent,
+        "rev": 0,
+        "brief": "",
+        "priority": False,
+        "turn": 0,
+        "edit": False,
+    }
+    if parent:
+        record["brief"] = source["brief"]
+        c.execute(
+            "INSERT INTO events(task,kind,text,at) SELECT ?,kind,text,at FROM events WHERE task=? ORDER BY seq",
+            (tid, parent),
+        )
+    c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(record), tid))
+    event(c, tid, "fork" if parent else "created", title.strip())
+    return record
+
+
+def init(seed=False, recover=True):
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with transaction(True) as c:
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, data TEXT, files TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, task INTEGER, kind TEXT, text TEXT, at INTEGER DEFAULT (unixepoch()))"
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS by_task ON events(task,seq)")
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, task INTEGER, project TEXT, state TEXT, text TEXT, rev INTEGER DEFAULT 0)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS previews(id INTEGER PRIMARY KEY, task INTEGER, channel TEXT, data TEXT)"
+        )
+        if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
+            new(c, "Sundial", "Fix clock overflow on narrow screens")
+            new(c, "Fieldnotes", "Review the installation guide")
+            new(c, "Canopy", "Check card sizing on mobile")
+        if not recover:
+            return
+        for row in c.execute("SELECT data FROM tasks").fetchall():
+            t = json.loads(row[0])
+            if t["stage"] == "Working":
+                apply(
+                    c,
+                    t,
+                    "failed",
+                    text="Service restarted. Review the activity before retrying.",
+                )
+
+
+def apply(c, t, op, **kw):
+    d = engine(op=op, task=t, rev=t["rev"], **kw)
+    tid = t["id"]
+    c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
+    seq = event(c, tid, d["kind"], d["text"])
+    if op == "memory" and d["task"]["recall"]:
+        req, _ = memory_search(t["project"], t["title"])
+        c.execute(
+            "INSERT INTO previews(task,channel,data) VALUES(?,'memory-mcp',?)",
+            (tid, dump(req)),
+        )
+    if d["alert"]:
+        a = matrix_preview(t["project"], d["alert"], f"relay-{seq}")
+        c.execute(
+            "INSERT INTO previews(task,channel,data) VALUES(?,'Matrix',?)",
+            (tid, dump(a)),
+        )
+    return d
+
+
+def change(data):
+    op = data["op"]
+    for key in ("text", "project", "worker", "model", "action"):
+        if key in data and not isinstance(data[key], str):
+            raise ValueError("Expected text.")
+    for key in ("confirm", "edit"):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError("Expected a boolean.")
+    with transaction(True) as c:
+        if op == "add":
+            return new(c, data["project"], data["text"])
+        if op == "skill":
+            row = c.execute(
+                "SELECT * FROM lessons WHERE id=?", (data["id"],)
+            ).fetchone()
+            if not row or row["rev"] != data["rev"]:
+                raise ValueError("Refresh this skill.")
+            action = data["action"]
+            if action == "memory" and row["state"] == "Enabled":
+                payload = memory_preview(
+                    row["project"], row["text"], f"relay-{row['id']}-{row['rev']}"
+                )
+                c.execute(
+                    "INSERT INTO previews(task,channel,data) VALUES(?,'memory-mcp',?)",
+                    (row["task"], dump(payload)),
+                )
+                return payload
+            out = engine(
+                op="lesson",
+                rev=row["rev"],
+                state=row["state"],
+                action=action,
+                text=data["text"] if action == "save" else row["text"],
+            )
+            c.execute(
+                "UPDATE lessons SET text=?,state=?,rev=? WHERE id=?",
+                (out["text"], out["state"], out["rev"], row["id"]),
+            )
+            event(c, row["task"], "skill", out["state"] + " · " + out["text"])
+            return out
+        tid = data["id"]
+        t = task(c, tid)
+        if data["rev"] != t["rev"]:
+            raise ValueError("Task changed. Refresh and try again.")
+        if op == "fork":
+            return new(c, t["project"], data["text"], tid)
+        if op == "learn":
+            text = data["text"].strip()
+            if not 1 <= len(text.encode()) <= 1200:
+                raise ValueError("Keep the rule under 1,200 bytes.")
+            suggest(c, t, text)
+            return t
+        if op not in PUBLIC:
+            raise ValueError("Unknown action.")
+        if op == "assign" and data["model"] not in MODELS.get(data["worker"], []):
+            raise ValueError("Invalid provider model.")
+        d = apply(
+            c,
+            t,
+            op,
+            **{
+                k: data[k]
+                for k in ["worker", "model", "confirm", "edit", "text"]
+                if k in data
+            },
+        )
+        run_id = last_start(c, tid) if op == "start" else 0
+    if run_id:
+        threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
+    return d["task"]
+
+
+def suggest(c, t, text):
+    if not text.strip():
+        return
+    if not c.execute(
+        "SELECT 1 FROM lessons WHERE project=? AND text=?", (t["project"], text)
+    ).fetchone():
+        c.execute(
+            "INSERT INTO lessons(task,project,state,text) VALUES(?,?,'Suggested',?)",
+            (t["id"], t["project"], text),
+        )
+        event(c, t["id"], "suggestion", text)
+
+
+def last_start(c, tid):
+    return c.execute(
+        "SELECT max(seq) FROM events WHERE task=? AND kind='started'", (tid,)
+    ).fetchone()[0]
+
+
+def packet(c, t):
+    files = json.loads(
+        c.execute("SELECT files FROM tasks WHERE id=?", (t["id"],)).fetchone()[0]
+    )
+    skills = [
+        s[0]
+        for s in c.execute(
+            "SELECT text FROM lessons WHERE project=? AND state='Enabled' ORDER BY id DESC LIMIT 3",
+            (t["project"],),
+        )
+    ]
+    # UI paging and worker history are independent. Never pipe an entire
+    # multi-megabyte thread through the engine just to display the last page.
+    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND kind NOT IN ('suggestion','skill')"
+
+    def recent(extra, params, limit):
+        return c.execute(
+            base + extra + " ORDER BY seq DESC LIMIT ?", (t["id"], *params, limit)
+        )
+
+    pool = {r["seq"]: dict(r) for r in recent("", [], 12)}
+    for r in recent(" AND kind='guide'", [], 1):
+        pool[r["seq"]] = dict(r)
+    for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):
+        for r in recent(" AND instr(lower(text),?)>0", [word], 12):
+            pool[r["seq"]] = dict(r)
+    history = [pool[i] for i in sorted(pool)]
+    memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
+    return files, {
+        "task": t,
+        "files": list(files),
+        "events": history,
+        "skills": skills,
+        "memory": memories,
+    }
+
+
+def work(tid, run_id):
+    opened = set()
+    try:
+        while True:
+            with transaction() as c:
+                t = task(c, tid)
+                if t["stage"] != "Working" or last_start(c, tid) != run_id:
+                    return
+                files, params = packet(c, t)
+                request = engine(op="request", **params)
+            raw = completion(t["worker"], request)
+            if raw.startswith("~~~json"):
+                raw = raw[7:].removesuffix("~~~").strip()
+            if raw.startswith(chr(96) * 3):
+                raw = raw.split("\n", 1)[-1].removesuffix(chr(96) * 3).strip()
+            with transaction(True) as c:
+                t = task(c, tid)
+                if t["stage"] != "Working" or last_start(c, tid) != run_id:
+                    return
+                if t["rev"] != params["task"]["rev"]:
+                    apply(
+                        c,
+                        t,
+                        "observed" if t["turn"] < 6 else "failed",
+                        text="Direction changed. Discarded previous response.",
+                    )
+                    continue
+                d = apply(
+                    c,
+                    t,
+                    "answer",
+                    text=raw,
+                    snapshots=[
+                        {"path": p, "text": body, "opened": p in opened}
+                        for p, body in files.items()
+                    ],
+                )
+                t, step, effect = d["task"], d["step"], d["effect"]
+                if effect == "check":
+                    ok, report = check(t["project"], files, t["edit"])
+                    apply(c, t, "passed" if ok else "failed", text=report)
+                    if ok:
+                        suggest(c, t, step["lesson"])
+                    return
+                if effect == "recall":
+                    hits = matches(c, tid, step["path"], 4)
+                    excerpts = []
+                    for hit in hits:
+                        pos = max(0, hit["idx"] - 100)
+                        excerpts.append(
+                            f"[#{hit['seq']} {hit['kind']}] {hit['text'][pos : pos + 210]}"
+                        )
+                    text = "\n".join(excerpts)
+                    apply(c, t, "observed", text=text or "No matching event.")
+                    continue
+                if effect not in ("read", "replace"):
+                    return
+                path = step["path"]
+                if effect == "read":
+                    opened.add(path)
+                    result = d["result"]
+                else:
+                    old = files[path]
+                    files[path] = d["result"]
+                    c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(files), tid))
+                    result = "\n".join(
+                        difflib.unified_diff(
+                            old.splitlines(),
+                            files[path].splitlines(),
+                            path,
+                            path,
+                            lineterm="",
+                        )
+                    )
+                apply(c, t, "observed", text=result)
+    except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
+        with transaction(True) as c:
+            t = task(c, tid)
+            if t["stage"] == "Working" and last_start(c, tid) == run_id:
+                apply(
+                    c,
+                    t,
+                    "failed",
+                    text="Worker stopped ("
+                    + type(error).__name__
+                    + "). Review before retrying.",
+                )
+
+
+def cli(args):
+    op = args[0]
+    if op == "add":
+        return {"op": op, "project": args[1], "text": args[2]}
+    return {
+        "op": op,
+        "id": int(args[1]),
+        "rev": int(args[2]),
+        "text": args[3] if len(args) > 3 else "",
+    }
+
+
+def read(path, before=2**63 - 1):
+    with transaction() as c:
+        if path == "/api/board":
+            return [
+                json.loads(r[0])
+                for r in c.execute(
+                    "SELECT data FROM tasks ORDER BY json_extract(data,'$.priority') DESC,id"
+                )
+            ]
+        if path == "/api/settings":
+            return {
+                "models": MODELS,
+                "projects": list(PROJECTS),
+                "live": os.environ.get("RELAY_STRATA") == "live",
+                "skills": [
+                    dict(r)
+                    for r in c.execute(
+                        "SELECT * FROM lessons WHERE state!='Dismissed' ORDER BY id DESC"
+                    )
+                ],
+            }
+        if path.startswith("/api/task/"):
+            tid = int(path.split("/")[-1])
+            t = task(c, tid)
+            files, params = packet(c, t)
+            events, more = log(c, tid, before)
+            return {
+                "task": t,
+                "files": files,
+                "events": events,
+                "more": more,
+                "context": engine(op="context", **params),
+                "previews": [
+                    dict(r)
+                    for r in c.execute(
+                        "SELECT channel,data FROM previews WHERE task=? ORDER BY id DESC LIMIT 5",
+                        (tid,),
+                    )
+                ],
+            }
+        raise ValueError("Unknown view.")
+
+
+class Browser(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, code, body, mime="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        # A refresh may cancel the prior poll while we prepare its response.
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.end_headers()
+            self.wfile.write(body)
+
+    def handle_api(self, post):
+        try:
+            authority = f"127.0.0.1:{self.server.server_port}"
+            origin = "http://" + authority
+            if (
+                self.headers.get("Host") != authority
+                or self.headers.get("Origin", origin) != origin
+            ):
+                return self.send(403, b"{}")
+            path = urlsplit(self.path).path
+            if post:
+                size = int(self.headers.get("Content-Length", "0"))
+                if (
+                    path not in ("/api/action", "/api/cli", "/api/history")
+                    or self.headers.get("X-Relay") != "1"
+                    or not 0 < size <= 16384
+                    or self.headers.get_content_type() != "application/json"
+                ):
+                    return self.send(400, b"{}")
+                data = json.loads(self.rfile.read(size))
+                if path == "/api/history":
+                    with transaction() as c:
+                        result = matches(c, data["id"], data["phrase"], 20)
+                else:
+                    result = change(cli(data) if path == "/api/cli" else data)
+            elif path in ("/", "/app.js", "/theme.js", "/style.css", "/mark.svg"):
+                name = "index.html" if path == "/" else path[1:]
+                mime = {
+                    "index.html": "text/html",
+                    "app.js": "text/javascript",
+                    "theme.js": "text/javascript",
+                    "style.css": "text/css",
+                    "mark.svg": "image/svg+xml",
+                }[name]
+                return self.send(200, (ROOT / "web" / name).read_bytes(), mime)
+            else:
+                query = parse_qs(urlsplit(self.path).query)
+                result = read(path, int(query.get("before", [2**63 - 1])[0]))
+            self.send(200, dump(result).encode())
+        except (
+            TypeError,
+            KeyError,
+            AttributeError,
+            IndexError,
+            OverflowError,
+            ValueError,
+        ) as err:
+            self.send(
+                409,
+                dump(
+                    {
+                        "error": str(err)[:140]
+                        if isinstance(err, ValueError)
+                        else "Invalid request"
+                    }
+                ).encode(),
+            )
+        except Exception:  # noqa: BLE001 - redact host exceptions at the HTTP boundary
+            self.send(500, b'{"error":"Operation unavailable. Refresh to check."}')
+
+    def do_GET(self):
+        self.handle_api(False)
+
+    def do_POST(self):
+        self.handle_api(True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) > 1:
+        if len(sys.argv) != 4 or sys.argv[1] != "import":
+            raise SystemExit("Usage: python3 host.py import PROJECT TITLE < demo.jsonl")
+        init(recover=False)
+        try:
+            imported = import_transcript(
+                sys.argv[2], sys.argv[3], sys.stdin.buffer.read(7500001)
+            )
+        except (ValueError, subprocess.SubprocessError) as exc:
+            raise SystemExit(str(exc)) from None
+        print("Ready task #" + str(imported["id"]))
+        raise SystemExit()
+    server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
+    init(seed=True)
+    server.serve_forever()

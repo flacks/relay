@@ -1,0 +1,18 @@
+namespace relay
+
+@derive(std.Json)
+struct Task {
+    id: u64 = 0
+    project: str = ""
+    title: str = ""
+    stage: str = "Ready"
+    worker: str = "strata"
+    priority: bool = false
+    rev: u64 = 0
+    brief: str = ""
+    parent: u64 = 0
+    turn: u64 = 0
+    recall: bool = false
+    edit: bool = false
+    model: str = ""
+}

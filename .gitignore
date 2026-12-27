@@ -1,0 +1,12 @@
+.blood/
+.blood-*/
+.env
+.env.*
+__pycache__/
+*.pyc
+/relay
+/.state/
+/build/
+/result
+
+.ruff_cache/

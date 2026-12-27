@@ -1,0 +1,141 @@
+namespace relay
+
+@derive(std.Json)
+struct Event {
+    seq: u64 = 0
+    kind: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+struct Input {
+    op: str = ""
+    rev: u64 = 0
+    task: Task = Task {}
+    text: str = ""
+    worker: str = ""
+    state: str = ""
+    action: str = ""
+    model: str = ""
+    confirm: bool = false
+    edit: bool = false
+    events: Vec<Event> = []
+    skills: Vec<str> = []
+    files: Vec<str> = []
+    snapshots: Vec<Snapshot> = []
+    memory: Vec<str> = []
+}
+
+@derive(std.Json)
+struct Step {
+    action: str = ""
+    path: str = ""
+    before: str = ""
+    after: str = ""
+    summary: str = ""
+    lesson: str = ""
+}
+
+@derive(std.Json)
+struct Decision {
+    error: str = ""
+    task: Task = Task {}
+    kind: str = ""
+    text: str = ""
+    result: str = ""
+    effect: str = ""
+    alert: str = ""
+    step: Step = Step {}
+}
+
+fn invalid(reason: str) -> Decision { Decision { error: reason.clone() } }
+
+fn block(job: Task, message: str) -> Decision {
+    Decision { task: Task { stage: "Blocked", ..job.clone() },
+        kind: "blocked", text: message.clone(), alert: "Intervention required" }
+}
+
+fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
+    let step = std.json.decode<Step>(raw.trim()) catch {
+        _ => return block(job, "Invalid tool response. Check the worker and retry.")
+    }
+    if step.action == "finish" && !step.summary.trim().is_empty() && step.summary.len() <= 6000 && step.lesson.len() <= 1200 {
+        return Decision { task: job.clone(), kind: "report", text: step.summary.clone(), effect: "check", step }
+    }
+    if step.action == "ask" && !step.summary.trim().is_empty() {
+        return block(job, clip(step.summary, 2000))
+    }
+    if job.turn >= 6 { return block(job, "Six model calls used. Review progress before continuing.") }
+    if step.action == "recall" && step.path.trim().len() >= 4 && step.path.len() <= 100 {
+        return Decision { task: job.clone(), kind: "recall", text: step.path.clone(), effect: "recall", step }
+    }
+    if step.path.is_empty() || step.path.len() > 180 || step.path.starts_with("/") || step.path.contains("..") {
+        return block(job, "Only registered project files are available.")
+    }
+    tool(job, step, files)
+}
+
+// Host events arrive on a private path. Browser requests cannot impersonate
+// a tool, manufacture a test result or supply a trusted project checkout.
+fn act(input: Input) -> Decision {
+    let job = input.task.clone()
+    if job.rev != input.rev { return invalid("Task changed. Refresh and retry.") }
+    job.rev += 1
+    let op = input.op
+    let text = input.text.trim()
+    let running = job.stage == "Working"
+    if op == "note" || op == "checkpoint" || op == "guide" {
+        if text.is_empty() || text.len() > 3000 { return invalid("Write a note under 3,000 bytes.") }
+        if op == "checkpoint" { job.brief = text.clone() }
+        return Decision { task: job, kind: op.clone(), text }
+    }
+    if op == "memory" && job.stage == "Ready" {
+        job.recall = !job.recall
+        let message=if job.recall {"Include matching project memories"} else {"Exclude project memories"}
+        return Decision { text:message, task:job, kind:"memory" }
+    }
+    if op == "priority" {
+        job.priority = !job.priority
+        return Decision { text: if job.priority { "Pinned" } else { "Unpinned" }, task: job, kind: "priority" }
+    }
+    if op == "assign" && job.stage == "Ready" {
+        if (input.worker != "strata" && input.worker != "openai" && input.worker != "subq") || input.model.is_empty() || input.model.len() > 120 {
+            return invalid("Choose an available model.")
+        }
+        job.worker = input.worker.clone()
+        job.model = input.model.clone()
+        return Decision { kind: "assigned", text: "${job.worker} · ${job.model}", task: job }
+    }
+    if op == "start" && job.stage == "Ready" {
+        if job.worker != "strata" && !input.confirm { return invalid("Confirm the provider destination.") }
+        job.stage = "Working"
+        job.turn = 1
+        job.edit = input.edit
+        return Decision { kind: "started", text: "${job.worker} · ${job.model}", task: job, effect: "generate" }
+    }
+    if op == "stop" && running {
+        job.stage = "Blocked"
+        return Decision { task: job, kind: "stop", text: "Stopped. Late responses will be ignored." }
+    }
+    if op == "answer" && running { return answer(job, input.text, input.snapshots) }
+    if op == "observed" && running && job.turn < 6 {
+        job.turn += 1
+        return Decision { task: job, kind: "evidence", text: input.text.clone(), effect: "generate" }
+    }
+    if op == "failed" && running { return block(job, text) }
+    if op == "passed" && running {
+        job.stage = "Review"
+        return Decision { alert: if job.edit { "Testing requested" } else { "Review requested" },
+            task: job, kind: "checks", text }
+    }
+    if op == "revise" && (job.stage == "Review" || job.stage == "Blocked") {
+        if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }
+        job.stage = "Ready"
+        return Decision { task: job, kind: "guide", text }
+    }
+    if op == "accept" && job.stage == "Review" {
+        job.stage = "Done"
+        return Decision { task: job, kind: "accepted", text: "Review accepted locally. No repository changed." }
+    }
+    invalid("Action unavailable at this stage.")
+}

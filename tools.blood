@@ -1,0 +1,42 @@
+namespace relay
+
+// The engine can only address the named files supplied by the host for this
+// turn. No tool reads an arbitrary filesystem path or spawns a shell.
+@derive(std.Json)
+struct Snapshot {
+    path: str = ""
+    text: str = ""
+    opened: bool = false
+}
+
+fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
+    for file in files {
+        if file.path != step.path { continue }
+        if step.action == "read" {
+            return Decision { task: job.clone(), kind: "read", text: step.path.clone(), effect: "read", step: step.clone(),
+                result: "${step.path}\n${clip(file.text,2400)}" }
+        }
+        if step.action=="replace" && job.edit && !step.before.is_empty() &&
+           step.before!=step.after && step.before.len()+step.after.len()<=8000 {
+            if !file.opened || file.text.split(step.before).len()!=2 {
+                return block(job,"Read the file and match one exact occurrence first.")
+            }
+            let next=file.text.replace(step.before,step.after)
+            if next.len()>32000 {return block(job,"This lab limits each file to 32 KB.")}
+            return Decision { task:job.clone(),kind:"edit",text:step.path.clone(),effect:"replace",step:step.clone(),result:next }
+        }
+        return block(job,"This tool is unavailable in the current task mode.")
+    }
+    block(job,"File outside this task.")
+}
+
+test "a write needs a unique match in a file seen during this run" {
+    let job=Task{stage:"Working",edit:true}
+    let step=Step{action:"replace",path:"a",before:"OLD",after:"NEW"}
+    let file=Snapshot{path:"a",text:"data OLD",opened:true}
+    assert tool(job,step,[file.clone()]).result=="data NEW"
+    assert tool(job,step,[Snapshot{opened:false,..file.clone()}]).task.stage=="Blocked"
+    assert tool(job,step,[Snapshot{text:"OLD OLD",..file.clone()}]).task.stage=="Blocked"
+    assert tool(job,step,[]).task.stage=="Blocked"
+    assert tool(Task{},step,[file]).task.stage=="Blocked"
+}

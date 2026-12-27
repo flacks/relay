@@ -1,0 +1,40 @@
+"""Run the optional Chromium smoke test entirely against a throwaway HTTP server."""
+
+import json
+import os
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import host
+
+os.environ["RELAY_STRATA"] = "mock"
+with tempfile.TemporaryDirectory() as tmp:
+    host.DB = Path(tmp) / "state.sqlite3"
+    host.init(seed=True)
+    with host.transaction(True) as c:
+        t = host.task(c, 1)
+        t = host.apply(c, t, "start")["task"]
+        host.apply(
+            c, t, "answer", text=json.dumps({"action": "finish", "summary": "Ready."})
+        )
+        host.apply(c, t, "passed", text="Demo.")
+        host.suggest(c, t, "Fit small screens.")
+        archived = host.new(c, "Fieldnotes", "Archived discussion")
+        host.event(c, archived["id"], "user", "earliest decision")
+        for i in range(78):
+            host.event(c, archived["id"], "assistant", "Sample text " + str(i))
+    server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        subprocess.run(
+            ["node", host.ROOT / "browser_test.cjs", str(server.server_port)],
+            check=True,
+            timeout=60,
+        )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()

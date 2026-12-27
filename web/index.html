@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark light" />
+    <script src="/theme.js"></script>
+    <title>Relay</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <button id="scrim" aria-label="Close menu" data-do="menu"></button>
+    <aside id="rail">
+      <div class="brand"><img src="/mark.svg" alt="" />Relay</div>
+      <nav id="nav"></nav>
+      <div class="foot">
+        <button id="theme" data-do="theme"></button>
+        <div class="server"><i></i>Racecar</div>
+        <small>Private · Disposable lab</small>
+      </div>
+    </aside>
+    <section id="queue">
+      <header>
+        <button
+          data-do="menu"
+          aria-label="Open menu"
+          class="mobile icon"
+        ></button>
+        <h1>Board</h1>
+        <button class="primary" id="add" data-do="add">＋ New task</button>
+      </header>
+      <div id="filter">
+        <input
+          id="search"
+          type="search"
+          placeholder="Find a task…"
+          aria-label="Filter tasks"
+        /><kbd>/</kbd>
+      </div>
+      <div id="list"></div>
+    </section>
+    <main id="detail"><p class="empty">Connecting to Racecar…</p></main>
+    <dialog id="dialog">
+      <form id="form">
+        <div id="fields"></div>
+        <div class="buttons">
+          <button type="button" data-do="cancel">Cancel</button
+          ><button type="submit" class="primary" id="submit">
+            Create task
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

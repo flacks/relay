@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark light" />
+    <title>Skill library · Relay</title>
+    <link rel="icon" href="/mark.svg" />
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/library.css" />
+    <script src="/library.js" defer></script>
+  </head>
+  <body class="library">
+    <header>
+      <a href="/" aria-label="Relay board" title="Return to the board"
+        ><img src="/mark.svg" alt="" />Relay</a
+      >
+      <span aria-hidden="true">/</span>
+      <h1>Skill library</h1>
+      <small>Read only</small><code id="revision"></code>
+    </header>
+    <div class="workspace">
+      <section id="catalog" aria-label="Browse skills">
+        <input
+          type="search"
+          id="search"
+          aria-label="Search skills and references"
+          placeholder="Search skills and references…"
+          autocomplete="off"
+          spellcheck="false"
+          maxlength="120"
+          disabled
+        />
+        <div class="filters">
+          <select id="category" aria-label="Category" disabled>
+            <option value="">All categories</option>
+          </select>
+          <span id="status" role="status">Loading…</span>
+        </div>
+        <div id="results"></div>
+      </section>
+      <main id="reader">
+        <div id="welcome">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M4 4v16M9 4v16M14 5l5 15" />
+          </svg>
+          <h2 id="total">Skill library</h2>
+          <p>Select a skill or press <kbd>/</kbd> to search.</p>
+        </div>
+        <div id="tools" hidden>
+          <button id="back" aria-label="Back to results">← Back</button>
+          <button id="guide" data-path="SKILL.md">SKILL.md</button>
+          <details id="references">
+            <summary></summary>
+            <div></div>
+          </details>
+        </div>
+        <div id="page" hidden tabindex="-1">
+          <div id="file"></div>
+          <p id="reader-error" role="status"></p>
+          <div id="content"></div>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

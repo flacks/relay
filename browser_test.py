@@ -16,6 +16,28 @@ for key in ("RELAY_CODEX_SOCKET", "RELAY_SUBQ_URL"):
 with tempfile.TemporaryDirectory() as tmp:
     host.DB = Path(tmp) / "state.sqlite3"
     host.init(seed=True)
+    host.LIBRARY = host.library.Library(
+        {
+            "revision": "a" * 40,
+            "files": [
+                {
+                    "path": "testing/clock/SKILL.md",
+                    "text": "---\nname: clock\ndescription: Test boundary dates.\n---\n"
+                    "# Clock\n\nUse a fixed timer. See [Rollover guide](references/rollover.md).\n",
+                },
+                {
+                    "path": "testing/clock/references/rollover.md",
+                    "text": '# Rollover guide\n\nKeep <em id="example">leapday</em> literal.\n'
+                    + "x" * 168
+                    + "\n",
+                },
+                {
+                    "path": "writing/notes/SKILL.md",
+                    "text": "---\nname: notes\ndescription: Record decisions.\n---\n# Notes\n",
+                },
+            ],
+        }
+    )
     if os.environ.get("RELAY_TEST_SOURCE"):
         host.SOURCE = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
     with host.transaction(True) as c:

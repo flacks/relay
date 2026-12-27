@@ -18,6 +18,7 @@ import adapters
 import continuity
 import git_project
 import learning
+import library
 import project_bundle
 import project_plan
 import reviews
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
 # Set only from an offline, operator-supplied source export.
 SOURCE = None
+LIBRARY = None
 PROJECT_BUNDLES = {}
 
 
@@ -1170,7 +1172,32 @@ def milestone(project, mid=None):
         return project_plan.summary(c, project, mid)
 
 
+def library_request(path, data=None):
+    if LIBRARY is None:
+        raise ValueError("No skill library installed.")
+    if path == "/api/library":
+        return LIBRARY.catalog
+    if path == "/api/cli":
+        if data == ["library"]:
+            return LIBRARY.catalog
+        if len(data) == 3 and data[1] == "search":
+            return LIBRARY.search(LIBRARY.revision, data[2], engine)
+        if len(data) in (3, 4) and data[1] == "read":
+            return LIBRARY.read(LIBRARY.revision, *data[2:])
+        raise ValueError(
+            "Use library, library search TEXT or library read CATEGORY/SKILL [PATH]."
+        )
+    if isinstance(data, dict):
+        if path == "/api/library/search" and set(data) == {"revision", "query"}:
+            return LIBRARY.search(data["revision"], data["query"], engine)
+        if path == "/api/library/read" and set(data) == {"revision", "id", "path"}:
+            return LIBRARY.read(data["revision"], data["id"], data["path"])
+    raise ValueError("Choose a document or a search from the library.")
+
+
 def read(path, before=2**63 - 1):
+    if path == "/api/library":
+        return library_request(path)
     if path == "/api/peek":
         return {
             "tasks": [
@@ -1219,6 +1246,12 @@ def read(path, before=2**63 - 1):
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": learning.skills(c),
+                "library": {
+                    "revision": LIBRARY.revision,
+                    "count": len(LIBRARY.catalog["skills"]),
+                }
+                if LIBRARY
+                else None,
             }
         if path.startswith("/api/commits/"):
             return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
@@ -1319,6 +1352,8 @@ class Browser(BaseHTTPRequestHandler):
                         "/api/action",
                         "/api/cli",
                         "/api/history",
+                        "/api/library/search",
+                        "/api/library/read",
                         "/api/reviews",
                         "/api/source/ask",
                     )
@@ -1328,7 +1363,13 @@ class Browser(BaseHTTPRequestHandler):
                 ):
                     return self.send(400, b"{}")
                 data = json.loads(self.rfile.read(size))
-                if path == "/api/source/ask":
+                if path in ("/api/library/search", "/api/library/read") or (
+                    path == "/api/cli"
+                    and isinstance(data, list)
+                    and data[:1] == ["library"]
+                ):
+                    result = library_request(path, data)
+                elif path == "/api/source/ask":
                     result = ask_source(data)
                 elif path == "/api/reviews":
                     if set(data) != {"id", "query"}:
@@ -1405,6 +1446,13 @@ class Browser(BaseHTTPRequestHandler):
                 if set(query) != {"project"} or len(query["project"]) != 1:
                     raise ValueError("Choose one project.")
                 result = milestone(query["project"][0], int(match[1]))
+            elif LIBRARY and path in ("/library/", "/library.css", "/library.js"):
+                name, mime = {
+                    "/library/": ("library.html", "text/html"),
+                    "/library.css": ("library.css", "text/css"),
+                    "/library.js": ("library.js", "text/javascript"),
+                }[path]
+                return self.send(200, (ROOT / "web" / name).read_bytes(), mime)
             elif path.startswith("/peek/"):
                 name = path[6:] or "index.html"
                 if name not in PEEK_ASSETS or not (PEEK / name).is_file():
@@ -1486,6 +1534,9 @@ if __name__ == "__main__":
     )
     if directory:
         PROJECT_BUNDLES = load_projects(Path(directory))
+    library_path = os.environ.get("RELAY_LIBRARY")
+    if library_path and Path(library_path).is_file():
+        LIBRARY = library.load(Path(library_path))
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)
     server.serve_forever()

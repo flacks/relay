@@ -1,0 +1,111 @@
+namespace relay
+
+@derive(std.Json)
+struct LibraryCandidate { id: str, path: str, snippet: str, line: u64 }
+@derive(std.Json)
+struct LibraryQuery { query: str, rows: Vec<LibraryCandidate> }
+
+// The host matches the full files. Only a single line per file reaches the
+// ranker, so even a match outside that line must keep a positive score.
+fn library_key(value: str) -> str {
+    let parts=Vec.new<str>()
+    for part in value.replace("_"," ").replace("-"," ").split(" ") {
+        if !part.is_empty() {parts.push(part.clone())}
+    }
+    std.text.join(parts,"-")
+}
+
+fn library_score(row: LibraryCandidate, query: str, key: str) -> u64 {
+    if query.is_empty() {return 1}
+    let id=std.text.ascii_lower_str(row.id)
+    if row.path=="SKILL.md" {
+        let parts=id.split("/")
+        let name=parts[parts.len()-1]
+        if id==query || name==query {return 9}
+        if !key.is_empty() && (library_key(name)==key || library_key(id)==key) {return 8}
+        if key.len()>=2 && library_key(name).contains(key) {return 5}
+    } else {
+        let path=std.text.ascii_lower_str(row.path)
+        let parts=path.split("/")
+        let file=parts[parts.len()-1]
+        if query==path || query==file || file=="$query.md" {return 7}
+        if library_key(file)=="$key.md" {return 6}
+        if key.len()>=2 && library_key(file).contains(key) {return 4}
+    }
+    let line=std.text.ascii_lower_str(row.snippet.trim())
+    if !line.contains(query) {return 1}
+    let n:u64=0
+    while n<line.len() && line.byte(n)==35 {n+=1}
+    if n>0 && n<=6 && n<line.len() && (line.byte(n)==32 || line.byte(n)==9) {return 3}
+    2
+}
+
+fn library_scores(input: LibraryQuery) -> Vec<u64> {
+    let query=std.text.ascii_lower_str(input.query.trim())
+    let key=library_key(query)
+    let scores=Vec.new<u64>()
+    for row in input.rows {scores.push(library_score(row,query,key))}
+    scores
+}
+
+@derive(std.Json)
+struct LibrarySkill { id: str, references: Vec<str> }
+@derive(std.Json)
+struct LibraryIndex { revision: str, skills: Vec<LibrarySkill> }
+@derive(std.Json)
+struct LibrarySearch { revision: str, total: u64, hits: Vec<LibraryCandidate> }
+@derive(std.Json)
+struct LibraryPage { revision: str, id: str, path: str, text: str }
+
+fn library_cli(args: Vec<str>, raw: str) -> str {
+    if args.len()==1 {
+        let index=std.json.decode<LibraryIndex>(raw) catch { _ => return raw.clone() }
+        let out="Skill library  ·  Skills ${index.skills.len()}  ·  ${index.revision}\n"
+        for skill in index.skills {
+            out.push("${skill.id}  ·  References ${skill.references.len()}\n")
+        }
+        return out
+    }
+    if args.len()==3 && args[1]=="search" {
+        let results=std.json.decode<LibrarySearch>(raw) catch { _ => return raw.clone() }
+        let out="Skill library  ·  Matches ${results.hits.len()} of ${results.total}  ·  ${results.revision}\n"
+        for hit in results.hits {
+            out.push("${hit.id}/${hit.path}:${hit.line}: ${hit.snippet}\n")
+        }
+        return out
+    }
+    if (args.len()==3 || args.len()==4) && args[1]=="read" {
+        let page=std.json.decode<LibraryPage>(raw) catch { _ => return raw.clone() }
+        return page.text.clone()
+    }
+    raw.clone()
+}
+
+test "library scores distinguish direct skills, nested references, headings and prose" {
+    let row=LibraryCandidate{id:"tests/fixed-clock",path:"SKILL.md",line:1,snippet:"fixed interval clock"}
+    let scores=library_scores(LibraryQuery{query:" FIXED-CLOCK ",rows:[
+        row.clone(),
+        LibraryCandidate{id:"tests/fixed_clock",..row.clone()},
+        LibraryCandidate{path:"references/learned/fixed-clock.md",..row.clone()},
+        LibraryCandidate{snippet:" ## Fixed-clock tests",id:"tests/time",..row.clone()},
+        LibraryCandidate{snippet:"Try fixed-clock tests.",id:"tests/time",..row.clone()},
+        LibraryCandidate{id:"tests/time",..row.clone()}
+    ]})
+    assert scores.len()==6 && scores[5]>0
+    for i in 1..scores.len() {assert scores[i-1]>scores[i]}
+    assert library_scores(LibraryQuery{query:"fixed   clock",rows:[row.clone()]})[0]==scores[1]
+    assert library_scores(LibraryQuery{query:row.id.clone(),rows:[row.clone()]})[0]==scores[0]
+    assert library_scores(LibraryQuery{query:"absent",rows:[]}).is_empty()
+}
+
+test "library CLI prints locations and preserves file contents and errors" {
+    let index=r#"{"revision":"abc","skills":[{"id":"demo/time","name":"time","references":["references/week.md"]}]}"#
+    assert library_cli(["library"],index).contains("demo/time  ·  References 1")
+    let hits=r#"{"revision":"abc","total":9,"hits":[{"id":"demo/time","path":"references/week.md","line":7,"snippet":"Sunday"}]}"#
+    let result=library_cli(["library","search","week"],hits)
+    assert result.contains("1 of 9") && result.contains("demo/time/references/week.md:7: Sunday")
+    let page=r#"{"revision":"abc","id":"demo/time","path":"SKILL.md","text":"⏰\n  Exact."}"#
+    assert library_cli(["library","read","demo/time"],page)=="⏰\n  Exact."
+    let error=r#"{"error":"Refresh."}"#
+    assert library_cli(["library","read","demo/time","bad"],error)==error
+}

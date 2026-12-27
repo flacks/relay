@@ -22,7 +22,7 @@ const assert = require("node:assert/strict");
       const over = await p.evaluate(() =>
         Array.from(
           document.querySelectorAll(
-            "body,header,main,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
+            "body,header,main,.library #catalog,.library #results,.library #tools,.library #page,.library #content,.library #references,#list,.intro,.bar,.buttons,article,footer,.tabs,.outcome,.proposed,.patch,.review-index,.review-actions,.compare,.test-log,.revisions,.code-scope,.scope-info,.scope-files,.plan-button,.plan-field,.plan-snapshot,.handoff,.handoff-sources,.milestone,.review-card,.review-tools,.review-quote,#review-picker,.milestone a,.past-plans,.file-bar,#file-rows,.git-list,.code-view,.walkthrough,.workspace,#source,#viewer,#stops,.stop,#guides,#library,#items,.caption,#task-dialog,#task-form,#task-refs,.investigation,.provider-picker,.provider-route,#fields,#question-form,#inquiry",
           ),
         )
           .filter((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
@@ -62,6 +62,76 @@ const assert = require("node:assert/strict");
       catalog.models.every((m) => !m.live),
       "Browser tests use simulated providers only",
     );
+    // A library read must be deliberate, including access to a reference.
+    const libraryCalls = [];
+    p.on("request", (request) => {
+      if (request.url().includes("/api/library"))
+        libraryCalls.push([request.method(), request.url()]);
+    });
+    await p.locator('#nav a[href="/library/"]').click();
+    const clock = p.locator(
+      '#results button[data-id="testing/clock"][data-path="SKILL.md"]',
+    );
+    const content = p.locator("#content");
+    const refPath = '[data-path="references/rollover.md"]';
+    const useTimer = content.filter({ hasText: "Use a fixed timer." });
+    await clock.waitFor();
+    assert.equal(new URL(p.url()).pathname, "/library/");
+    assert.match(await p.locator("#revision").textContent(), /aaaaaaaaa/);
+    assert.equal(await p.locator("#results button[data-id]").count(), 2);
+    await p.locator("#category").selectOption("testing");
+    assert.equal(await p.locator("#results button[data-id]").count(), 1);
+    assert.ok(!libraryCalls.some(([, url]) => url.includes("/read")));
+    await clock.click();
+    await useTimer.waitFor();
+    assert.equal(
+      await content.locator("button" + refPath).innerText(),
+      "Rollover guide",
+    );
+    const guide = p.locator("#references " + refPath);
+    if (!(await guide.isVisible()))
+      await p.locator("#references summary").click();
+    await guide.click();
+    await content.filter({ hasText: "leapday" }).waitFor();
+    assert.ok(
+      (await content.textContent()).includes('<em id="example">leapday</em>'),
+    );
+    assert.equal(await p.locator("#example").count(), 0);
+    for (const width of [1280, 790, 390, 320]) await viewport(width);
+    await p.locator('#reader [data-path="SKILL.md"]').click();
+    await useTimer.waitFor();
+    await p.locator("#back").click();
+    await clock.waitFor();
+    await p.locator("#category").selectOption("writing");
+    const librarySearch = p.locator("#search");
+    await librarySearch.fill("leapday");
+    await librarySearch.press("Enter");
+    const hit = p.locator("#results button" + refPath);
+    await hit.waitFor();
+    assert.equal(await p.locator("#example").count(), 0);
+    await viewport(390);
+    await hit.click();
+    await content
+      .locator('.match[data-line="3"]')
+      .filter({ hasText: "leapday" })
+      .waitFor();
+    assert.ok(!p.url().includes("leapday"));
+    assert.ok(
+      libraryCalls.some(([m, url]) => m === "POST" && url.endsWith("/search")),
+    );
+    assert.ok(libraryCalls.every(([, url]) => !url.includes("leapday")));
+    await p.locator("#back").click();
+    await hit.waitFor();
+    await librarySearch.fill("");
+    await p.locator('#results button[data-id="writing/notes"]').waitFor();
+    assert.equal(await clock.count(), 0);
+    await viewport(1330);
+    await p.locator('a[href="/"]').click();
+    await button("Light mode").waitFor();
+    console.log(
+      "Skill library browsing, private search, reference jumps and mobile navigation passed",
+    );
+
     await p.locator(".row").first().click();
     for (const w of [
       320, 360, 390, 500, 768, 790, 791, 850, 1024, 1041, 1280, 1650,

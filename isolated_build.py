@@ -52,6 +52,7 @@ RELAY_SOURCES = (
     "domain.blood",
     "engine.blood",
     "investigation.blood",
+    "library.blood",
     "main.blood",
     "navigation.blood",
     "package.blood",

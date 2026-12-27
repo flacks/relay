@@ -26,6 +26,7 @@ const paths = {
   moon: "M21 14a9.5 9.5 0 0 1-11-11A9.5 9.5 0 1 0 21 14Z",
   board: "M3 4h18v16H3zM10 4v16M10 11h11",
   star: "m12 2 3 6.6 7 .8-5 5 1.3 7-6.3-3.5-6.3 3.5 1.3-7-5-5 7-.8z",
+  library: "M4 4v16M9 4v16M14 5l5 15",
   learn: "M12 3v18M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5Q17 3 12 6Z",
   check: "m5 12 5 5L20 7",
   done: "M22 12a10 10 0 1 1-10-10 10 10 0 0 1 10 10Zm-14 0 3 3 5-6",
@@ -108,6 +109,13 @@ function nav() {
         ),
       )
       .join("") +
+    (cfg.library
+      ? '<a class="source-link" href="/library/">' +
+        ico("library") +
+        "Skill library <b>" +
+        esc(cfg.library.count) +
+        "</b></a>"
+      : "") +
     (cfg.source
       ? '<a class="source-link" href="/source.html" target="_blank" rel="noopener" title="Relay source · read only · opens in a new tab">' +
         ico("fork") +

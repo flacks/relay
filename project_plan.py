@@ -66,19 +66,17 @@ def summary(c, project, milestone_id):
         FROM task_plans a JOIN tasks t ON t.id=a.task
         WHERE a.milestone=? AND json_extract(t.data,'$.project')=?
     """
+    stage = """CASE WHEN json_extract(t.data,'$.stage')='Blocked'
+                        AND json_type(t.data,'$.paused')='true' THEN 'Paused'
+                    ELSE json_extract(t.data,'$.stage') END"""
     counts = dict(
-        c.execute(
-            "SELECT json_extract(t.data,'$.stage') AS stage,count(*) "
-            + members
-            + " GROUP BY stage",
-            args,
-        )
+        c.execute(f"SELECT {stage} AS stage,count(*) {members} GROUP BY stage", args)
     )
     # Acceptance order can differ from task creation order.
     rows = c.execute(
         f"""
         SELECT t.id,json_extract(t.data,'$.title') AS title,
-               json_extract(t.data,'$.stage') AS stage,
+               {stage} AS stage,
                json_extract(t.data,'$.priority') AS priority,
                json_extract(t.data,'$.base') AS base,
                json_extract(t.data,'$.commit') AS oid

@@ -12,6 +12,9 @@ struct Task {
     brief: str = ""
     parent: u64 = 0
     turn: u64 = 0
+    budget: u64 = 6
+    paused: bool = false
+    progress: str = ""
     recall: bool = false
     edit: bool = false
     repair: bool = false

@@ -131,6 +131,22 @@ class Continuity(unittest.TestCase):
         with self.assertRaises(ValueError):
             action(both, "include-handoff", version=preview(both)["version"])
 
+    def test_pauses_are_open_work_and_keep_worker_output_private(self):
+        blocked = self.new("Missing dependency")
+        paused = action(self.new("Check layout"), "checkpoint", text="Keep margins")
+        with host.transaction(True) as c:
+            for card, op in [(blocked, "failed"), (paused, "stop")]:
+                run = host.apply(c, card, "start", confirm=True)["task"]
+                host.event(c, card["id"], "read", "PRIVATE FILE")
+                saved = host.apply(c, run, "observed", text="PRIVATE OUTPUT")["task"]
+                host.apply(c, saved, op, text="PRIVATE REASON")
+        packet = host.handoff(project=PROJECT)
+        self.assertEqual(
+            [row["kind"] for row in packet["sources"]], ["Blocked", "Paused"]
+        )
+        self.assertIn("Keep margins", packet["text"])
+        self.assertNotIn("PRIVATE", str(packet))
+
     def test_priority_and_failed_checks_are_distinct_from_approval(self):
         first = action(self.new("Pinned work"), "priority")
         for i in range(6):

@@ -97,6 +97,20 @@ class ProjectPlan(unittest.TestCase):
         self.assertCountEqual(ids[:3], active)
         self.assertEqual(ids[3:], [pin, ready, *accepted[:7]])
 
+    def test_summary_counts_pauses_separately_from_blockers(self):
+        mid = self.save()["current"]["id"]
+        paused = self.task(stage="Blocked", paused=True, progress="Private result")
+        blocked = self.task(stage="Blocked")
+        for tid in (paused, blocked):
+            plan.attach(self.c, tid, self.project, 1)
+        summary = plan.summary(self.c, self.project, mid)
+        self.assertEqual(summary["counts"], {"Paused": 1, "Blocked": 1})
+        self.assertEqual(
+            {row["id"]: row["stage"] for row in summary["tasks"]},
+            {paused: "Paused", blocked: "Blocked"},
+        )
+        self.assertNotIn("Private result", str(summary))
+
     def test_summary_includes_only_the_current_matching_review_metadata(self):
         c = self.c
         mid = self.save()["current"]["id"]

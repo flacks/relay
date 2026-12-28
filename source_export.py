@@ -106,8 +106,8 @@ ROUTES = {
         (
             "Start",
             "engine.blood",
-            'if op == "start" && job.stage',
-            "A Ready task enters Working. Relay records edit permission and the six-call limit applies to this run.",
+            'if (op == "start" && job.stage',
+            "Starting or resuming a task records edit permission and the confirmed call budget for this run.",
         ),
         (
             "Dispatch",

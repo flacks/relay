@@ -1,8 +1,7 @@
 # Peek
 
 Open `/peek/` for a read-only view of unfinished tasks. Each bar shows that
-stage’s share of open work. Select a stage to filter the links, then select
-it again to clear the filter. Each link opens the task’s Activity tab.
+stage’s share of open work. **Waiting** groups paused and blocked tasks. Select a bar twice to filter and reset. Each link opens the task’s Activity tab.
 
 Select **Review** to filter the tasks. Open a task in **Activity**, then switch
 to **Changes** to [review and export the edit](../README.md#run-locally).

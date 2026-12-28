@@ -23,6 +23,8 @@ struct Input {
     confirm: bool = false
     edit: bool = false
     repair: bool = false
+    budget: u64 = 6
+    pauseNote: str = ""
     events: Vec<Event> = []
     skills: Vec<str> = []
     files: Vec<str> = []
@@ -72,15 +74,21 @@ struct Decision {
 fn invalid(reason: str) -> Decision { Decision { error: reason.clone() } }
 
 fn block(job: Task, message: str) -> Decision {
-    Decision { task: Task { stage: "Blocked", ..job.clone() },
+    Decision { task: Task { stage: "Blocked", paused: false, ..job.clone() },
         kind: "blocked", text: message.clone(), alert: "Intervention required" }
 }
 
-// Matching and checks share a single opt-in repair. Both need one call
-// for the corrected edit and one to finish within the original six.
+// A pause retains the pending edit and never grants a new batch of calls.
+fn pause(job: Task, message: str) -> Decision {
+    Decision { task: Task { stage: "Blocked", paused: true, ..job.clone() },
+        kind: "paused", text: message.clone() }
+}
+
+// Matching and checks share one opt-in repair per batch. Leave room for
+// the edit and finish, plus a fresh read after a failed ranged check.
 fn retry_once(job:Task, reason:str, paths:Vec<str>) -> Decision {
-    // A failed check on a ranged edit requires a fresh read before repair.
-    if !job.repair || job.turn>4 || (ranged(job) && paths.is_empty() && job.turn>3) {
+    let needed:u64=if ranged(job) && paths.is_empty() {3}else{2}
+    if !job.repair || job.turn>=job.budget || job.budget-job.turn<needed {
         return block(job,reason)
     }
     let next=Task{turn:job.turn+1,repair:false,retryPaths:paths.clone(),..job.clone()}
@@ -105,7 +113,22 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
     if step.action == "ask" && !step.summary.trim().is_empty() {
         return block(job, clip(step.summary, 2000))
     }
-    if job.turn >= 6 { return block(job, "Six model calls used. Review progress before continuing.") }
+    if step.action == "pause" {
+        if step.summary.trim().is_empty() || step.summary.len()>400 {
+            return block(job, "A pause needs a summary of at most 400 bytes.")
+        }
+        return pause(job, step.summary.trim())
+    }
+    // Tool decisions are pure. Reject invalid requests as usual, but never
+    // hand a valid tool effect to the host on the final call.
+    let decision = plan_tool(job, step, files)
+    if job.turn >= job.budget && !decision.effect.is_empty() {
+        return pause(job, "Used all ${job.budget} calls. The last ${step.action} request was not executed.")
+    }
+    decision
+}
+
+fn plan_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
     if step.action=="patch" {return patch(job,step,files)}
     if (ranged(job) || !job.repository.is_empty()) && (step.action=="list" || step.action=="search" || step.action=="read") {
         return repository_tool(job,step,files)
@@ -115,7 +138,7 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
         return browse(job,step,files)
     }
     if step.action == "recall" && step.path.trim().len() >= 4 && step.path.len() <= 100 {
-        return Decision { task: job.clone(), kind: "recall", text: step.path.clone(), effect: "recall", step }
+        return Decision { task: job.clone(), kind: "recall", text: step.path.clone(), effect: "recall", step: step.clone() }
     }
     if step.path.is_empty() || step.path.len() > 180 || step.path.starts_with("/") || step.path.contains("..") {
         return block(job, "Only registered project files are available.")
@@ -132,8 +155,9 @@ fn act(input: Input) -> Decision {
     let op = input.op
     let text = input.text.trim()
     let running = job.stage == "Working"
+    let resuming = op == "resume" && job.stage == "Blocked" && job.paused
     if job.project=="Relay" {
-        if op=="memory" || (op=="start" && (input.edit || input.repair)) {
+        if op=="memory" || ((op=="start" || resuming) && (input.edit || input.repair)) {
             return invalid("Source reviews are read-only.")
         }
     }
@@ -176,23 +200,37 @@ fn act(input: Input) -> Decision {
         job.speed = input.speed.clone()
         return Decision { kind: "assigned", text: route(job), task: job }
     }
-    if op == "start" && job.stage == "Ready" {
+    if (op == "start" && job.stage == "Ready") || resuming {
         if job.worker != "strata" && !input.confirm { return invalid("Confirm the provider destination.") }
+        if input.budget!=6 && input.budget!=12 && input.budget!=24 {
+            return invalid("Choose a budget of 6, 12 or 24 calls.")
+        }
+        if resuming && input.edit != job.edit {
+            return invalid("Resume with the same edit permission.")
+        }
         job.stage = "Working"
         job.commit = ""
         job.turn = 1
-        job.retryPaths.clear()
+        job.budget = input.budget
+        job.paused = false
+        if !resuming {
+            job.retryPaths.clear()
+            job.progress = ""
+        }
         job.edit = input.edit
         let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
         job.repair = input.repair && input.edit && (local_repair || pinned_code(job))
-        return Decision { kind: "started", text: route(job), task: job, effect: "generate" }
+        let prefix = if resuming { "Resumed · " } else { "" }
+        return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls", task: job, effect: "generate" }
     }
     if op == "stop" && running {
-        job.stage = "Blocked"
-        return Decision { task: job, kind: "stop", text: "Stopped. Late responses will be ignored." }
+        return pause(job, "Stopped. Late responses will be ignored.")
+    }
+    if op == "interrupted" && running {
+        return pause(job, if text.is_empty() {"Run interrupted. Check saved progress."}else{text.clone()})
     }
     if op == "answer" && running { return answer(job, input.text, input.snapshots) }
-    if op == "observed" && running && job.turn < 6 {
+    if op == "observed" && running && job.turn < job.budget {
         job.turn += 1
         return Decision { task: job, kind: "evidence", text: input.text.clone(), effect: "generate" }
     }
@@ -217,6 +255,7 @@ fn act(input: Input) -> Decision {
         if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }
         job.commit = ""
         job.stage = "Ready"
+        job.paused = false
         job.retryPaths.clear()
         return Decision { task: job, kind: "guide", text,
             correction: input.task.stage=="Review" && !input.task.base.is_empty() && short_direction(text) }

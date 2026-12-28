@@ -514,11 +514,15 @@ class RangeTasks(unittest.TestCase):
             host.cli(["add", "Columns", "Adjust lower bound", *flags])
         )
         tid = card["id"]
-        start = host.cli(
-            ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
-        )
+        if card.get("paused"):
+            start = self.resume_request(card, *flags)
+        else:
+            start = host.cli(
+                ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
+            )
+            start["edit"] = True
         with patch.object(host.threading, "Thread"):
-            host.change({**start, "edit": True, "repair": repair})
+            host.change({**start, "repair": repair})
         with host.transaction() as c:
             run = host.last_start(c, tid)
         with patch.object(
@@ -571,6 +575,63 @@ class RangeTasks(unittest.TestCase):
             child,
         )
         self.assertEqual(blocked["task"]["stage"], "Blocked")
+
+    def resume_request(self, card, *flags):
+        return host.cli(
+            [
+                "resume",
+                str(card["id"]),
+                str(card["rev"]),
+                "--budget",
+                "12",
+                "--confirm-cloud",
+                "--edit",
+                *flags,
+            ]
+        )
+
+    def test_resume_reconfirms_scope_and_cloud_before_reusing_progress(self):
+        summary = "Next inspect the lower bound"
+        t = self.execute(
+            [self.read, {"action": "pause", "summary": summary}], repo=True
+        )["task"]
+        self.assertTrue(t["paused"])
+        request = self.resume_request(t, "--repository")
+        with patch.object(host.threading, "Thread") as thread:
+            for invalid in [
+                {"expectedLive": True},
+                {"confirm": False},
+                {"edit": False},
+                {"expectedScope": "markdown"},
+                {"expectedRepository": "0" * 64},
+                {"rev": t["rev"] - 1},
+            ]:
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    host.change({**request, **invalid})
+            thread.assert_not_called()
+        v = self.execute(
+            [self.read, {"action": "replace", **self.edit}, self.finish],
+            repo=True,
+            card=t,
+        )
+        self.assertIn(summary, self.prompts[0])
+        self.assertEqual(v["task"]["budget"], 12)
+        self.assertFalse(v["task"]["paused"])
+        self.assertEqual(v["task"]["stage"], "Review", v["events"][-1])
+        self.assertTrue(v["task"]["commit"])
+
+    def test_resuming_does_not_restore_prior_line_grants(self):
+        v = self.execute(
+            [self.read, {"action": "pause", "summary": "Update the value"}]
+        )
+        self.assertTrue(v["task"]["paused"])
+        result = self.execute(
+            [{"action": "replace", **self.edit}, self.finish], card=v["task"]
+        )
+        self.assertEqual(result["task"]["stage"], "Blocked")
+        self.assertFalse(result["task"]["paused"])
+        self.assertEqual(result["files"], self.files)
+        self.assertFalse(result["task"]["commit"])
 
     def test_search_or_claimed_lines_never_authorize_a_write(self):
         for first, edit in [

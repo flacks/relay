@@ -128,7 +128,8 @@ li span {
   font-weight: 600;
   color: #c7bcff;
 }
-[data-stage="Blocked"] span {
+[data-stage="Blocked"] span,
+[data-stage="Paused"] span {
   color: #f5c76c;
 }
 [data-stage="Working"] span {

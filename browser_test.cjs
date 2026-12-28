@@ -39,15 +39,18 @@ const assert = require("node:assert/strict");
     const model = p.locator(".provider-picker [name=model]");
     const effort = p.locator(".provider-picker [name=effort]");
     const speed = p.locator(".provider-picker [name=speed]");
+    const budget = p.getByRole("combobox", { name: "Model call limit" });
     const checkRepairConsent = async () => {
       const repair = p.getByRole("checkbox", {
         name: "Allow one repair for a text mismatch or failed checks",
         exact: true,
       });
-      assert.match(
-        await p.locator("#fields").innerText(),
-        /Six model calls maximum/,
-      );
+      assert.equal(await budget.inputValue(), "6");
+      assert.deepEqual(await budget.locator("option").allTextContents(), [
+        "6 calls",
+        "12 calls",
+        "24 calls",
+      ]);
       const edit = p.locator('#fields input[name="edit"]');
       assert.ok(await repair.isDisabled());
       await edit.check();
@@ -574,6 +577,7 @@ const assert = require("node:assert/strict");
     const startRequest = p.waitForRequest("**/api/action");
     await button("Start").click();
     const clockStart = (await startRequest).postDataJSON();
+    assert.equal(clockStart.budget, 6);
     assert.equal(clockStart.expectedLive, false);
     assert.equal(clockStart.expectedScope, undefined);
     await p.waitForFunction(async () =>
@@ -1318,9 +1322,11 @@ const assert = require("node:assert/strict");
           { times: 1 },
         );
         const starting = p.waitForRequest("**/api/action");
+        await budget.selectOption("12");
         await button("Start").click();
         const start = (await starting).postDataJSON();
         assert.equal(start.op, "start");
+        assert.equal(start.budget, 12);
         assert.equal(start.id, id);
         assert.equal(start.scope, undefined);
         assert.equal(start.expectedScope, navigation.id);
@@ -1449,6 +1455,105 @@ const assert = require("node:assert/strict");
         );
         await viewport(320);
         console.log("Static checks and targeted edit disclosures passed");
+
+        // Exercise a run with a scoped copy, including a reload during the pause.
+        const ready = saved.task;
+        saved.task = {
+          ...ready,
+          stage: "Working",
+          edit: true,
+          turn: 9,
+          budget: 12,
+        };
+        const boardView = (call) => call.fulfill({ json: [saved.task] });
+        await p.route("**/api/board", boardView);
+        await p.reload();
+        await button("Activity").click();
+        const counter = p.locator("footer .calls");
+        assert.ok(await counter.isVisible());
+        assert.equal(await counter.innerText(), "Call 9 / 12");
+        await button("Stop worker").click();
+        assert.match(
+          await p.locator("#fields").innerText(),
+          /ignores any outstanding response/,
+        );
+        await button("Cancel").click();
+        const progress = "Updated <b>limits</b> in " + scope.files[0];
+        Object.assign(saved.task, { stage: "Blocked", paused: true, progress });
+        scope.repository = {
+          version: "b".repeat(64),
+          files: ["support.ts"],
+          bytes: 200,
+        };
+        await p.reload();
+        await button("Resume worker").waitFor();
+        assert.equal(await p.locator(".tag").innerText(), "Paused");
+        assert.equal(await p.locator("#note select").inputValue(), "guide");
+        assert.equal(
+          await p.locator("article .saved-progress .prose").textContent(),
+          progress,
+        );
+        assert.equal(await p.locator("article .saved-progress b").count(), 0);
+        assert.ok(await button("Return to Ready").isVisible());
+        await viewport(1280);
+        assert.match(
+          await p.locator("#list .worker").innerText(),
+          /Call 9 \/ 12/,
+        );
+        await viewport(320, 700);
+        await button("Resume worker").click();
+        assert.match(await route.innerText(), /OpenAI · Simulation/);
+        assert.equal(
+          await p.locator("#dialog").evaluate((el) => el.scrollTop),
+          0,
+        );
+        await verifyScope(p.locator("#fields"), scope, external.revision);
+        assert.match(
+          await p.locator("#fields").innerText(),
+          /must reread the lines/,
+        );
+        const consent = p.locator('#fields input[name="edit"]');
+        const repair = p.locator('#fields input[name="repair"]');
+        assert.equal(await budget.inputValue(), "6");
+        assert.ok(
+          await consent.evaluate(
+            (el) => el.required && !el.checked && !el.validity.valid,
+          ),
+        );
+        assert.ok(await repair.isDisabled());
+        for (const width of [1280, 390, 320]) await viewport(width);
+        await consent.check();
+        await repair.check();
+        await budget.selectOption("24");
+        const resuming = p.waitForRequest("**/api/action");
+        await button("Resume").click();
+        const resumed = (await resuming).postDataJSON();
+        assert.equal(resumed.op, "resume");
+        assert.equal(resumed.id, id);
+        assert.equal(resumed.rev, ready.rev);
+        assert.equal(resumed.budget, 24);
+        assert.equal(resumed.expectedScope, scope.id);
+        assert.equal(resumed.expectedRepository, scope.repository.version);
+        assert.equal(resumed.expectedLive, false);
+        assert.ok(resumed.confirm && resumed.edit && resumed.repair);
+        await p.locator("#dialog").waitFor({ state: "hidden" });
+        saved.task.edit = false;
+        await p.reload();
+        await button("Resume worker").click();
+        assert.equal(await budget.inputValue(), "6");
+        assert.equal(await consent.count(), 0);
+        assert.equal(await repair.count(), 0);
+        await button("Cancel").click();
+        saved.task.paused = false;
+        await p.reload();
+        await button("Return to Ready").waitFor();
+        assert.equal(await button("Resume worker").count(), 0);
+        await p.unroute("**/api/board", boardView);
+        saved.task = ready;
+        delete scope.repository;
+        console.log(
+          "Live call counts, paused progress and fresh resume confirmations passed",
+        );
         // Exercise selective retrieval offline without sending a real report.
         const rows = [21, 22].map((key, i) => ({
           id: key,

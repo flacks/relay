@@ -337,3 +337,111 @@ test "range prompt preserves the complete recent read within a bounded history" 
     assert prompt.contains("Use the latest direction") && prompt.contains("contracts.blood")
     assert !prompt.contains("UNREAD SOURCE")
 }
+
+test "a batch uses one confirmed budget and reserves the last call for finish or pause" {
+    let legacy=std.json.decode<Task>(r#"{"title":"Older task"}"#)?
+    assert legacy.budget==6 && !legacy.paused && legacy.progress.is_empty()
+    let begin=Input{op:"start",task:legacy,edit:true}
+    assert act(begin).task.budget==6
+    for bad in [0u64,1,5,7,11,13,23,25] {
+        assert !act(Input{budget:bad,..begin.clone()}).error.is_empty()
+    }
+    let files:Vec<Snapshot>=[Snapshot{path:"a",text:"old",opened:true}]
+    let edit=r#"{"action":"replace","path":"a","before":"old","after":"new"}"#
+    for size in [6u64,12,24] {
+        let start=act(Input{budget:size,..begin.clone()})
+        assert start.task.budget==size && start.task.turn==1
+        let before=Task{turn:size-1,..start.task.clone()}
+        assert answer(before,edit,files).result=="new"
+        let last=act(Input{op:"observed",task:before,rev:1}).task
+        assert last.turn==size
+        let paused=answer(last,edit,files)
+        assert paused.kind=="paused" && paused.task.paused && paused.task.stage=="Blocked"
+        assert paused.result.is_empty() && paused.changes.is_empty() && paused.effect.is_empty()
+        assert !answer(last,r#"{"action":"read","path":"absent"}"#,files).task.paused
+        assert answer(last,r#"{"action":"finish","summary":"Ready"}"#,files).effect=="check"
+        assert !act(Input{op:"observed",task:last,rev:2}).error.is_empty()
+    }
+}
+
+test "resuming preserves the task copy, pending patch and operator note and requires new confirmation" {
+    let running=Task{stage:"Working",worker:"openai",project:"Relay code",turn:5,
+        edit:true,repair:true,retryPaths:["a","b"],budget:12,progress:"Two files read",brief:"Keep units"}
+    let stopped=act(Input{op:"stop",task:running.clone()}).task
+    assert stopped.paused && stopped.stage=="Blocked"
+    assert act(Input{op:"interrupted",task:running}).task.paused
+    let resume=Input{op:"resume",task:stopped.clone(),rev:1,budget:24,confirm:true,edit:true}
+    assert !act(Input{op:"start",..resume.clone()}).error.is_empty()
+    assert !act(Input{confirm:false,..resume.clone()}).error.is_empty()
+    assert !act(Input{edit:false,..resume.clone()}).error.is_empty()
+    assert !act(Input{budget:36,..resume.clone()}).error.is_empty()
+    assert !act(Input{rev:0,..resume.clone()}).error.is_empty()
+    assert !act(Input{task:Task{paused:false,..stopped.clone()},..resume.clone()}).error.is_empty()
+    assert !act(Input{task:Task{project:"Relay",..stopped.clone()},..resume.clone()}).error.is_empty()
+    let resumed=act(resume)
+    assert resumed.kind=="started" && resumed.effect=="generate"
+    assert resumed.task.stage=="Working" && resumed.task.turn==1 && resumed.task.budget==24
+    assert resumed.task.edit && !resumed.task.paused && !resumed.task.repair
+    assert resumed.task.progress=="Two files read" && resumed.task.brief=="Keep units"
+    assert answer(resumed.task,r#"{"action":"finish","summary":"Skip"}"#,[]).kind=="blocked"
+    let ready=act(Input{op:"revise",text:"New instructions",task:stopped,rev:1}).task
+    assert !ready.paused && ready.stage=="Ready" && ready.retryPaths.is_empty()
+    assert !act(Input{op:"resume",task:ready.clone(),rev:2,confirm:true}).error.is_empty()
+    assert act(Input{op:"start",task:ready,rev:2,confirm:true}).task.progress.is_empty()
+}
+
+test "workers can pause with a bounded summary and cannot resume themselves" {
+    let job=Task{stage:"Working",turn:1}
+    let summary=""
+    for i in 0..100 {summary.push("🍒")}
+    let step=Step{action:"pause",summary:summary.clone()}
+    let paused=answer(job,std.json.encode(step),[])
+    assert paused.task.paused && paused.text==summary && paused.kind=="paused"
+    for bad in [Step{action:"pause",summary:" "},Step{action:"pause",summary:"$summary!"},
+        Step{action:"ask",summary:"Help"},Step{action:"resume"}] {
+        let blocked=answer(job,std.json.encode(bad),[])
+        assert blocked.kind=="blocked" && !blocked.task.paused
+    }
+}
+
+test "repair headroom follows the chosen budget including the fresh read for a ranged check" {
+    let job=Task{stage:"Working",budget:12,edit:true,repair:true,scope:"context"}
+    assert retry_once(Task{turn:9,..job.clone()},"check",[]).task.turn==10
+    assert retry_once(Task{turn:10,..job.clone()},"check",[]).kind=="blocked"
+    assert retry_once(Task{turn:10,..job.clone()},"mismatch",["a"]).task.turn==11
+    assert retry_once(Task{turn:11,..job},"mismatch",["a"]).kind=="blocked"
+}
+
+test "pending patch paths at the file limit preserve the operator direction and repair details" {
+    let path=""
+    for i in 0..116 {path.push("a")}
+    let body=""
+    for i in 0..1505 {body.push("x")}
+    let files=Vec.new<Snapshot>()
+    let targets=Vec.new<str>()
+    for i in 0..8 {
+        let name="$i$path.md"
+        if i<4 {targets.push(name.clone())}
+        files.push(Snapshot{path:name,text:body.clone()})
+    }
+    let title=""
+    for i in 0..240 {title.push("🌘")}
+    let job=Task{scope:"files-0123456789abcdef",title,turn:11,budget:12,edit:true,retryPaths:targets,
+        brief:body.clone(),sourceRev:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",progress:clip(body,320)}
+    let request=Input{task:job,snapshots:files,projectBrief:body.clone(),milestone:body.clone(),
+        skills:[body.clone(),body.clone(),body.clone()],references:[clip(body,640),clip(body,640)],
+        events:[Event{kind:"guide",text:"${clip(body,890)} FINAL"},Event{kind:"repair",text:"Failed check $body"}]}
+    let prompt=context(request)
+    assert prompt.len()<=20000 && prompt.contains(" FINAL")
+    assert prompt.contains("Failed check") && prompt.contains("Call 11 of 12")
+    assert prompt.contains("Pending patch · 3$path.md") && prompt.contains("7$path.md")
+    let note="${clip(body,392)} NOTEEND"
+    let resume=Input{task:Task{turn:1,progress:"Saved edit",..request.task.clone()},pauseNote:note,
+        events:[Event{kind:"guide",text:"${clip(body,890)} FINAL"},Event{kind:"started",text:"Resumed"}],..request.clone()}
+    for pending in [true,false] {
+        if !pending {resume.task.retryPaths.clear()}
+        let first=context(resume)
+        assert first.len()<=20000 && first.contains(" FINAL")
+        assert first.contains("NOTEEND") && first.contains("Saved edit")
+    }
+}

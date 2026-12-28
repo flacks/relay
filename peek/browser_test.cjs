@@ -53,6 +53,12 @@ const csp =
         title: "Verify the release build",
         stage: "Working",
       },
+      {
+        id: 6,
+        project: "Relay",
+        title: "Check saved progress",
+        stage: "Paused",
+      },
     ];
     let wasm = true,
       online = true;
@@ -92,7 +98,7 @@ const csp =
     await page.goto(site + "/peek/");
     const review = page.getByRole("button", { name: "Review · 2" });
     await review.waitFor();
-    assert.equal(await page.locator("li").count(), 5);
+    assert.equal(await page.locator("li").count(), 6);
     await resize(100, "wide");
     await page.setViewportSize({ width: 360, height: 736 });
     await resize(212, "phone");
@@ -104,7 +110,27 @@ const csp =
       "/#task/2/activity",
     );
     await review.press("Enter");
-    assert.equal(await page.locator("li").count(), 5);
+    assert.equal(await page.locator("li").count(), 6);
+    const waiting = page.locator('button[data-stage="Waiting"]');
+    assert.equal(await waiting.getAttribute("aria-label"), "Waiting · 2");
+    await waiting.tap();
+    assert.deepEqual(await page.locator("li span").allTextContents(), [
+      "Blocked",
+      "Paused",
+    ]);
+    assert.equal(
+      await page.locator('li a[data-stage="Paused"]').getAttribute("href"),
+      "/#task/6/activity",
+    );
+    tasks[5].stage = "Working";
+    await refresh();
+    await page.getByRole("button", { name: "Waiting · 1" }).waitFor();
+    assert.equal(await waiting.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(await page.locator("li span").allTextContents(), [
+      "Blocked",
+    ]);
+    await waiting.press("Enter");
+    tasks[5].stage = "Paused";
     await page.locator("li a").first().focus();
     tasks[0].stage = "Review";
     await refresh();
@@ -116,13 +142,17 @@ const csp =
     online = false;
     await refresh();
     await page.getByText(/Offline/).waitFor();
-    assert.equal(await page.locator("li").count(), 5);
+    assert.equal(await page.locator("li").count(), 6);
     online = true;
     wasm = false;
     await page.reload();
     await page.locator("#notice").waitFor();
     await page.locator("li").first().waitFor();
-    assert.equal(await page.locator("li").count(), 5);
+    assert.equal(await page.locator("li").count(), 6);
+    assert.equal(
+      await page.locator('li a[data-stage="Paused"] span').textContent(),
+      "Paused",
+    );
     await page.locator("li a").first().tap();
     await page.waitForURL(site + "/#task/1/activity");
     tasks = [];

@@ -170,6 +170,8 @@ Respond with ONE JSON object, no fences. Use backticks for quoted code. Escape d
 {"action":"finish","summary":"Findings with file and line references"}
 {"action":"ask","summary":"What additional evidence is needed?"}
 "#
+    prompt.push(call_limit(job))
+    prompt.push(saved_progress(input))
     prompt.push("Revision: ${input.revision}\nTask: ${job.title}\nOriginal question: ${input.question}\n")
     if !input.focus.is_empty(){prompt.push("Selected line: ${input.focus}\n")}
     if !job.brief.is_empty(){prompt.push("Checkpoint: ${clip(job.brief,3000)}\n")}
@@ -327,7 +329,7 @@ fn handoff(input: Handoff) -> HandoffResult {
             let group:u64=if item.kind=="Checkpoint" {0}
                 else if item.kind=="Blocked" || item.kind=="Failed" {1}
                 else if item.kind=="Accepted" || item.kind=="Findings" {2}
-                else if item.kind=="Next" || item.kind=="Review" || item.kind=="Working" {3}
+                else if item.kind=="Next" || item.kind=="Review" || item.kind=="Working" || item.kind=="Paused" {3}
                 else {continue}
             if pass<4 && pass!=group {continue}
             let body=handoff_line(item.text)

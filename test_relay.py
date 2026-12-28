@@ -13,6 +13,14 @@ from adapters import MODELS, PROJECTS
 
 class Relay(unittest.TestCase):
     def setUp(self):
+        self.read_clock = {"action": "read", "path": "theme.css"}
+        self.resize_clock = {
+            "action": "replace",
+            "path": "theme.css",
+            "before": "480px",
+            "after": "0",
+        }
+
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for p in [
@@ -129,13 +137,8 @@ class Relay(unittest.TestCase):
             side_effect=map(
                 json.dumps,
                 [
-                    {"action": "read", "path": "theme.css"},
-                    {
-                        "action": "replace",
-                        "path": "theme.css",
-                        "before": "480px",
-                        "after": "0",
-                    },
+                    self.read_clock,
+                    self.resize_clock,
                     {
                         "action": "finish",
                         "summary": "Looks good",
@@ -186,6 +189,150 @@ class Relay(unittest.TestCase):
             self.assertEqual(self.view(i)["task"]["stage"], "Review")
             self.assertIn("Simulated response", str(self.view(i)["events"]))
 
+    def test_budget_pauses_before_applying_a_final_tool(self):
+        steps = [self.read_clock] * 11 + [self.resize_clock]
+        start = host.cli(["start", "1", "0", "--budget", "12"])
+        with (
+            patch.object(host.threading, "Thread") as thread,
+            patch.object(
+                host, "completion", side_effect=map(json.dumps, steps)
+            ) as model,
+        ):
+            host.change({**start, "edit": True})
+            host.work(*thread.call_args.kwargs["args"])
+        self.assertEqual(model.call_count, 12)
+        v = self.view()
+        t = v["task"]
+        self.assertEqual(
+            (t["stage"], t["paused"], t["turn"], t["budget"]), ("Blocked", True, 12, 12)
+        )
+        self.assertIn("theme.css", t["progress"])
+        self.assertNotIn("480px", t["progress"])
+        peek = next(row for row in host.read("/api/peek")["tasks"] if row["id"] == 1)
+        self.assertEqual(peek["stage"], "Paused")
+        self.assertNotIn("progress", peek)
+        self.assertEqual(v["files"], PROJECTS["Sundial"])
+        self.assertFalse(any(e["kind"] == "edit" for e in v["events"]))
+
+    def test_invalid_budgets_do_not_launch_a_worker(self):
+        with patch.object(host.threading, "Thread") as thread:
+            for budget in (0, 7, 25, True, 12.0, "12"):
+                with self.subTest(budget=budget), self.assertRaises(ValueError):
+                    self.do("start", budget=budget)
+            for flags in (["--budget"], ["--budget", "12", "--budget", "24"]):
+                with self.subTest(flags=flags), self.assertRaises(ValueError):
+                    host.change(host.cli(["start", "1", "0", *flags]))
+            thread.assert_not_called()
+        self.assertEqual(self.view()["task"]["rev"], 0)
+
+    def test_late_response_after_stop_and_resume_is_discarded(self):
+        def restart(worker, request):
+            self.do("stop")
+            self.do("resume", budget=24)
+            return json.dumps({"action": "finish", "summary": "superseded report"})
+
+        with patch.object(host.threading, "Thread") as thread:
+            self.do("start")
+            first = thread.call_args.kwargs["args"]
+            with patch.object(host, "completion", side_effect=restart):
+                host.work(*first)
+            second = thread.call_args.kwargs["args"]
+        self.assertNotEqual(first, second)
+        task = self.view()["task"]
+        self.assertEqual(
+            (task["stage"], task["turn"], task["budget"]), ("Working", 1, 24)
+        )
+        self.assertNotIn("superseded report", str(self.view()["events"]))
+        host.work(*second)  # Fixture provider finishes the new run.
+        self.assertEqual(self.view()["task"]["stage"], "Review")
+
+    def test_restart_keeps_edits_and_operator_checkpoint_until_explicit_resume(self):
+        brief = "Preserve the clock color"
+        self.do("checkpoint", text=brief)
+        steps = iter([self.read_clock, self.resize_clock])
+
+        def interrupt(worker, request):
+            step = next(steps, None)
+            if step:
+                return json.dumps(step)
+            host.init()
+            return json.dumps({"action": "finish", "summary": "lost response"})
+
+        with patch.object(host, "completion", side_effect=interrupt) as model:
+            self.run_worker(edit=True)
+        self.assertEqual(model.call_count, 3)
+        paused = self.view()
+        t = paused["task"]
+        self.assertEqual(
+            (t["stage"], t["paused"], t["brief"]), ("Blocked", True, brief)
+        )
+        self.assertIn("min-width: 0;", paused["files"]["theme.css"])
+        self.assertIn("theme.css", t["progress"])
+        with patch.object(host.threading, "Thread") as thread:
+            host.init()
+            thread.assert_not_called()
+            self.assertEqual(self.view(), paused)
+            self.do("resume", edit=True, budget=6)
+            with patch.object(
+                host,
+                "completion",
+                return_value=json.dumps(
+                    {"action": "finish", "summary": "Check the new width"}
+                ),
+            ) as model:
+                host.work(*thread.call_args.kwargs["args"])
+        prompt = model.call_args.args[1]["messages"][0]["content"]
+        self.assertIn(brief, prompt)
+        self.assertIn(t["progress"], prompt)
+        self.assertEqual(self.view()["task"]["stage"], "Review")
+
+    def test_paused_worker_note_survives_activity_without_spending_a_call(self):
+        note = "Check the low contrast variant before finishing."
+        with patch.object(host.threading, "Thread") as thread:
+            self.do("start")
+            with patch.object(
+                host,
+                "completion",
+                return_value=json.dumps({"action": "pause", "summary": note}),
+            ):
+                host.work(*thread.call_args.kwargs["args"])
+            for i in range(15):
+                self.do("note", text=f"Background {i}")
+            self.do("guide", text="Keep the original font")
+            self.do("resume", budget=12)
+            with patch.object(
+                host,
+                "completion",
+                return_value=json.dumps(
+                    {"action": "finish", "summary": "Checked contrast."}
+                ),
+            ) as worker:
+                host.work(*thread.call_args.kwargs["args"])
+            worker.assert_called_once()
+            prompt = worker.call_args.args[1]["messages"][0]["content"]
+            self.assertIn("Call 1 of 12", prompt)
+            self.assertEqual(prompt.count(note), 1)
+            self.assertIn("Keep the original font", prompt)
+
+    def test_final_call_steering_preserves_latest_instruction(self):
+        with patch.object(host.threading, "Thread") as thread:
+            self.do("start")
+
+            def distract(*_):
+                if self.view()["task"]["turn"] == 6:
+                    self.do("guide", text="Preserve all the margins")
+                    return json.dumps({"action": "finish", "summary": "Obsolete"})
+                return json.dumps(self.read_clock)
+
+            with patch.object(host, "completion", side_effect=distract) as worker:
+                host.work(*thread.call_args.kwargs["args"])
+            self.assertEqual(worker.call_count, 6)
+            v = self.view()
+            self.assertTrue(v["task"]["paused"])
+            self.assertNotIn("Obsolete", str(v["events"]))
+            self.assertIn("Direction changed", v["events"][-1]["text"])
+            self.assertIn("Preserve all the margins", v["context"])
+
     def test_late_work_and_restart(self):
         with patch.object(host.threading, "Thread") as th:
             self.do("start")
@@ -209,14 +356,7 @@ class Relay(unittest.TestCase):
         with patch.object(
             host,
             "completion",
-            return_value=json.dumps(
-                {
-                    "action": "replace",
-                    "path": "theme.css",
-                    "before": "480px",
-                    "after": "0",
-                }
-            ),
+            return_value=json.dumps(self.resize_clock),
         ):
             self.run_worker(edit=True)
         self.assertEqual(self.view()["task"]["stage"], "Blocked")

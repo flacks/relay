@@ -100,6 +100,7 @@ PUBLIC = {
     "priority",
     "assign",
     "start",
+    "resume",
     "stop",
     "accept",
     "guide",
@@ -527,6 +528,9 @@ def new(
         "brief": "",
         "priority": False,
         "turn": 0,
+        "budget": 6,
+        "paused": False,
+        "progress": "",
         "edit": False,
         "base": base,
         "commit": "",
@@ -607,14 +611,40 @@ def init(seed=False, recover=True):
                 apply(
                     c,
                     t,
-                    "failed",
-                    text="Service restarted. Review the activity before retrying.",
+                    "interrupted",
+                    text="Service restarted. Check the last saved step before resuming.",
                 )
+
+
+def tool_progress(c, tid):
+    # Called after a successful tool, inside the transaction that saves
+    # the changed files and evidence. Never summarize a raw result or query.
+    rows = c.execute(
+        """SELECT kind,substr(text,1,96) AS target FROM events
+           WHERE task=? AND seq>? AND kind IN ('list','read','search','recall','history','edit')
+           ORDER BY seq DESC LIMIT 24""",
+        (tid, last_start(c, tid)),
+    ).fetchall()
+    if not rows:
+        return "No completed tools yet."
+    count = len(rows)
+    last = rows[0]["kind"]
+    parts = [f"{count} tool{'s' if count != 1 else ''} completed", f"Last {last}"]
+    if last == "read":
+        parts[-1] += " " + rows[0]["target"]
+    edits = list(dict.fromkeys(r["target"] for r in rows if r["kind"] == "edit"))
+    if edits:
+        parts.append("Edited " + ", ".join(edits)[:160])
+    return " · ".join(parts)
 
 
 def apply(c, t, op, **kw):
     d = engine(op=op, task=t, rev=t["rev"], **kw)
     tid = t["id"]
+    if op == "observed":
+        d["task"]["progress"] = tool_progress(c, tid)
+    elif d["kind"] == "paused" and not d["task"]["progress"]:
+        d["task"]["progress"] = "No completed tools yet."
     c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
     seq = event(c, tid, d["kind"], d["text"])
     if op == "revise":
@@ -731,9 +761,19 @@ def change(data):
     for key in ("confirm", "edit", "repair"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
-    for field, action in (("repository", "add"), ("expectedRepository", "start")):
+    dispatch = op in ("start", "resume")
+    if "budget" in data and (
+        not dispatch
+        or type(data["budget"]) is not int
+        or data["budget"] not in (6, 12, 24)
+    ):
+        raise ValueError("Choose a budget of 6, 12 or 24 calls.")
+    for field, allowed in (
+        ("repository", op == "add"),
+        ("expectedRepository", dispatch),
+    ):
         if field in data and (
-            op != action
+            not allowed
             or not isinstance(data[field], str)
             or not re.fullmatch("[0-9a-f]{64}", data[field])
         ):
@@ -771,7 +811,7 @@ def change(data):
         refresh_library()
     if op == "assign":
         data = {**data, **adapters.selection(data)}
-    if op == "start":
+    if dispatch:
         with transaction() as check_db:
             current = task(check_db, data["id"])
             if data.get("expectedRepository", "") != current.get("repository", ""):
@@ -883,6 +923,7 @@ def change(data):
                     "effort",
                     "speed",
                     "confirm",
+                    "budget",
                     "edit",
                     "repair",
                     "text",
@@ -890,7 +931,7 @@ def change(data):
                 if k in data
             },
         )
-        run_id = last_start(c, tid) if op == "start" else 0
+        run_id = last_start(c, tid) if dispatch else 0
     if op == "accept" and related.enabled():
         related.WAKE.set()
     if run_id:
@@ -1009,6 +1050,15 @@ def packet(c, t):
     for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):
         for r in recent(" AND instr(lower(text),?)>0", [word], 12):
             pool[r["seq"]] = dict(r)
+    # On a fresh resume, retain the pause note even after a long discussion.
+    # Keep it on the task side of the fork boundary and out of the board list.
+    pause_note = ""
+    if t.get("paused") or (
+        t["stage"] == "Working" and t["turn"] == 1 and t.get("progress")
+    ):
+        for row in recent(" AND kind='paused'", [], 1):
+            pause_note = row["text"]
+            pool.pop(row["seq"], None)
     history = [activity_text(t, pool[i]) for i in sorted(pool)]
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
@@ -1048,6 +1098,7 @@ def packet(c, t):
     readonly = git_project.READ_ONLY.get(t["project"], {})
     return files, {
         **source,
+        "pauseNote": pause_note,
         "task": t,
         "files": list(files) + list(readonly),
         "readonly": list(files if pinned else readonly),
@@ -1195,8 +1246,8 @@ def work(tid, run_id, opened=None):
                     apply(
                         c,
                         t,
-                        "observed" if t["turn"] < 6 else "failed",
-                        text="Direction changed. Discarded previous response.",
+                        "observed" if t["turn"] < t.get("budget", 6) else "interrupted",
+                        text="Direction changed. Discarded the previous response.",
                     )
                     continue
                 d = apply(
@@ -1384,14 +1435,22 @@ def cli(args):
             model=args[4],
             **mode,
         )
-    if op == "start":
+    if op in ("start", "resume"):
         flags = args[3:]
-        if len(set(flags)) != len(flags) or set(flags) - {
-            "--confirm-cloud",
-            "--repository",
-        }:
+        options = {}
+        if "--budget" in flags:
+            i = flags.index("--budget")
+            if i + 1 >= len(flags) or flags[i + 1] not in ("6", "12", "24"):
+                raise ValueError("Use --budget 6, 12 or 24.")
+            options["budget"] = int(flags[i + 1])
+            del flags[i : i + 2]
+        allowed = {"--confirm-cloud", "--repository"}
+        if op == "resume":
+            allowed.add("--edit")
+            options["edit"] = "--edit" in flags
+        if len(args) < 3 or len(set(flags)) != len(flags) or set(flags) - allowed:
             raise ValueError(
-                "Use --confirm-cloud to send task context to the assigned cloud provider."
+                "Use ID REV [--budget 6|12|24] [--confirm-cloud] [--repository]. Only edit resumes take --edit."
             )
         with transaction() as c:
             current = task(c, int(args[1]))
@@ -1407,6 +1466,7 @@ def cli(args):
             "id": int(args[1]),
             "rev": int(args[2]),
             "confirm": "--confirm-cloud" in flags,
+            **options,
             **({"expectedRepository": version} if version else {}),
             "expectedLive": adapters.live(worker),
             **({"expectedScope": scope} if scope else {}),
@@ -1616,7 +1676,10 @@ def read(path, before=2**63 - 1):
     if path == "/api/peek":
         return {
             "tasks": [
-                {k: t[k] for k in ("id", "stage", "priority", "title", "project")}
+                {
+                    **{k: t[k] for k in ("id", "priority", "title", "project")},
+                    "stage": "Paused" if t.get("paused") else t["stage"],
+                }
                 for t in read("/api/board")
                 if t["stage"] != "Done"
             ]

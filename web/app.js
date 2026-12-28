@@ -56,7 +56,10 @@ const age = (e) =>
     hour: "2-digit",
     minute: "2-digit",
   });
-const stages = ["Review", "Working", "Blocked", "Ready", "Done"];
+const stages = ["Review", "Working", "Paused", "Blocked", "Ready", "Done"];
+const displayStage = (t) =>
+  t.stage === "Blocked" && t.paused ? "Paused" : t.stage;
+const callCount = (t) => `Call ${Number(t.turn)} / ${Number(t.budget || 6)}`;
 let tasks = [],
   cfg = {},
   item = null,
@@ -284,7 +287,7 @@ function list() {
   const groups =
     stages
       .map((stage) => {
-        const rows = visible().filter((t) => t.stage === stage);
+        const rows = visible().filter((t) => displayStage(t) === stage);
         if (!rows.length) return "";
         return (
           `<div class="group"><h3><i class="${stage}"></i>${stage} <b>${rows.length}</b></h3>` +
@@ -292,7 +295,7 @@ function list() {
             .map((t) =>
               btn(
                 "open",
-                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))} ${t.parent ? " · Fork of #" + t.parent : ""}</span>`,
+                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))}${t.parent ? " · Fork of #" + t.parent : ""}${stage === "Working" || stage === "Paused" ? `<span class="calls">${callCount(t)}</span>` : ""}</span>`,
                 "row " + (t.id === current()?.id ? "selected" : ""),
                 t.id,
               ),
@@ -527,6 +530,8 @@ function activity(t) {
     testing: "Git worktree",
     repair: "Repair attempt",
     blocked: "Needs you",
+    paused: "Worker paused",
+    stop: "Worker stopped",
     suggestion: "Skill suggested",
     created: "Task created",
     report: "Worker report",
@@ -560,6 +565,7 @@ function activity(t) {
   }
   if (!finished && item.review && t.stage !== "Ready")
     top = resultCard(item.review);
+  if (t.paused && t.progress) top = savedProgress(t) + top;
   const feed = rows.map((e, i) => {
     if (
       skip.has(e) ||
@@ -578,12 +584,13 @@ function activity(t) {
     const label = esc(labels[e.kind] || e.kind);
     if (obs)
       return `<section class="event"><details data-seq="${e.seq}"><summary><time>${age(e)}</time><strong>${label}</strong> <code>${esc(e.text)}</code></summary><pre>${esc(obs.text)}</pre></details></section>`;
-    const mini = e.kind === "started" || e.kind === "created";
-    return (
-      `<section class="event ${esc(e.kind)}"><div class="line"><strong>${label}</strong>${e.kind === "started" ? `<small>${esc(e.text)}</small>` : ""}<time>${age(e)}</time></div>` +
-      (mini ? "" : `<div class="prose">${code(e.text)}</div>`) +
-      "</section>"
-    );
+    const body =
+      e.kind === "started"
+        ? `<small>${esc(e.text)}</small>`
+        : e.kind === "created"
+          ? ""
+          : `<div class="prose">${code(e.text)}</div>`;
+    return `<section class="event ${esc(e.kind)}"><div class="line"><strong>${label}</strong><time>${age(e)}</time></div>${body}</section>`;
   });
   const searchable = item.more || rows.length > 12;
   const find = searchable
@@ -1219,6 +1226,7 @@ function detail() {
       '<p class="empty">Choose a task to inspect its work.</p>';
     return;
   }
+  const stage = displayStage(t);
   const footer = {
     Ready: () =>
       btn("assign", "Assign") +
@@ -1227,25 +1235,28 @@ function detail() {
       btn("revise", "Request changes") +
       btn("accept", ico("check") + "Accept review", "primary"),
     Blocked: () => btn("revise", "Return to Ready", "primary"),
+    Paused: () =>
+      btn("revise", "Return to Ready") +
+      btn("resume", ico("bolt") + "Resume worker", "primary"),
     Working: () => btn("stop", "Stop worker"),
     Done: () => btn("fork", "Follow up", "primary"),
-  }[t.stage]();
-  const options =
-    t.stage === "Working"
-      ? ["guide", "note", "checkpoint"]
-      : ["note", "checkpoint", "learn"];
+  }[stage]();
+  const canGuide = stage === "Working" || stage === "Paused";
+  const options = canGuide
+    ? ["guide", "note", "checkpoint"]
+    : ["note", "checkpoint", "learn"];
   $("#detail").innerHTML =
     `<div class="bar">${back()}<span class="meta"><span class="crumb">${project(t.project)}</span><span>/</span>${ref(t)}</span>
  <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
  <div class="intro"><h2>${esc(t.title)}</h2>
- <div class="facts"><span class="tag ${t.stage}"><i></i>${t.stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
+ <div class="facts"><span class="tag ${stage}"><i></i>${stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
  <div class="tabs">${taskTabs(t)
    .map((n) => btn("tab", n, n === tab ? "active" : "", n))
    .join("")}</div></div>
  <article>${panel(t)}</article>
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
- <input aria-label="Task note" placeholder="${t.stage === "Working" ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
- <div class="buttons"><small>${t.stage === "Working" ? (item.events.at(-1)?.kind === "testing" ? "Running checks…" : "Call " + t.turn + " / 6") : t.stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>${footer}</div></footer>`;
+ <input aria-label="Task note" placeholder="${canGuide ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
+ <div class="buttons">${stage === "Working" ? `<small class="calls">${item.events.at(-1)?.kind === "testing" ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
   bindHandoff($("article details.handoff"), t.project, t);
   bindGuides(t);
   const note = $("#note input"),
@@ -1331,7 +1342,8 @@ async function refresh(id, soft = false, linked = "") {
     id =
       id ||
       [...visible()].sort(
-        (a, b) => stages.indexOf(a.stage) - stages.indexOf(b.stage),
+        (a, b) =>
+          stages.indexOf(displayStage(a)) - stages.indexOf(displayStage(b)),
       )[0]?.id;
     const next = id ? await api("task/" + id) : null;
     if (tick !== seq) return;
@@ -1386,7 +1398,7 @@ function repositoryAccess(scope, choosing) {
       <summary>${count} ${count === 1 ? "file" : "files"} · ${Math.ceil(repo.bytes / 1024)} KiB</summary>
       <div>${repo.files.map((path) => `<code>${esc(path)}</code>`).join("")}</div>
     </details>
-    <div>${choosing ? "If enabled, the" : "The"} worker can list and search these files after you confirm Start. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>
+    <div>${choosing ? "If enabled, the" : "The"} worker can list and search these files after you confirm the run. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>
     ${rangeScope(scope) ? "" : "<div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>"}
   </div>`;
 }
@@ -1599,6 +1611,45 @@ function startNote(t) {
     : "Relay will check the timer presets against";
   return `<p>${check} <code>${shortID(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>`;
 }
+function savedProgress(t) {
+  return `<section class="saved-progress review-card">
+    <div class="line"><strong>Saved progress</strong><small>${callCount(t)}</small></div>
+    <div class="prose">${esc(t.progress)}</div>
+  </section>`;
+}
+function runForm(t, catalog, resume) {
+  const canRepair =
+    item.scope ||
+    (["Folio", "Parcel"].includes(t.project) && t.worker === "strata");
+  const access = item.scope
+    ? "Task context includes enabled project skills."
+    : "The worker can inspect this snapshot, the context shown in the task and enabled project skills.";
+  const review = item.investigation
+    ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
+    : `${startNote(t)}${priorReviews(t, true)}<p>${access}</p>`;
+  let permissions = "";
+  if (!item.investigation) {
+    if (resume && !t.edit) permissions = "<p>This run stays read only.</p>";
+    else {
+      permissions = `<label class="check"><input type="checkbox" name="edit" ${resume ? "required" : ""}> ${resume ? "Confirm continued edits" : "Allow edits"} in this task copy</label>`;
+      if (canRepair)
+        permissions +=
+          '<label class="check"><input type="checkbox" name="repair" disabled> Allow one repair for a text mismatch or failed checks</label>';
+    }
+  }
+  return [
+    resume ? "Resume worker" : "Start worker",
+    resume ? "Resume" : "Start",
+    `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>
+    ${resume && t.progress ? savedProgress(t) : ""}
+    ${skillPanel(t, true)}${review}
+    <label class="call-limit">Model call limit
+      <select name="budget">${[6, 12, 24].map((n) => `<option value="${n}">${n} calls</option>`).join("")}</select>
+    </label>
+    <div class="run-hint">Relay saves progress automatically. Each resume starts a fresh allowance.${resume && t.edit && rangeScope(item.scope) ? " The worker must reread the lines before editing." : ""}</div>
+    ${permissions}`,
+  ];
+}
 let submit;
 function form(op) {
   const t = current();
@@ -1613,15 +1664,11 @@ function form(op) {
     if (cfg.docs) sources.set("Relay docs", { revision: cfg.docs });
   }
   // Bind confirmation to the scope shown when this dialog opened.
-  const expectedScope = op === "start" ? item?.scope?.id : undefined;
-  const expectedRepository =
-    op === "start" ? item?.scope?.repository?.version : undefined;
-  const canRepair =
-    item?.scope ||
-    (["Folio", "Parcel"].includes(t?.project) && t.worker === "strata");
-  const access = item?.scope
-    ? "Task context includes enabled project skills."
-    : "The worker can inspect this snapshot, the context shown in the task and enabled project skills.";
+  const launching = op === "start" || op === "resume";
+  const expectedScope = launching ? item?.scope?.id : undefined;
+  const expectedRepository = launching
+    ? item?.scope?.repository?.version
+    : undefined;
   const forms = {
     add: [
       "New task",
@@ -1646,17 +1693,6 @@ function form(op) {
       '<div class="provider-picker"></div>' +
         (item?.scope ? scopeNote(t.sourceRev, item.scope) : ""),
     ],
-    start: [
-      "Start worker",
-      "Start",
-      (t
-        ? `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>`
-        : "") +
-        (t ? skillPanel(t, true) : "") +
-        (item?.investigation
-          ? `<p>Review the saved question and cited lines from <code>${shortID(item.investigation.revision)}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>`
-          : `${startNote(t)}${priorReviews(t, true)}<p>${access} Six model calls maximum.</p><label class="check"><input type="checkbox" name="edit"> Allow edits in this task copy</label>${canRepair ? '<label class="check"><input type="checkbox" name="repair" disabled> Allow one repair for a text mismatch or failed checks</label>' : ""}`),
-    ],
     accept: [
       "Accept review",
       "Mark done",
@@ -1667,7 +1703,7 @@ function form(op) {
     stop: [
       "Stop this run",
       "Stop",
-      "<p>Ignore any outstanding response and stop before the next call.</p>",
+      "<p>Relay keeps completed steps and ignores any outstanding response. Resume when you’re ready to continue.</p>",
     ],
     revise: [
       "What should change?",
@@ -1678,9 +1714,12 @@ function form(op) {
       "Direction for the next run",
     ],
   };
-  const [title, verb, body, label] = forms[op];
+  const [title, verb, body, label] = launching
+    ? runForm(t, catalog, op === "resume")
+    : forms[op];
+  // Focus the heading so a narrow dialog opens on the provider disclosure.
   $("#fields").innerHTML =
-    `<h2>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
+    `<h2${launching ? ' tabindex="-1" autofocus' : ""}>${title}</h2>${body}${label ? `<label>${label}<textarea name="text" maxlength="240" rows="3" required></textarea></label>` : ""}`;
   const repair = $('#fields input[name="repair"]');
   if (op === "add") projectPicker(sources);
   if (repair)
@@ -1699,7 +1738,7 @@ function form(op) {
       t,
       confirm,
     );
-  if (op === "start")
+  if (launching)
     confirm.disabled = !Providers.describe(
       $("#fields .provider-info"),
       catalog,
@@ -1720,11 +1759,11 @@ function form(op) {
       ...selection?.(),
       edit: !!values.edit,
       repair: !!values.repair,
-      confirm: op === "start",
+      confirm: launching,
+      budget: launching ? Number(values.budget) : undefined,
       expectedScope,
       expectedRepository,
-      expectedLive:
-        op === "start" ? Providers.expectedLive(catalog, t) : undefined,
+      expectedLive: launching ? Providers.expectedLive(catalog, t) : undefined,
       oid: op === "accept" ? t?.commit : undefined,
     });
     mode = reply.stage === "Done" ? "Completed" : "Board";

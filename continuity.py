@@ -42,6 +42,8 @@ def _history(c, project):
         if not git_project.is_code(task):
             continue
         stage, title = task["stage"], task["title"]
+        if stage == "Blocked" and task.get("paused") is True:
+            stage = "Paused"
         kind = "Next" if stage == "Ready" else stage
         if result and stage in ("Review", "Blocked", "Ready"):
             receipt = json.loads(result)
@@ -60,7 +62,7 @@ def _history(c, project):
                     title = ", ".join(names) + " · " + title
                     kind = "Failed"
         if decision := task.get("brief"):
-            if kind in ("Failed", "Blocked"):
+            if kind in ("Failed", "Blocked", "Paused"):
                 title = f"{reviews._excerpt(title, 44)} · Checkpoint · {decision}"
             else:
                 title = f"{kind} · {decision}"
@@ -115,6 +117,7 @@ def preview(c, engine, project, target=None):
         "Next": "open",
         "Review": "open",
         "Working": "open",
+        "Paused": "open",
         "Failed": "risk",
         "Blocked": "risk",
         "Accepted": "review",

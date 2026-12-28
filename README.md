@@ -20,14 +20,14 @@ Open [the board](http://127.0.0.1:8492/). The service listens on loopback and ha
 
 1. Open a Ready task and inspect **Context**. Use **Assign** to change the model. Choosing a model leaves the worker stopped.
 2. Choose **Start worker** and check the destination before confirming. Runs are read-only unless you allow edits in the task copy. A simulated run returns a fixed report.
-3. Follow **Activity**, send a **Guide** to redirect the next step or stop the run. A run allows six model calls. Restarting the service leaves interrupted tasks Blocked.
+3. Choose 6, 12 or 24 calls. Follow **Activity** and send a **Guide** to redirect the worker. **Resume worker** continues paused work after confirmation.
 4. For a Git-backed edit, open **Changes** to review file diffs and checks, then choose **Accept review**. Approval marks the task Done without merging or deploying. **Follow up** creates a separate Ready task.
 
 In the completed task’s **Changes** tab, choose **Download patch** or run `./relay patch ID COMMIT > change.patch` with the full approved commit ID. A follow-up patch is relative to its immediate base.
 
 ## CLI
 
-In a second terminal, inspect the available models and the revision printed beside each task.
+In another terminal, check models and task revisions.
 
 ```sh
 ./relay board
@@ -41,7 +41,8 @@ Replace the uppercase arguments below. Writes reject stale revisions. Check the 
 
 ```text
 ./relay assign ID REV WORKER MODEL [EFFORT SPEED]
-./relay start ID REV [--confirm-cloud]
+./relay start ID REV [--budget 6|12|24] [--confirm-cloud]
+./relay resume ID REV [--budget 6|12|24] [--confirm-cloud] [--edit]
 ./relay stop ID REV
 ./relay accept ID REV [COMMIT]
 ./relay fork ID REV TITLE
@@ -101,15 +102,15 @@ python3 -m unittest -v
 python3 browser_test.py
 ```
 
-Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the six-call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
+Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
 
 A source bundle enables **Relay docs** for both READMEs. With the build manifest, **Relay code** offers three scopes. **Markdown checker** checks links in `docs.blood`. **Task search and reading** tests `navigation.blood` and `tools.blood`. **Worker prompts** reads and edits selected lines in `context.blood` and `contracts.blood` and checks provider requests. The host builds and tests the pinned package in isolation. Enable **Allow read-only repository access** to let the worker request excerpts from the remaining source files.
 
-See `PROJECTS.md` for registration, plans and patch rules. Run `./relay projects` to list projects, scopes and revisions.
+See `PROJECTS.md` for budgets, resuming, registration and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
 List available scopes with `./relay scopes`. For example, `./relay add "Relay code" "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
 
-Edits must pass all checks. Code tasks, local or cloud, allow one optional repair for a text mismatch or failed checks within six calls. Read-only tasks report existing failures.
+Edits must pass all checks. Code tasks, local or cloud, allow one optional repair for a text mismatch or failed checks within the budget. Read-only tasks report existing failures.
 
 For both projects, a fork keeps the files and Activity history. Give it fresh instructions before starting.
 

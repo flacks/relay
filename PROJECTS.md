@@ -72,11 +72,26 @@ Edit a rule, save it and explicitly enable it to use it on future runs. Each pro
 
 Each change requires the skill's current numeric `id` and `rev`. Read the new revision before the next action.
 
+## Pause and resume work
+
+In **Start worker**, choose 6, 12 or 24 model calls. Six is the default every time. A call can request one tool, submit a patch, ask for help, pause with a short note or finish. A larger allowance can cost more. The last call is reserved for finishing or pausing. Relay leaves a valid tool request on that last call unapplied and pauses the task.
+
+**Stop worker** pauses the run. Late replies are ignored. After a service restart, any interrupted task waits for confirmation. Check **Activity** for the last completed step. Task files, progress and evidence are saved together. The automatic progress summary is separate from your own checkpoint. Add a **Guide** to steer the next run.
+
+Choose **Resume worker** to confirm a new allowance for the same model, task copy and edit mode. Targeted edits need fresh reads. A resume does not replay an unfinished request or grant approval. For a different model or edit mode, choose **Return to Ready** and review the next start. A validation error or a question from the worker also requires your direction before restarting.
+
+```sh
+./relay show ID
+./relay resume ID REV --budget 12
+```
+
+Add `--edit` when resuming an edit, `--confirm-cloud` for a cloud provider and `--repository` for attached read-only files. Use the latest revision. The API represents a resumable task as `stage="Blocked"` with `paused=true`.
+
 ## Review a patch
 
 A worker can submit up to four replacements in one patch. Each must match exactly once in the original file or, for targeted edits, within the specified lines. Multiple replacements in one file can appear in any order if they do not overlap. Relay applies the whole patch or skips it, preserving earlier edits.
 
-In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two of the six calls left to edit and finish. Repairing a failed check after a targeted edit also needs a call to reread the changed lines. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
+In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two calls left to edit and finish. Repairing a failed check after a targeted edit also needs a call to reread the changed lines. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
 
 ## Register a project
 
@@ -109,7 +124,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
 
 The worker starts with filenames and task context. Ask it to search for a symbol, read its definition and update the relevant lines together. To inspect lines 32 through 40 yourself, run `./relay read ID src/options.ts:32 40`. Both endpoints are inclusive. A long result may need another page.
 
-Only a worker read in the current run makes a line editable. Search hits, previous runs and shortened lines do not count. Lines over 1,600 UTF-8 bytes cannot be edited. Each replacement names its first line and must match the exact text across complete lines the worker has read. A change clears read access for further edits to that file until the worker reads it again. All six calls share the same budget for navigation, edits and finishing. Review the Git diff before integrating.
+Only a worker read in the current run makes a line editable. Search hits, previous runs and shortened lines do not count. Lines over 1,600 UTF-8 bytes cannot be edited. Each replacement names its first line and must match the exact text across complete lines the worker has read. A change clears read access for further edits to that file until the worker reads it again. Navigation, edits and finishing share one budget. Review the Git diff before integrating.
 
 **Relay code → Worker prompts** uses the same line rules with isolated build and provider checks. Select it with `--scope context`.
 
@@ -135,7 +150,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
 
 For a local model omit `--confirm-cloud`. CLI starts are read-only. For a second page append the suggested numeric offset to `search ID TEXT` or `files ID DIR` (use `.` for the root). Reads use one-based lines. Long lines are shortened. Literal search shows text around the match.
 
-External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. For the `files` profile with references, initial edit targets including paths must fit 11,000 UTF-8 bytes. Whole-file tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. All six calls, including navigation, count toward the usual limit.
+External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. For the `files` profile with references, initial edit targets including paths must fit 11,000 UTF-8 bytes. Whole-file tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. Navigation counts toward the call limit.
 
 For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 2 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
 

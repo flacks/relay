@@ -72,7 +72,7 @@ test "snapshot navigation is read only and line addressed" {
     assert !source_view(["source","edit","a"],raw).contains("two")
 }
 
-// A worker has six calls. Keep each page small enough to survive the next
+// Keep each page small enough to survive the next
 // prompt, and include a cursor when there is another page.
 fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
     let list=step.action=="list"

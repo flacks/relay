@@ -7,7 +7,9 @@ const summary = $("#summary"),
   canvas = $("canvas"),
   filters = $("[role=group]");
 const status = $("[role=status]");
-const order = ["Review", "Working", "Blocked", "Ready"];
+const order = ["Review", "Working", "Waiting", "Ready"];
+const group = ({ stage }) =>
+  stage === "Blocked" || stage === "Paused" ? "Waiting" : stage;
 let ui,
   selected = "",
   tasks = [],
@@ -23,7 +25,7 @@ function element(tag, text) {
 
 // Keep native links and text selection, including when WebAssembly isn't available.
 function list() {
-  const rows = tasks.filter((t) => !selected || selected === t.stage);
+  const rows = tasks.filter((t) => !selected || selected === group(t));
   $("#title").textContent = selected || "Open tasks";
   $("#empty").hidden = rows.length > 0;
   $("#empty").textContent = selected
@@ -137,7 +139,7 @@ async function refresh() {
     });
     if (!response.ok) throw Error();
     const { tasks: rows } = await response.json();
-    rows.sort((a, b) => order.indexOf(a.stage) - order.indexOf(b.stage));
+    rows.sort((a, b) => order.indexOf(group(a)) - order.indexOf(group(b)));
     const signature = JSON.stringify(rows);
     if (signature !== last) {
       tasks = rows;

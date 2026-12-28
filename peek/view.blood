@@ -6,7 +6,7 @@ enum Msg { Idle }
 struct Model {
     review: u32 = 0
     working: u32 = 0
-    blocked: u32 = 0
+    waiting: u32 = 0
     ready: u32 = 0
 }
 
@@ -17,7 +17,7 @@ fn snapshot(mut s: Model, data: [u8]) -> bool {
     for stage in stages {
         if stage == "Review" { next.review += 1 }
         else if stage == "Working" { next.working += 1 }
-        else if stage == "Blocked" { next.blocked += 1 }
+        else if stage == "Blocked" || stage == "Paused" { next.waiting += 1 }
         else if stage == "Ready" { next.ready += 1 }
         else if stage != "Done" { return false }
     }
@@ -56,7 +56,7 @@ fn metric(mut v: ui.View<Msg>, name: str, count: u32, total: u32, color: u32) {
 }
 
 pub fn draw(s: Model, mut v: ui.View<Msg>) {
-    let total = s.review + s.blocked + s.working + s.ready
+    let total = s.review + s.waiting + s.working + s.ready
     let narrow = v.width() < 560.0
     let stack = ui.Box { gap: 12.0 }
     v.col("counts", stack, |mut v| {
@@ -64,13 +64,13 @@ pub fn draw(s: Model, mut v: ui.View<Msg>) {
             metric(mut v, "Review", s.review, total, 0xff956f)
             metric(mut v, "Working", s.working, total, 0x8be0bb)
             if !narrow {
-                metric(mut v, "Blocked", s.blocked, total, 0xf5c76c)
+                metric(mut v, "Waiting", s.waiting, total, 0xf5c76c)
                 metric(mut v, "Ready", s.ready, total, 0xc7bcff)
             }
         })
         if narrow {
             v.row("next", stack, |mut v| {
-                metric(mut v, "Blocked", s.blocked, total, 0xf5c76c)
+                metric(mut v, "Waiting", s.waiting, total, 0xf5c76c)
                 metric(mut v, "Ready", s.ready, total, 0xc7bcff)
             })
         }

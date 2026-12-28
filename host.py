@@ -1045,6 +1045,14 @@ def packet(c, t):
         )
 
     pool = {r["seq"]: dict(r) for r in recent("", [], 12)}
+    # A tool and its result occupy two rows. Give the prompt builder the
+    # current run's evidence before it spends the byte budget. Never extend
+    # this window into an earlier run or inherited fork activity.
+    budget = t.get("budget", 6)
+    if t["stage"] == "Working" and budget in (12, 24):
+        run = last_start(c, t["id"])
+        for r in recent(" AND seq>=?", [run], 2 * budget + 4):
+            pool[r["seq"]] = dict(r)
     for r in recent(" AND kind='guide'", [], 1):
         pool[r["seq"]] = dict(r)
     for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):

@@ -84,7 +84,10 @@ Read a small directory with a trailing slash to open its files in one call. Pref
     for i in 0..std.num.min(input.memory.len(),2) {
         prompt.push("Selected memory: ${clip(input.memory[i],420)}\n")
     }
-    let recent: u64 = if input.events.len()>7 { input.events.len()-7 } else { 0 }
+    let keep:u64=if task.budget>6 && task.stage=="Working" {
+        std.num.max(7,2*std.num.min(task.turn,24))
+    }else{7}
+    let recent: u64 = if input.events.len()>keep { input.events.len()-keep } else { 0 }
     let terms = std.text.ascii_lower_str(task.title).split(" ")
     let found: u64 = 0
     let matches = Vec.new<str>()

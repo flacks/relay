@@ -620,6 +620,21 @@ class RangeTasks(unittest.TestCase):
         self.assertEqual(v["task"]["stage"], "Review", v["events"][-1])
         self.assertTrue(v["task"]["commit"])
 
+    def test_long_run_keeps_early_short_reads_when_they_fit(self):
+        t = self.execute([{"action": "pause", "summary": "Check each setting"}])["task"]
+        other = {"action": "read", "path": "settings.json:1"}
+        v = self.execute(
+            [self.read]
+            + [other] * 7
+            + [{"action": "replace", **self.edit}, self.finish],
+            card=t,
+        )
+        self.assertEqual(v["task"]["stage"], "Review")
+        # The first read is over 12 activity events back but only a few bytes.
+        self.assertIn("const bottom = 12;", self.prompts[-2])
+        self.assertIn("Resumed", self.prompts[-2])
+        self.assertIn("Updated src/ui.ts", self.prompts[-1])
+
     def test_resuming_does_not_restore_prior_line_grants(self):
         v = self.execute(
             [self.read, {"action": "pause", "summary": "Update the value"}]

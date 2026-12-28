@@ -44,6 +44,7 @@ struct Input {
 struct Step {
     action: str = ""
     path: str = ""
+    paths: Vec<str> = []
     before: str = ""
     after: str = ""
     summary: str = ""
@@ -84,6 +85,31 @@ fn pause(job: Task, message: str) -> Decision {
         kind: "paused", text: message.clone() }
 }
 
+// This pause never grants access. The host checks run-local reads and binds
+// a version to the proposed files and checks before saving the request.
+fn request_scope(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
+    if !can_request_scope(job) {
+        return block(job, "Cannot request more files at this stage.")
+    }
+    let reason=step.summary.trim()
+    if reason.is_empty() || reason.len()>400 || step.paths.is_empty() || step.paths.len()>4 {
+        return block(job, "Request one to four files with a reason of up to 400 bytes.")
+    }
+    let names=Vec.new<str>()
+    for path in step.paths {
+        let found=false
+        for file in files {
+            if file.path==path && !file.writable {found=true}
+        }
+        if !found || path.is_empty() || names.contains(path) {
+            return block(job, "Choose distinct read-only files from this task.")
+        }
+        names.push(path.clone())
+    }
+    Decision{task:Task{stage:"Blocked",paused:true,..job.clone()},kind:"scope-request",
+        effect:"scope-request",text:reason.clone(),step:Step{action:"request_scope",paths:names,summary:reason}}
+}
+
 // Matching and checks share one opt-in repair per batch. Leave room for
 // the edit and finish, plus a fresh read after a failed ranged check.
 fn retry_once(job:Task, reason:str, paths:Vec<str>) -> Decision {
@@ -119,6 +145,7 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
         }
         return pause(job, step.summary.trim())
     }
+    if step.action=="request_scope" { return request_scope(job,step,files) }
     // Tool decisions are pure. Reject invalid requests as usual, but never
     // hand a valid tool effect to the host on the final call.
     let decision = plan_tool(job, step, files)
@@ -189,6 +216,15 @@ fn act(input: Input) -> Decision {
     if op == "priority" {
         job.priority = !job.priority
         return Decision { text: if job.priority { "Pinned" } else { "Unpinned" }, task: job, kind: "priority" }
+    }
+    if !job.pendingScope.is_empty() {
+        if job.stage!="Blocked" || !job.paused || (op!="approve-scope" && op!="deny-scope") {
+            return invalid("Review the requested files first.")
+        }
+        let kind=if op=="approve-scope" {"scope-approved"}else{"scope-denied"}
+        let ready=Task{stage:"Ready",pendingScope:"",paused:false,progress:"",turn:0,
+            edit:false,repair:false,retryPaths:[],..job}
+        return Decision{task:ready,kind,text}
     }
     if op == "assign" && job.stage == "Ready" {
         if (input.worker != "strata" && input.worker != "openai" && input.worker != "subq") || input.model.is_empty() || input.model.len() > 120 {

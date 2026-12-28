@@ -357,10 +357,9 @@ def valid_doc_reply(raw, links_ok):
     )
 
 
-def relay_tests(worktree):
-    """Exercise the pinned package's documentation checks."""
-    cases = (
-        (
+def doc_cases():
+    for name, body, links_ok in RELAY_CASES:
+        yield (
             name,
             {
                 "snapshots": [
@@ -371,9 +370,11 @@ def relay_tests(worktree):
             links_ok,
             "Expected valid links" if links_ok else "Expected broken link detection",
         )
-        for name, body, links_ok in RELAY_CASES
-    )
-    return run_engine_cases(worktree, ("engine", "docs"), cases, valid_doc_reply)
+
+
+def relay_tests(worktree):
+    """Exercise the pinned package's documentation checks."""
+    return run_engine_cases(worktree, ("markdown",))
 
 
 NAV_FILE = "src/demo"
@@ -520,9 +521,44 @@ def valid_navigation_reply(raw, expected):
 
 def navigation_tests(worktree):
     """Check snapshot-only reads and search through the normal answer path."""
-    return run_engine_cases(
-        worktree, ("engine",), navigation_cases(), valid_navigation_reply
-    )
+    return run_engine_cases(worktree, ("navigation",))
+
+
+def source_cases():
+    for name, writable in [("Editable excerpt", True), ("Reference excerpt", False)]:
+        step = {"action": "read", "path": NAV_FILE, "line": 2, "end": 2}
+        yield (
+            name,
+            {
+                "op": "answer",
+                "task": {"stage": "Working", "scope": "context", "edit": True},
+                "text": json.dumps(step),
+                "snapshots": [
+                    {"path": NAV_FILE, "text": "a\nb\nc", "writable": writable}
+                ],
+            },
+            [2] if writable else [],
+            "Grant access only to complete, writable lines in the requested range",
+        )
+
+
+def valid_source_reply(raw, visible):
+    try:
+        reply = json.loads(raw, object_pairs_hook=_unique)
+        return (
+            reply["task"]["stage"] == "Working"
+            and reply["kind"] == "read"
+            and reply["effect"] == "inspect"
+            and reply["step"]["path"] == NAV_FILE
+            and reply["result"] == f"{NAV_FILE}:2: b\n"
+            and reply["visible"] == visible
+            and all(type(i) is int for i in reply["visible"])
+            and reply["changes"] == []
+            and reply["opened"] == []
+            and reply["error"] == ""
+        )
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
 
 
 def context_cases():
@@ -613,11 +649,26 @@ def valid_context_reply(raw, expected):
 
 
 def context_tests(worktree):
-    return run_engine_cases(worktree, ("engine",), context_cases(), valid_context_reply)
+    return run_engine_cases(worktree, ("context",))
 
 
-def run_engine_cases(worktree, args, cases, validate):
-    """Compile once, then run each synthetic request in a fresh namespace."""
+ENGINE_SUITES = {
+    "markdown": (("engine", "docs"), doc_cases, valid_doc_reply),
+    "navigation": (("engine",), navigation_cases, valid_navigation_reply),
+    "context": (("engine",), context_cases, valid_context_reply),
+    "source": (("engine",), source_cases, valid_source_reply),
+}
+
+
+def run_engine_cases(worktree, suites):
+    """Compile once for all selected suites. Isolate each synthetic request."""
+    suites = tuple(suites)
+    if not suites or any(key not in ENGINE_SUITES for key in suites):
+        raise ValueError("Expected registered Relay checks.")
+    cases = []
+    for key in suites:
+        args, make_cases, validate = ENGINE_SUITES[key]
+        cases.extend((args, validate, case) for case in make_cases())
     config = configuration()
     for name in RELAY_SOURCES:
         if not stat.S_ISREG((worktree / name).lstat().st_mode):
@@ -633,7 +684,7 @@ def run_engine_cases(worktree, args, cases, validate):
         if status == -1:
             detail = "Release build timed out"
         checks = [{"name": "Blood build", "pass": compiled, "detail": detail}]
-        for name, request, expected, detail in cases:
+        for args, validate, (name, request, expected, detail) in cases:
             if not compiled:
                 checks.append(
                     {

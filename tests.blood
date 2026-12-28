@@ -445,3 +445,71 @@ test "pending patch paths at the file limit preserve the operator direction and 
         assert first.contains("NOTEEND") && first.contains("Saved edit")
     }
 }
+
+test "scope requests pause on the final call without granting write access" {
+    let job=Task{stage:"Working",turn:6,repository:"saved",scope:"markdown"}
+    let files:Vec<Snapshot>=[Snapshot{path:"a",writable:false},Snapshot{path:"b",writable:false},
+        Snapshot{path:"c",writable:false},Snapshot{path:"d",writable:false}]
+    let text=r#"{"action":"request_scope","paths":["b","d","a","c"],"summary":"  Update the examples.  "}"#
+    for scope in ["markdown","navigation","context","expanded-101000","files-0123456789abcdef","ranges-0123456789abcdef"] {
+        let request=act(Input{op:"answer",task:Task{scope:scope.clone(),..job.clone()},text:text.clone(),snapshots:files.clone()})
+        assert request.kind=="scope-request" && request.effect=="scope-request"
+        assert request.task.stage=="Blocked" && request.task.paused && request.task.turn==6
+        assert !request.task.edit && request.task.scope==scope && request.changes.is_empty()
+        assert request.step.paths.len()==4 && request.step.paths[0]=="b"
+        assert request.step.summary=="Update the examples." && request.text==request.step.summary
+    }
+    let expanded=Task{scope:"expanded-101000",edit:true,turn:1,..job.clone()}
+    let edit=r#"{"action":"replace","path":"docs.blood","line":1,"before":"old","after":"new"}"#
+    let target=Snapshot{path:"docs.blood",text:"old",opened:true}
+    assert answer(expanded,edit,[target.clone()]).kind=="blocked"
+    assert answer(expanded,edit,[Snapshot{visible:[1],..target}]).result=="new"
+    assert !act(Input{op:"answer",task:Task{stage:"Ready",..job},text,snapshots:files}).error.is_empty()
+}
+
+test "requests need a reason and distinct read-only repository paths" {
+    let job=Task{stage:"Working",turn:2,repository:"saved",scope:"context"}
+    let files:Vec<Snapshot>=[Snapshot{path:"target"}]
+    for name in ["a","b","c","d","e"] {files.push(Snapshot{path:name.clone(),writable:false})}
+    let why=""
+    for i in 0..100 {why.push("🌙")}
+    let step=Step{action:"request_scope",paths:["a"],summary:why.clone()}
+    let text=std.json.encode(step)
+    assert answer(job,text,files).effect=="scope-request"
+    for bad in [Task{repository:"",..job.clone()},Task{scope:"subq-routing",..job.clone()},
+        Task{pendingScope:"pending",..job.clone()},Task{retryPaths:["b"],..job.clone()}] {
+        assert answer(bad,text,files).kind=="blocked"
+    }
+    for bad in [Step{paths:[],..step.clone()},Step{paths:["a","a"],..step.clone()},
+        Step{paths:["a","target"],..step.clone()},Step{paths:["missing"],..step.clone()},
+        Step{paths:["a","b","c","d","e"],..step.clone()},Step{summary:"  ",..step.clone()},
+        Step{summary:"$why!",..step.clone()},Step{action:"approve-scope",..step.clone()}] {
+        let blocked=answer(job,std.json.encode(bad),files)
+        assert blocked.kind=="blocked" && blocked.effect.is_empty() && !blocked.task.paused
+    }
+}
+
+test "scope decisions require the pending task and a new explicit start" {
+    let job=Task{stage:"Blocked",paused:true,pendingScope:"saved",scope:"navigation",worker:"openai",
+        repository:"pinned",registration:"original",turn:3,edit:true,repair:true,rev:9,progress:"Read files"}
+    for op in ["resume","start","revise","fork"] {
+        assert !act(Input{op:op.clone(),task:job.clone(),rev:9,confirm:true,edit:true,text:"Go"}).error.is_empty()
+    }
+    assert act(Input{op:"note",task:job.clone(),rev:9,text:"Later"}).task.pendingScope=="saved"
+    for op in ["approve-scope","deny-scope"] {
+        let input=Input{op:op.clone(),task:job.clone(),rev:9,text:"Operator decision"}
+        assert !act(Input{rev:8,..input.clone()}).error.is_empty()
+        for bad in [Task{pendingScope:"",..job.clone()},Task{paused:false,..job.clone()},Task{stage:"Ready",..job.clone()}] {
+            assert !act(Input{task:bad.clone(),..input.clone()}).error.is_empty()
+        }
+        let result=act(input)
+        let kind=if op=="approve-scope" {"scope-approved"}else{"scope-denied"}
+        assert result.kind==kind && result.text=="Operator decision" && result.effect.is_empty()
+        let next=result.task
+        assert next.stage=="Ready" && next.pendingScope.is_empty() && !next.paused && next.rev==10
+        assert next.turn==0 && next.progress.is_empty() && !next.repair && !next.edit
+        assert next.scope=="navigation" && next.registration=="original" && next.repository=="pinned"
+        assert !act(Input{op:"start",task:next.clone(),rev:10}).error.is_empty()
+        assert act(Input{op:"start",task:next.clone(),rev:10,confirm:true}).effect=="generate"
+    }
+}

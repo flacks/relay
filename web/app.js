@@ -295,7 +295,7 @@ function list() {
             .map((t) =>
               btn(
                 "open",
-                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))}${t.parent ? " · Fork of #" + t.parent : ""}${stage === "Working" || stage === "Paused" ? `<span class="calls">${callCount(t)}</span>` : ""}</span>`,
+                `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))}${t.parent ? " · Fork of #" + t.parent : ""}${stage === "Working" || stage === "Paused" ? `<span class="calls">${t.pendingScope ? "Scope review" : callCount(t)}</span>` : ""}</span>`,
                 "row " + (t.id === current()?.id ? "selected" : ""),
                 t.id,
               ),
@@ -531,6 +531,9 @@ function activity(t) {
     repair: "Repair attempt",
     blocked: "Needs you",
     paused: "Worker paused",
+    "scope-request": "Requested edit access",
+    "scope-approved": "Edit scope expanded",
+    "scope-denied": "Edit scope unchanged",
     stop: "Worker stopped",
     suggestion: "Skill suggested",
     created: "Task created",
@@ -566,6 +569,10 @@ function activity(t) {
   if (!finished && item.review && t.stage !== "Ready")
     top = resultCard(item.review);
   if (t.paused && t.progress) top = savedProgress(t) + top;
+  if (t.pendingScope) {
+    skip.add(latest("scope-request"));
+    top = scopeReview(t) + top;
+  }
   const feed = rows.map((e, i) => {
     if (
       skip.has(e) ||
@@ -1235,9 +1242,16 @@ function detail() {
       btn("revise", "Request changes") +
       btn("accept", ico("check") + "Accept review", "primary"),
     Blocked: () => btn("revise", "Return to Ready", "primary"),
-    Paused: () =>
-      btn("revise", "Return to Ready") +
-      btn("resume", ico("bolt") + "Resume worker", "primary"),
+    Paused: () => {
+      if (t.pendingScope)
+        return tab === "Activity"
+          ? ""
+          : btn("tab", "Review scope", "primary", "Activity");
+      return (
+        btn("revise", "Return to Ready") +
+        btn("resume", ico("bolt") + "Resume worker", "primary")
+      );
+    },
     Working: () => btn("stop", "Stop worker"),
     Done: () => btn("fork", "Follow up", "primary"),
   }[stage]();
@@ -1247,16 +1261,16 @@ function detail() {
     : ["note", "checkpoint", "learn"];
   $("#detail").innerHTML =
     `<div class="bar">${back()}<span class="meta"><span class="crumb">${project(t.project)}</span><span>/</span>${ref(t)}</span>
- <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
+ <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" && !t.pendingScope ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
  <div class="intro"><h2>${esc(t.title)}</h2>
- <div class="facts"><span class="tag ${stage}"><i></i>${stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
+ <div class="facts"><span class="tag ${stage}"><i></i>${t.pendingScope ? "Scope review" : stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
  <div class="tabs">${taskTabs(t)
    .map((n) => btn("tab", n, n === tab ? "active" : "", n))
    .join("")}</div></div>
  <article>${panel(t)}</article>
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
  <input aria-label="Task note" placeholder="${canGuide ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
- <div class="buttons">${stage === "Working" ? `<small class="calls">${item.events.at(-1)?.kind === "testing" ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
+ <div class="buttons"${footer ? "" : " hidden"}>${stage === "Working" ? `<small class="calls">${item.events.at(-1)?.kind === "testing" ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
   bindHandoff($("article details.handoff"), t.project, t);
   bindGuides(t);
   const note = $("#note input"),
@@ -1319,6 +1333,7 @@ async function refresh(id, soft = false, linked = "") {
   if (tick !== seq) return;
   tasks = board;
   const sourceChanged = cfg.source !== settings.source;
+  const previousRequest = current()?.pendingScope;
   cfg = settings;
   if (linked) {
     const target = tasks.find((t) => t.id === id);
@@ -1352,6 +1367,7 @@ async function refresh(id, soft = false, linked = "") {
       !sourceChanged &&
       next?.task.id === current()?.id &&
       next?.task.rev === current()?.rev &&
+      next?.scopeRequest?.version === item?.scopeRequest?.version &&
       next?.events.at(-1)?.seq === item?.events.at(-1)?.seq &&
       JSON.stringify(next?.guides) === JSON.stringify(item?.guides) &&
       next?.context === item?.context
@@ -1361,7 +1377,10 @@ async function refresh(id, soft = false, linked = "") {
     }
     item = next;
   }
-  const scroll = soft ? $("#detail article")?.scrollTop : 0;
+  const scroll =
+    soft && current()?.pendingScope === previousRequest
+      ? $("#detail article")?.scrollTop
+      : 0;
   const focus =
     soft &&
     ["#note input", "#code-search"].find(
@@ -1387,7 +1406,30 @@ function docsNote(rev) {
 }
 const fileScope = (scope) => scope && /^(files|ranges)-/.test(scope.id);
 const rangeScope = (scope) =>
-  scope?.id === "context" || scope?.id.startsWith("ranges-");
+  scope?.id === "context" || /^(ranges|expanded)-/.test(scope?.id);
+function scopeReview(t) {
+  const request = item.scopeRequest;
+  if (request?.version !== t.pendingScope)
+    return '<p role="alert">Scope request unavailable. Reload this task before deciding.</p>';
+  const { paths, reason, scope, totalBytes } = request;
+  const kept = scope.files.filter(
+    (path) => !paths.some((p) => p.path === path),
+  );
+  return `<section class="scope-review review-card" aria-label="Edit scope request">
+    <div class="line"><strong>Expand edit scope?</strong><small>${sourceLabel(t.sourceRev)}</small></div>
+    <div class="prose">${esc(reason)}</div>
+    <div class="scope-targets">
+      ${paths.map(({ path, bytes }) => `<div>${ico("plus")}<code>${esc(path)}</code><small>${esc(bytes)} B</small></div>`).join("")}
+    </div>
+    <div class="scope-files">Current scope ${kept.map((path) => `<code>${esc(path)}</code>`).join("")}</div>
+    <div class="scope-checks">
+      <strong>After approval · ${scope.files.length} files · ${esc(totalBytes)} bytes</strong>
+      <div>${esc(scope.checks)}${fileScope(scope) ? ". No build or test run." : ""}</div>
+    </div>
+    <div>Approval adds the requested files to this task copy. Decline keeps the current scope. Both return the task to Ready. Start the worker separately.</div>
+    <div class="buttons">${btn("deny-scope", "Decline")}${btn("approve-scope", ico("check") + "Approve scope", "primary")}</div>
+  </section>`;
+}
 function repositoryAccess(scope, choosing) {
   const repo = scope?.repository;
   if (!repo) return "";
@@ -1399,6 +1441,7 @@ function repositoryAccess(scope, choosing) {
       <div>${repo.files.map((path) => `<code>${esc(path)}</code>`).join("")}</div>
     </details>
     <div>${choosing ? "If enabled, the" : "The"} worker can list and search these files after you confirm the run. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>
+    ${rangeScope(scope) || fileScope(scope) || ["markdown", "navigation"].includes(scope.id) ? "<div>After reading a file, the worker can request edit access. Adding files to the task copy requires separate approval.</div>" : ""}
     ${rangeScope(scope) ? "" : "<div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>"}
   </div>`;
 }
@@ -1891,6 +1934,19 @@ document.addEventListener("click", async (e) => {
       bookmark();
       if (button.classList.contains("rate-skills"))
         $(".task-guides")?.scrollIntoView();
+    } else if (action === "approve-scope" || action === "deny-scope") {
+      const version = item.scopeRequest?.version;
+      if (!version || version !== t.pendingScope || !button.isConnected) return;
+      const controls = button.closest(".buttons").querySelectorAll("button");
+      for (const b of controls) b.disabled = true;
+      try {
+        await api("action", { op: action, id: t.id, rev: t.rev, version });
+      } finally {
+        if (button.isConnected)
+          await refresh(t.id).finally(() => {
+            for (const b of controls) b.disabled = false;
+          });
+      }
     } else if (action === "rate-guide") {
       const row = item.guides.find((g) => g.version === id);
       if (!row || !canRate(t, row)) return;

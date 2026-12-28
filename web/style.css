@@ -1496,6 +1496,48 @@ article h2 {
   align-items: baseline;
   color: var(--ink);
 }
+.review-card.scope-review {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 15px;
+  color: var(--soft);
+  border-top: 2px solid var(--orange);
+}
+.scope-review .line {
+  flex-wrap: wrap;
+  margin: 0;
+  font-size: 15px;
+}
+.scope-review strong,
+.scope-review .prose {
+  color: var(--ink);
+}
+.scope-targets {
+  display: grid;
+  gap: 5px;
+}
+.scope-targets > div {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.scope-targets svg {
+  align-self: center;
+  color: var(--mint, #176343);
+}
+.scope-targets small {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.scope-checks {
+  border-block: 1px solid var(--line);
+  padding-block: 9px;
+}
+.scope-review .buttons {
+  margin: 0;
+}
 .repository-access {
   display: grid;
   gap: 5px;

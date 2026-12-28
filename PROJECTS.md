@@ -132,7 +132,7 @@ Only a worker read in the current run makes a line editable. Search hits, previo
 
 In **New task**, expand the read-only file list and check **Allow read-only repository access** if the selected provider may receive excerpts from any listed file. This starts unchecked. Review the list again at **Start worker**. Relay keeps the snapshot on the board host. The provider receives task context and requested results, including paths and line numbers. Whole-file scopes also send the editable files. Activity retains results. Follow-ups inherit the same snapshot. Start a new task to use a different revision or remove access.
 
-**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` or `ranges` profile with `--reference`. These paths stay outside the editable checkout and static checks. Review their contents before registering them.
+**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` or `ranges` profile with `--reference`. These paths stay outside the editable checkout and static checks unless you approve their inclusion. Review their contents before registering them.
 
 ```sh
 python3 project_bundle.py --repo "$repo" --revision "$revision" \
@@ -153,6 +153,24 @@ For a local model omit `--confirm-cloud`. CLI starts are read-only. For a second
 External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. For the `files` profile with references, initial edit targets including paths must fit 11,000 UTF-8 bytes. Whole-file tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. Navigation counts toward the call limit.
 
 For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 2 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
+
+### Review additional files
+
+Start with a narrow target and opt in to repository access. For example, ask the worker to check a documented default against the implementation and request the file if both need edits. A worker can request one to four additional paths after reading each one in the current run. A search hit, a read in another run or opening the file yourself doesn't count.
+
+**Scope review** pauses the task. Compare the reason, added paths, sizes and proposed checks against your goal. Choose **Approve scope** to add exactly those files to this task copy or **Decline** to retain the current selection. Both keep any edits already made and return to Ready. You can change the worker or add guidance before starting again. To permit changes, select **Allow edits** in the new start dialog. Each affected line must be read again.
+
+Use the task revision and the `scopeRequest.version` from the same `show` result. Choose one decision.
+
+```sh
+./relay show ID
+./relay approve-scope ID REV VERSION
+./relay deny-scope ID REV VERSION
+```
+
+- **Relay code** can combine individual files from the Markdown checker, navigation and prompt scopes, plus `source.blood`. Relay builds the release in isolation and runs the applicable checks. The worker cannot choose a command.
+- **Selected files and ranges** can expand to eight files and 128 KiB including paths. The expanded task uses line reads and static checks only. The registration must still match the snapshot. Expand before inheriting a changed base from an earlier external commit.
+- The approved selection follows a fork. A pending request must be resolved before forking. Neither decision changes the operator's registration, working checkout or another task.
 
 ### SubQ routing
 

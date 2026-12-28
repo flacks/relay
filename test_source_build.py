@@ -7,10 +7,84 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import git_project as project
 import isolated_build as build
 
 ROOT = Path(__file__).resolve().parent
 SUITES = (build.relay_tests, build.navigation_tests, build.context_tests)
+
+
+class ApprovedScope(unittest.TestCase):
+    def test_exact_files_and_persisted_order(self):
+        paths = ("tools.blood", "docs.blood", "source.blood")
+        key = project.expansion_key(reversed(paths))
+        self.assertEqual(key, "expanded-101100")
+        self.assertNotIn(key, project.SCOPES)
+        self.assertTrue(project.ranged(key))
+        self.assertFalse(project.external(key))
+        self.assertEqual(project.writable(project.CODE, key), tuple(sorted(paths)))
+        task = {"project": project.CODE, "scope": key}
+        scope = project.task_scope(task, paths)
+        self.assertIn("Markdown", scope.checks)
+        self.assertIn("search", scope.checks)
+        self.assertIn("Range permissions", scope.checks)
+        self.assertNotIn("prompts", scope.checks)
+        for bad in [(), ("docs.blood",) * 2, ("engine.blood",), ("../tools.blood",)]:
+            with self.assertRaises(ValueError):
+                project.expansion_key(bad)
+        for bad in [
+            "expanded-000000",
+            "expanded-1",
+            "expanded-11111X",
+            "expanded-1111111",
+        ]:
+            self.assertFalse(project.ranged(bad))
+            with self.assertRaises(ValueError):
+                project.code_scope(bad)
+        with self.assertRaises(ValueError):
+            project.task_scope(task, (*paths, "navigation.blood"))
+
+    def test_expansion_preserves_base_and_limits_history(self):
+        rev = "a" * 40
+        paths = ("docs.blood", "context.blood")
+        snapshot = {path: "sample\n" for path in build.RELAY_SOURCES}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            base = project.seed(state, project.CODE, rev, snapshot, "markdown")
+            task = {
+                "project": project.CODE,
+                "scope": project.expansion_key(paths),
+                "base": base,
+                "sourceRev": rev,
+            }
+            history = project.history(state, task)
+            self.assertEqual(history[0]["oid"], base)
+            self.assertCountEqual(history[0]["paths"], paths)
+            with self.assertRaises(ValueError):
+                project.verify(state, task, snapshot)
+
+    @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
+    def test_combined_suites_compile_once(self):
+        key = project.expansion_key(project.EXPANDABLE)
+        with patch.object(build, "build", wraps=build.build) as compiler:
+            checks = project.code_scope(key).run(ROOT)
+            compiler.assert_called_once()
+        self.assertTrue(
+            all(c["pass"] for c in checks), [c for c in checks if not c["pass"]]
+        )
+        names = [c["name"] for c in checks]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertLessEqual(
+            {
+                "Blood build",
+                "Ordinary link",
+                "Plain read",
+                "Selected evidence",
+                "Editable excerpt",
+                "Reference excerpt",
+            },
+            set(names),
+        )
 
 
 class SourceBuild(unittest.TestCase):

@@ -285,6 +285,196 @@ class SelectedFiles(unittest.TestCase):
         self.assertNotIn("gridSize", str(cfg))
         return cfg["registered"][0]["scopes"][0]["repository"]
 
+    def run_steps(self, card, replies, edit=False):
+        tid = card["id"]
+        flags = ["--repository"] if card.get("repository") else []
+        start = host.cli(
+            ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
+        )
+        with patch.object(host.threading, "Thread"):
+            host.change({**start, "edit": edit})
+        with host.transaction() as c:
+            run = host.last_start(c, tid)
+        with patch.object(
+            host, "completion", side_effect=map(json.dumps, replies)
+        ) as model:
+            host.work(tid, run)
+        self.assertEqual(model.call_count, len(replies))
+        for call in model.call_args_list:
+            self.assertNotIn("unrequested sibling", str(call.args[1]))
+        return inspect(card)
+
+    def propose(self, edit=False):
+        self.repository()
+        task = host.change(
+            host.cli(["add", self.project, "Review the grid", "--repository"])
+        )
+        steps = [
+            {"action": "read", "path": "src/grid.ts:1503"},
+            {
+                "action": "request_scope",
+                "paths": ["src/grid.ts"],
+                "summary": "Keep the two limits in sync.",
+            },
+        ]
+        if edit:
+            steps.insert(
+                0,
+                {
+                    "action": "replace",
+                    "path": "web/ui.json",
+                    "before": "1",
+                    "after": "24",
+                },
+            )
+        view = self.run_steps(task, steps, edit)
+        paused = view["task"]
+        preview = view["scopeRequest"]
+        self.assertEqual(view["scope"]["id"], self.key)
+        self.assertNotIn("src/grid.ts", view["files"])
+        self.assertTrue(paused["paused"])
+        self.assertEqual(preview["version"], paused["pendingScope"])
+        self.assertEqual(
+            preview["paths"],
+            [
+                {
+                    "path": "src/grid.ts",
+                    "bytes": len(
+                        host.PROJECT_BUNDLES[self.project]["references"][
+                            "src/grid.ts"
+                        ].encode()
+                    ),
+                }
+            ],
+        )
+        self.assertIn("JSON/TOML", preview["scope"]["checks"])
+        self.assertNotIn("Keep the two limits", str(host.read("/api/board")))
+        decision = host.cli(
+            ["approve-scope", str(task["id"]), str(paused["rev"]), preview["version"]]
+        )
+        return view, decision
+
+    def test_versioned_review_across_restart_and_denial(self):
+        view, decision = self.propose()
+        host.init()
+        paused = view["task"]
+        self.assertEqual(view["scopeRequest"], inspect(paused)["scopeRequest"])
+        with patch.object(host.threading, "Thread") as thread:
+            for change in [
+                {"version": "0" * 64},
+                {"rev": 0},
+                {"paths": ["src/unused.ts"]},
+                {"op": "fork", "text": "Skip review"},
+                {"op": "revise", "text": "Skip review"},
+                {"edit": True},
+                {"op": "deny-scope", "version": None},
+            ]:
+                with self.assertRaises(ValueError):
+                    host.change({**decision, **change})
+            host.PROJECT_BUNDLES[self.project]["references"]["src/grid.ts"] = (
+                "new contents"
+            )
+            with self.assertRaises(ValueError):
+                host.change(decision)
+            self.assertEqual(paused, inspect(paused)["task"])
+            after = host.change({**decision, "op": "deny-scope"})
+            thread.assert_not_called()
+        result = inspect(after)
+        self.assertEqual(after["stage"], "Ready")
+        self.assertEqual(view["scope"], result["scope"])
+        self.assertEqual(view["files"], result["files"])
+        self.assertIsNone(result["scopeRequest"])
+        self.assertIn("Declined", result["context"])
+        self.assertEqual(after["base"], paused["base"])
+        with self.assertRaises(ValueError):
+            host.change(decision)
+
+    def test_expand_selected_files_then_require_new_reads_and_run_checks(self):
+        view, decision = self.propose(edit=True)
+        with patch.object(host.threading, "Thread") as thread:
+            ready = host.change(decision)
+            thread.assert_not_called()
+        saved = inspect(ready)
+        self.assertEqual(ready["stage"], "Ready")
+        self.assertFalse(ready["edit"])
+        self.assertEqual(ready["registration"], self.key)
+        self.assertIn("24", saved["files"]["web/ui.json"])
+        self.assertIn("src/grid.ts", saved["files"])
+        self.assertEqual(saved["scope"]["repository"]["files"], ["src/unused.ts"])
+        self.assertNotEqual(ready["repository"], view["task"]["repository"])
+        self.assertTrue(ready["scope"].startswith("ranges-"))
+        self.assertIn("Scope decision", saved["context"])
+        self.assertNotIn("unrequested prefix", saved["context"])
+        with self.assertRaises(ValueError):
+            host.change({**self.add, "scope": ready["scope"]})
+        child = host.change(
+            {
+                "op": "fork",
+                "id": ready["id"],
+                "rev": ready["rev"],
+                "text": "Check the grid",
+            }
+        )
+        edit = {
+            "action": "replace",
+            "path": "src/grid.ts",
+            "line": 1503,
+            "before": "24",
+            "after": "32",
+        }
+        self.assertEqual(
+            self.run_steps(child, [edit], True)["task"]["stage"], "Blocked"
+        )
+        result = self.run_steps(
+            ready,
+            [
+                {"action": "read", "path": "src/grid.ts:1503"},
+                edit,
+                {"action": "finish", "summary": "Changed both limits."},
+            ],
+            True,
+        )
+        self.assertEqual(result["task"]["stage"], "Review")
+        self.assertTrue(result["review"]["passed"])
+        self.assertEqual(
+            {p["path"] for p in result["review"]["patches"]},
+            {"web/ui.json", "src/grid.ts"},
+        )
+        self.assertNotIn("src/unused.ts", result["review"]["diff"])
+        child = host.change(
+            {
+                "op": "fork",
+                "id": result["task"]["id"],
+                "rev": result["task"]["rev"],
+                "text": "Withdrawn reference",
+            }
+        )
+        del host.PROJECT_BUNDLES[self.project]["references"]["src/grid.ts"]
+        with self.assertRaisesRegex(ValueError, "no longer registered"):
+            self.run_steps(child, [])
+
+    def test_only_worker_reads_in_this_run_allow_requests(self):
+        self.repository()
+        task = host.change(
+            host.cli(["add", self.project, "Find limit", "--repository"])
+        )
+        host.inspect_task(["read", str(task["id"]), "src/grid.ts"])
+        view = self.run_steps(
+            task,
+            [
+                {"action": "search", "query": "gridSize"},
+                {
+                    "action": "request_scope",
+                    "paths": ["src/grid.ts"],
+                    "summary": "Edit this.",
+                },
+            ],
+        )
+        self.assertEqual(view["task"]["stage"], "Blocked")
+        self.assertIsNone(view["scopeRequest"])
+        self.assertNotIn("src/grid.ts", view["files"])
+        self.assertIn("Read each", view["events"][-1]["text"])
+
     def test_repository_requires_explicit_stable_consent(self):
         meta = self.repository()
         add = {**self.add, "repository": meta["version"]}

@@ -62,6 +62,62 @@ SCOPES = {
     ),
 }
 
+# Bit positions are stored with tasks. A new layout needs a new key format.
+# Scope reviews may promote individual files, never an entire sibling preset.
+EXPANDABLE = (
+    "docs.blood",
+    "navigation.blood",
+    "tools.blood",
+    "source.blood",
+    "context.blood",
+    "contracts.blood",
+)
+
+
+def expansion_key(paths):
+    paths = tuple(paths)
+    if (
+        not paths
+        or any(path not in EXPANDABLE for path in paths)
+        or len(set(paths)) != len(paths)
+    ):
+        raise ValueError("Choose distinct Relay files with registered checks.")
+    return "expanded-" + "".join("1" if path in paths else "0" for path in EXPANDABLE)
+
+
+def expanded(key):
+    return (
+        isinstance(key, str)
+        and "1" in key
+        and bool(re.fullmatch("expanded-[01]{6}", key))
+    )
+
+
+def _expanded_scope(key):
+    paths = tuple(
+        sorted(
+            name
+            for name, bit in zip(EXPANDABLE, key.removeprefix("expanded-"), strict=True)
+            if bit == "1"
+        )
+    )
+    suites = [
+        name
+        for name, scope in SCOPES.items()
+        if any(path in paths for path in scope.files)
+        or (name == "navigation" and "source.blood" in paths)
+    ]
+    labels = [SCOPES[name].label for name in suites]
+    if "source.blood" in paths:
+        suites.append("source")
+        labels.append("Range permissions")
+    return CodeScope(
+        "Approved files",
+        paths,
+        "Release build and checks for " + ", ".join(labels),
+        lambda tree: blood.run_engine_cases(tree, suites),
+    )
+
 
 # A profile is implemented by the host, never by the submitted snapshot.
 # Keep old profiles available for historical reviews after a pin changes.
@@ -82,7 +138,11 @@ def selected(scope):
 
 
 def ranged(scope):
-    return scope == "context" or (selected(scope) and scope.startswith("ranges-"))
+    return (
+        expanded(scope)
+        or scope == "context"
+        or (selected(scope) and scope.startswith("ranges-"))
+    )
 
 
 def external(scope):
@@ -147,6 +207,8 @@ def is_pinned(task):
 
 
 def code_scope(key):
+    if expanded(key):
+        return _expanded_scope(key)
     if not isinstance(key, str) or (key or DEFAULT_SCOPE) not in SCOPES:
         raise ValueError("Choose a registered Relay code scope.")
     return SCOPES[key or DEFAULT_SCOPE]
@@ -164,6 +226,8 @@ def scope_info(task, files):
 def task_scope(task, files):
     key = task.get("scope", "")
     if task["project"] == CODE:
+        if expanded(key) and expansion_key(files) != key:
+            raise ValueError("Paths differ from the approved Relay scope.")
         return code_scope(key)
     if selected(key):
         return selected_scope(key, files)

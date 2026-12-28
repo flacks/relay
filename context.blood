@@ -146,6 +146,8 @@ fn pinned_context(input: Input) -> str {
     let prompt = if ranged(task) {
         let intro=if task.scope=="context" {
             "Work on Relay prompt construction. The host builds the release and checks provider requests in isolation."
+        } else if task.scope.starts_with("expanded-") {
+            "The host builds Relay and checks the approved targets in isolation."
         } else {
             "Static checks for conflict markers and JSON/TOML syntax only. No build or code execution."
         }
@@ -202,6 +204,16 @@ Never claim a check ran without evidence.
     prompt.push(call_limit(task))
     let browsing=!task.repository.is_empty()
     if !ranged(task) && !browsing && pinned_code(task) {prompt.push("Limit: 13000 UTF-8 bytes total.\n")}
+    if can_request_scope(task) {
+        prompt.push(r#"{"action":"request_scope","paths":["file"],"summary":"why editing it is necessary"}
+Only if needed, read 1-4 additional files this run then request them by exact path. This pauses for approval, even on the last call.
+"#)
+        if task.project=="Relay code" {
+            prompt.push("Eligible: docs.blood, navigation.blood, tools.blood, source.blood, context.blood, contracts.blood.\n")
+        } else {
+            prompt.push("At most 8 targets and 128 KiB combined.\n")
+        }
+    }
     if browsing && !ranged(task) {
         prompt.push(r#"Read-only repository available. Only the files below are edit targets in edit mode (11000 bytes including paths).
 {"action":"list","path":"."}
@@ -226,9 +238,12 @@ List/search accept optional directory path and offset. Results are excerpts. Cit
     if !input.milestone.is_empty() { prompt.push("Milestone: ${clip(input.milestone,160)}\n") }
     let guide=""
     let tail=""
+    let decision=""
     for event in input.events {
         if event.kind=="guide" { guide=clip(event.text,900) }
+        if event.kind=="scope-approved" || event.kind=="scope-denied" {decision=clip(event.text,620)}
     }
+    if !decision.is_empty() {prompt.push("Scope decision: $decision\n")}
     let details="Checkpoint: ${clip(task.brief,900)}\n"
     for skill in input.skills {details.push("Project rule: ${clip(skill,360)}\n")}
     // Shorten a long title only when needed for a pause note, repair
@@ -244,8 +259,8 @@ List/search accept optional directory path and offset. Results are excerpts. Cit
     let i=input.events.len()
     while i>0 {
         i-=1
-        if input.events[i].kind=="guide" {continue}
         let event=input.events[i]
+        if event.kind=="guide" || event.kind=="scope-approved" || event.kind=="scope-denied" {continue}
         let entry=if ranged(task) && event.kind=="evidence" {
             "[#${event.seq} evidence] ${clip(event.text,2100)}\n"
         }else{evidence(event)}

@@ -1059,7 +1059,7 @@ const assert = require("node:assert/strict");
           for (const [i, path] of scope.files.entries())
             assert.equal(await files.nth(i).innerText(), path);
           const targeted =
-            scope.id === "context" || scope.id.startsWith("ranges-");
+            scope.id === "context" || /^(expanded|ranges)-/.test(scope.id);
           if (targeted) {
             assert.match(text, /128 KiB/);
             assert.match(text, /20,000 bytes/);
@@ -1075,6 +1075,8 @@ const assert = require("node:assert/strict");
           }
           if (scope.repository) {
             assert.doesNotMatch(text, /Other project files stay local/);
+            if (targeted || /^(files-|markdown$|navigation$)/.test(scope.id))
+              assert.match(text, /requires separate approval/);
             assert.match(
               text,
               /requested excerpts go to the selected provider/,
@@ -1548,6 +1550,110 @@ const assert = require("node:assert/strict");
         await p.reload();
         await button("Return to Ready").waitFor();
         assert.equal(await button("Resume worker").count(), 0);
+        // Decisions identify the exact request. Only the server sets the new files.
+        const decisions = [];
+        const resolveScope = (call) => {
+          const payload = call.request().postDataJSON();
+          decisions.push(payload);
+          if (payload.op === "approve-scope")
+            saved.scope = saved.scopeRequest.scope;
+          saved.task = {
+            ...ready,
+            rev: saved.task.rev + 1,
+            scope: saved.scope.id,
+          };
+          delete saved.scopeRequest;
+          return call.fulfill({ json: saved.task });
+        };
+        await p.route("**/api/action", resolveScope);
+        const card = p.locator(".scope-review");
+        const reason = "Update <em>both</em> references & keep the test.";
+        const approveScope = button("Approve scope");
+        const staticScope = {
+          ...scope,
+          id: "ranges-123456789abcdef0",
+          files: [...scope.files, "support.ts"],
+          repository: undefined,
+        };
+        const expanded = {
+          id: "expanded-011100",
+          label: "Approved changes",
+          files: [...navigation.files, "source.blood"],
+          checks: "Build and run navigation checks",
+        };
+        for (const [next, op] of [
+          [staticScope, "deny-scope"],
+          [expanded, "approve-scope"],
+        ]) {
+          const approve = op === "approve-scope";
+          const version = (approve ? "f" : "a").repeat(64);
+          if (approve) saved.scope = navigation;
+          const rev = saved.task.rev + 1;
+          Object.assign(saved.task, {
+            stage: "Blocked",
+            paused: true,
+            scope: saved.scope.id,
+            pendingScope: version,
+            rev,
+          });
+          saved.scopeRequest = {
+            reason,
+            version,
+            paths: [{ path: next.files.at(-1), bytes: 200 }],
+            scope: next,
+            totalBytes: 1000,
+          };
+          if (!approve) {
+            saved.scopeRequest.version = "e".repeat(64);
+            await p.reload();
+            await p.getByText(/Scope request unavailable/).waitFor();
+            assert.equal(await approveScope.count(), 0);
+            saved.scopeRequest.version = version;
+          }
+          await p.reload();
+          await approveScope.waitFor();
+          assert.equal(await card.locator(".prose").textContent(), reason);
+          assert.equal(await card.locator("em").count(), 0);
+          assert.equal(
+            await card.locator(".scope-targets code").textContent(),
+            next.files.at(-1),
+          );
+          assert.deepEqual(
+            await card.locator(".scope-files code").allTextContents(),
+            saved.scope.files,
+          );
+          const summary = await card.innerText();
+          assert.ok(summary.includes(next.checks));
+          assert.match(summary, /Start the worker separately/);
+          assert.equal(summary.includes("No build or test run"), !approve);
+          for (const label of [
+            "Resume worker",
+            "Return to Ready",
+            "Fork",
+            "Start worker",
+          ])
+            assert.equal(await button(label).count(), 0);
+          for (const width of [1280, 390, 320]) await viewport(width);
+          await button("Files").click();
+          await button("Review scope").click();
+          await (approve ? approveScope : button("Decline")).click();
+          await button("Start worker").waitFor();
+          assert.deepEqual(decisions.at(-1), { op, id, rev, version });
+          await button("Start worker").click();
+          await verifyScope(
+            p.locator("#fields"),
+            approve ? expanded : scope,
+            external.revision,
+          );
+          assert.ok(!(await consent.isChecked()));
+          await button("Cancel").click();
+        }
+        assert.equal(decisions.length, 2);
+        saved.scope = scope;
+        await p.unroute("**/api/action", resolveScope);
+        console.log(
+          "Versioned scope decisions, held starts and isolated build disclosures passed",
+        );
         await p.unroute("**/api/board", boardView);
         saved.task = ready;
         delete scope.repository;

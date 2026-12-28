@@ -24,6 +24,8 @@ struct Task {
     speed: str = "standard"
     sourceRev: str = ""
     scope: str = ""
+    registration: str = ""
+    pendingScope: str = ""
     repository: str = ""
     base: str = ""
     commit: str = ""
@@ -36,5 +38,10 @@ fn pinned_code(task: Task) -> bool {
 }
 
 fn ranged(task: Task) -> bool {
-    task.scope=="context" || task.scope.starts_with("ranges-")
+    task.scope=="context" || task.scope.starts_with("ranges-") || task.scope.starts_with("expanded-")
+}
+
+fn can_request_scope(task: Task) -> bool {
+    !task.repository.is_empty() && task.pendingScope.is_empty() && task.retryPaths.is_empty() &&
+        (ranged(task) || task.scope=="markdown" || task.scope=="navigation" || task.scope.starts_with("files-"))
 }

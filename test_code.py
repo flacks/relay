@@ -351,6 +351,50 @@ class SourceTask(unittest.TestCase):
             worker.assert_called_once()
             self.assertEqual(started["scope"], "navigation")
 
+    def test_expand_only_files_with_host_checks(self):
+        args = ["add", project.CODE, "Cross-check ranges", "--repository"]
+        for name in ["domain.blood", "source.blood"]:
+            card = host.change(host.cli(args))
+            view = self.worker(
+                card,
+                [
+                    {"action": "read", "path": name + ":1"},
+                    {
+                        "action": "request_scope",
+                        "paths": [name],
+                        "summary": "Align the range examples.",
+                    },
+                ],
+            )
+            if name == "domain.blood":
+                self.assertIsNone(view["scopeRequest"])
+                self.assertIn("No isolated checks", view["events"][-1]["text"])
+                continue
+            suspended = view["task"]
+            version = view["scopeRequest"]["version"]
+            self.assertIn("request_scope", self.prompts[0])
+            action = {
+                "op": "approve-scope",
+                "id": card["id"],
+                "rev": suspended["rev"],
+                "version": version,
+            }
+            with patch.object(host, "SOURCE", None):
+                ready = host.change(action)
+            self.assertEqual(ready["base"], card["base"])
+            self.assertEqual(
+                ready["scope"], project.expansion_key(["docs.blood", name])
+            )
+            with self.assertRaises(ValueError):
+                host.change({**host.cli(args), "scope": ready["scope"]})
+            updated = host.read(f"/api/task/{card['id']}")
+            self.assertEqual(set(updated["files"]), {"docs.blood", name})
+            self.assertNotIn(name, updated["scope"]["repository"]["files"])
+            self.assertIn("isolation", updated["context"])
+            self.assertIn("Approved as additional", updated["context"])
+            self.assertIsNone(updated["scopeRequest"])
+        self.compiler.assert_not_called()
+
     def test_repository_is_a_separate_snapshot_and_survives_rotation(self):
         args = ["add", project.CODE, "Trace the checker", "--repository"]
         card = host.change(host.cli(args))

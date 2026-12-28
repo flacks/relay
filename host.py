@@ -412,6 +412,138 @@ def valid_edit(project, files, scope=""):
     )
 
 
+def registration_matches(t, bundle, files):
+    if not bundle or not available(bundle):
+        return False
+    if bundle_key(bundle) != (t.get("registration") or t["scope"]):
+        return False
+    if t.get("registration"):
+        # Keep access pinned to the original grant. Withdrawing a reference
+        # from the registration also disables new runs that would edit it.
+        return all(
+            name in bundle["files"] or name in bundle.get("references", {})
+            for name in files
+        )
+    return True
+
+
+def expansion(c, t, paths, reason):
+    """Resolve names only against the saved task and trusted check profiles."""
+    refs = saved_repository(c, t)
+    files = json.loads(
+        c.execute("SELECT files FROM tasks WHERE id=?", (t["id"],)).fetchone()[0]
+    )
+    if (
+        not 1 <= len(paths) <= 4
+        or len(set(paths)) != len(paths)
+        or not set(paths) <= refs.keys() - files.keys()
+    ):
+        raise ValueError("Choose distinct read-only files from this task.")
+    paths = sorted(paths)
+    additions = {p: refs[p] for p in paths}
+    targets = files | additions
+    project = t["project"]
+    repo = git_project.task_repository(DB.parent, t)
+    if project == git_project.CODE:
+        if not set(targets) <= set(git_project.EXPANDABLE):
+            raise ValueError("No isolated checks registered for this file.")
+        key = git_project.expansion_key(targets)
+        if any(
+            git_project.git(repo, "show", t["base"] + ":" + p) != refs[p] for p in paths
+        ):
+            raise ValueError("Additional files must match this task's build inputs.")
+        seed = None
+    elif git_project.selected(t["scope"]):
+        key = project_bundle.ranges_scope(targets)
+        bundle = PROJECT_BUNDLES.get(project)
+        if (
+            not registration_matches(t, bundle, files)
+            or bundle["revision"] != t["sourceRev"]
+        ):
+            raise ValueError(
+                "Registration changed. Create a task on the current snapshot."
+            )
+        originals = bundle["files"] | bundle.get("references", {})
+        if any(originals.get(p) != body for p, body in refs.items()):
+            raise ValueError("The registered reference files changed.")
+        # An expanded checkout has a different path set. Never silently
+        # include a prior fork's accepted commit in its next review diff.
+        if any(
+            git_project.git(repo, "show", t["base"] + ":" + p) != originals.get(p)
+            for p in files
+        ):
+            raise ValueError(
+                "Expand from the registered revision before committing this fork."
+            )
+        seed = {p: originals[p] for p in sorted(targets)}
+    else:
+        raise ValueError("This project has fixed edit targets.")
+    if not valid_edit(project, targets, key):
+        raise ValueError("Keep the combined edit targets within 128 KiB of LF text.")
+    preview = {
+        "paths": [{"path": p, "bytes": len(refs[p].encode())} for p in paths],
+        "reason": reason,
+        "scope": git_project.scope_info({**t, "scope": key}, targets),
+        "totalBytes": sum(
+            len(p.encode()) + len(text.encode()) for p, text in targets.items()
+        ),
+    }
+    binding = [t["id"], t["base"], t["scope"], t["repository"], targets, preview]
+    preview["version"] = hashlib.sha256(dump(binding).encode()).hexdigest()
+    return preview, targets, seed, {p: v for p, v in refs.items() if p not in additions}
+
+
+def pending_scope(c, t):
+    if not t.get("pendingScope"):
+        return None
+    row = c.execute(
+        "SELECT data FROM scope_requests WHERE task=?", (t["id"],)
+    ).fetchone()
+    if not row:
+        raise ValueError("Missing scope request.")
+    preview = json.loads(row[0])
+    if preview["version"] != t["pendingScope"]:
+        raise ValueError("Scope request changed.")
+    return preview
+
+
+def decide_scope(c, t, data):
+    preview = pending_scope(c, t)
+    if (
+        not preview
+        or set(data) != {"op", "id", "rev", "version"}
+        or type(data["id"]) is not int
+        or type(data["rev"]) is not int
+        or data["version"] != preview["version"]
+    ):
+        raise ValueError("Reopen the task and check the current scope request.")
+    paths = [row["path"] for row in preview["paths"]]
+    direction = "Declined. Keep these files read-only and do not request them again"
+    if data["op"] == "approve-scope":
+        project, revision = t["project"], t["sourceRev"]
+        fresh, files, seed, remaining = expansion(c, t, paths, preview["reason"])
+        if fresh["version"] != preview["version"]:
+            raise ValueError("Scope changed. Review the request again.")
+        key = fresh["scope"]["id"]
+        if seed is not None:
+            t["base"] = git_project.seed(DB.parent, project, revision, seed, key)
+            t["registration"] = t.get("registration") or t["scope"]
+        t["scope"] = key
+        t["repository"] = ""
+        if remaining:
+            t["repository"] = repository_version(project, revision, key, remaining)
+            c.execute(
+                "INSERT OR IGNORE INTO repository_snapshots VALUES(?,?)",
+                (t["repository"], dump(remaining)),
+            )
+        c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(files), t["id"]))
+        direction = (
+            "Approved as additional targets. Read again before editing in edit mode"
+        )
+    c.execute("DELETE FROM scope_requests WHERE task=?", (t["id"],))
+    return apply(c, t, data["op"], text=direction + " — " + ", ".join(paths))["task"]
+
+
 def new(
     c,
     project,
@@ -442,7 +574,8 @@ def new(
             raise ValueError("Project snapshot changed. Refresh the project list.")
     elif project == git_project.CODE and not parent:
         scope = scope or git_project.DEFAULT_SCOPE
-        git_project.code_scope(scope)
+        if scope not in git_project.SCOPES:
+            raise ValueError("Choose a registered Relay code scope.")
     elif scope:
         raise ValueError("Select a scope only when creating a code task.")
     if tracked and not parent:
@@ -470,17 +603,19 @@ def new(
             return saved
     if parent:
         source = task(c, parent)
+        if source.get("pendingScope"):
+            raise ValueError("Decide the pending scope request before forking.")
         if source["stage"] == "Working" or source["project"] != project:
             raise ValueError("Stop the parent first.")
         source_rev = source.get("sourceRev", "")
         if git_project.is_code(source):
             scope = source.get("scope") or git_project.DEFAULT_SCOPE
-            if bundle is not None and bundle_key(bundle) != scope:
-                raise ValueError("Project policy changed. Start a new task.")
         choice = {k: source[k] for k in adapters.DEFAULT if k in source}
         files = json.loads(
             c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
         )
+        if bundle is not None and not registration_matches(source, bundle, files):
+            raise ValueError("Project policy changed. Start a new task.")
     if tracked and not valid_edit(project, files, scope):
         raise ValueError("These files do not match the selected scope.")
     if parent:
@@ -535,6 +670,8 @@ def new(
         "base": base,
         "commit": "",
     }
+    if parent and source.get("registration"):
+        record["registration"] = source["registration"]
     if repository:
         record["repository"] = repository
     if investigation:
@@ -562,6 +699,9 @@ def new(
 def init(seed=False, recover=True):
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with transaction(True) as c:
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS scope_requests(task INTEGER PRIMARY KEY, data TEXT NOT NULL)"
+        )
         c.execute(
             "CREATE TABLE IF NOT EXISTS repository_snapshots(version TEXT PRIMARY KEY, files TEXT NOT NULL)"
         )
@@ -638,9 +778,21 @@ def tool_progress(c, tid):
     return " · ".join(parts)
 
 
-def apply(c, t, op, **kw):
+def apply(c, t, op, *, inspected=(), **kw):
     d = engine(op=op, task=t, rev=t["rev"], **kw)
     tid = t["id"]
+    if d["effect"] == "scope-request":
+        step = d["step"]
+        try:
+            if not set(step["paths"]) <= set(inspected):
+                raise ValueError(
+                    "Read each additional target during this run before requesting it."
+                )
+            preview, *_ = expansion(c, t, step["paths"], step["summary"])
+        except ValueError as exc:
+            return apply(c, t, "failed", text=str(exc))
+        d["task"]["pendingScope"] = preview["version"]
+        c.execute("INSERT INTO scope_requests VALUES(?,?)", (tid, dump(preview)))
     if op == "observed":
         d["task"]["progress"] = tool_progress(c, tid)
     elif d["kind"] == "paused" and not d["task"]["progress"]:
@@ -819,13 +971,18 @@ def change(data):
                     "Reopen the task and confirm the read-only repository."
                 )
             saved_repository(check_db, current)
+            if git_project.scope_id(current) and current["project"] != git_project.CODE:
+                active = PROJECT_BUNDLES.get(current["project"])
+                files = json.loads(
+                    check_db.execute(
+                        "SELECT files FROM tasks WHERE id=?", (current["id"],)
+                    ).fetchone()[0]
+                )
+                if not registration_matches(current, active, files):
+                    raise ValueError("This project is no longer registered.")
         # A tab from before scopes were introduced describes every code
         # task as docs.blood. It cannot confirm a different set of files.
         scope = git_project.scope_id(current)
-        if scope and current["project"] != git_project.CODE:
-            active = PROJECT_BUNDLES.get(current["project"])
-            if not active or bundle_key(active) != scope or not available(active):
-                raise ValueError("This project is no longer registered.")
         if scope and data.get("expectedScope", git_project.DEFAULT_SCOPE) != scope:
             raise ValueError("Refresh the task and confirm its edit scope.")
         adapters.selection(current)
@@ -883,6 +1040,8 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
+        if op in ("approve-scope", "deny-scope"):
+            return decide_scope(c, t, data)
         if op == "rate-guide":
             guides.rate(c, t, data)
             return t
@@ -1058,6 +1217,8 @@ def packet(c, t):
     for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):
         for r in recent(" AND instr(lower(text),?)>0", [word], 12):
             pool[r["seq"]] = dict(r)
+    for r in recent(" AND kind IN ('scope-approved','scope-denied')", [], 1):
+        pool[r["seq"]] = dict(r)
     # On a fresh resume, retain the pause note even after a long discussion.
     # Keep it on the task side of the fork boundary and out of the board list.
     pause_note = ""
@@ -1230,6 +1391,7 @@ def work(tid, run_id, opened=None):
     # Grants exist only for this run and this version of each file. Never
     # reconstruct them from a provider reply, a task log or a parent task.
     visible = {}
+    inspected = set()
     try:
         while True:
             with transaction() as c:
@@ -1264,6 +1426,7 @@ def work(tid, run_id, opened=None):
                     "answer",
                     text=raw,
                     snapshots=tool_inputs(c, t, files, opened, visible),
+                    inspected=inspected,
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "retry":
@@ -1307,6 +1470,8 @@ def work(tid, run_id, opened=None):
                 if effect == "history":
                     result = commit_summary(t)
                 elif effect == "inspect":
+                    if step["action"] == "read":
+                        inspected.add(step["path"].split(":", 1)[0])
                     opened.update(d["opened"])
                     if ranged and d["visible"]:
                         name = step["path"]
@@ -1421,7 +1586,7 @@ def cli(args):
             "line": int(args[4]),
             "version": args[5],
         }
-    if op in ("include-handoff", "remove-handoff"):
+    if op in ("include-handoff", "remove-handoff", "approve-scope", "deny-scope"):
         if len(args) != 4:
             raise ValueError("Use a task ID, revision and preview version.")
         return {"op": op, "id": int(args[1]), "rev": int(args[2]), "version": args[3]}
@@ -1757,6 +1922,7 @@ def read(path, before=2**63 - 1):
             return {
                 "task": t,
                 "scope": scope,
+                "scopeRequest": pending_scope(c, t),
                 "guides": guides.for_display(c, t),
                 "references": reviews.attached(c, tid)
                 if git_project.is_code(t)

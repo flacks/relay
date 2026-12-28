@@ -31,3 +31,7 @@ struct Task {
 fn pinned_code(task: Task) -> bool {
     task.project=="Relay code" || !task.scope.is_empty()
 }
+
+fn ranged(task: Task) -> bool {
+    task.scope=="context" || task.scope.starts_with("ranges-")
+}

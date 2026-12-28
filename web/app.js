@@ -1199,7 +1199,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -1373,8 +1373,11 @@ function sourceLabel(rev) {
 function docsNote(rev) {
   return `<p>${sourceLabel(rev)} · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>`;
 }
-const fileScope = (scope) => scope?.id.startsWith("files-");
-function repositoryAccess(repo, choosing) {
+const fileScope = (scope) => scope && /^(files|ranges)-/.test(scope.id);
+const rangeScope = (scope) =>
+  scope?.id === "context" || scope?.id.startsWith("ranges-");
+function repositoryAccess(scope, choosing) {
+  const repo = scope?.repository;
   if (!repo) return "";
   const count = repo.files.length;
   return `<div class="repository-access">
@@ -1384,7 +1387,7 @@ function repositoryAccess(repo, choosing) {
       <div>${repo.files.map((path) => `<code>${esc(path)}</code>`).join("")}</div>
     </details>
     <div>${choosing ? "If enabled, the" : "The"} worker can list and search these files after you confirm Start. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>
-    <div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>
+    ${rangeScope(scope) ? "" : "<div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>"}
   </div>`;
 }
 function scopeInfo(scope, choosing = false) {
@@ -1392,14 +1395,20 @@ function scopeInfo(scope, choosing = false) {
     .map((path) => `<code>${esc(path)}</code>`)
     .join(" ");
   const staticOnly = fileScope(scope);
+  const disclosure = rangeScope(scope)
+    ? `The model receives file paths, requested excerpts and tool results alongside task context. Each prompt fits 20,000 bytes. ${scope.repository ? "" : "Other project files stay local."}`
+    : scope.repository
+      ? "The model receives the editable files and task context."
+      : `The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local.`;
   const verification = staticOnly
     ? "Relay skips builds and test runs."
     : "Relay runs the build and checks in isolation.";
   return `<div class="scope-info">
     <div class="scope-files">Editable ${files}</div>
     <div>${staticOnly ? "" : "Checks · "}${esc(scope.checks)}</div>
-    <div>${scope.repository ? "The model receives the editable files and task context." : `The model sees only ${scope.files.length === 1 ? "this file" : "these files"} and task context. Other project files stay local.`} ${verification}</div>
-    ${repositoryAccess(scope.repository, choosing)}
+    ${rangeScope(scope) ? "<div>Editable files and paths share a 128 KiB limit. The worker can change only exact text on lines it read in full during this run.</div>" : ""}
+    <div>${disclosure} ${verification}</div>
+    ${repositoryAccess(scope, choosing)}
   </div>`;
 }
 function scopeNote(rev, scope, choosing = false) {
@@ -1626,7 +1635,9 @@ function form(op) {
       (t?.commit
         ? `<p>Start from commit <code>${shortID(t.commit)}</code> with the saved activity. The new task starts in Ready.</p>`
         : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>") +
-        repositoryAccess(item?.scope?.repository),
+        (rangeScope(item?.scope)
+          ? scopeNote(t.sourceRev, item.scope)
+          : repositoryAccess(item?.scope)),
       "Follow-up task",
     ],
     assign: [

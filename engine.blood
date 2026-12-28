@@ -48,6 +48,8 @@ struct Step {
     lesson: str = ""
     query: str = ""
     offset: u64 = 0
+    line: u64 = 0
+    end: u64 = 0
     edits: Vec<Edit> = []
 }
 
@@ -64,6 +66,7 @@ struct Decision {
     step: Step = Step {}
     changes: Vec<Snapshot> = []
     opened: Vec<str> = []
+    visible: Vec<u64> = []
 }
 
 fn invalid(reason: str) -> Decision { Decision { error: reason.clone() } }
@@ -76,10 +79,14 @@ fn block(job: Task, message: str) -> Decision {
 // Matching and checks share a single opt-in repair. Both need one call
 // for the corrected edit and one to finish within the original six.
 fn retry_once(job:Task, reason:str, paths:Vec<str>) -> Decision {
-    if !job.repair || job.turn>4 {return block(job,reason)}
+    // A failed check on a ranged edit requires a fresh read before repair.
+    if !job.repair || job.turn>4 || (ranged(job) && paths.is_empty() && job.turn>3) {
+        return block(job,reason)
+    }
     let next=Task{turn:job.turn+1,repair:false,retryPaths:paths.clone(),..job.clone()}
     let message=if paths.is_empty() {
-        "Checks failed. Correct the edit, then finish again. Test output: $reason"
+        let action=if ranged(job) {"Read the changed lines again and correct the edit."}else{"Correct the edit."}
+        "Checks failed. $action Then finish again. Test output: $reason"
     } else {
         let targets=std.text.join(paths,", ")
         "$reason Resubmit together with unique text: $targets."
@@ -100,7 +107,7 @@ fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
     }
     if job.turn >= 6 { return block(job, "Six model calls used. Review progress before continuing.") }
     if step.action=="patch" {return patch(job,step,files)}
-    if !job.repository.is_empty() && (step.action=="list" || step.action=="search" || step.action=="read") {
+    if (ranged(job) || !job.repository.is_empty()) && (step.action=="list" || step.action=="search" || step.action=="read") {
         return repository_tool(job,step,files)
     }
     if step.action=="list" || step.action=="search" || step.action=="history" ||

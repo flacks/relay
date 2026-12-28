@@ -84,14 +84,17 @@ fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         (search && (query.is_empty() || query.len()>100)) {
         return block(job,"Use a registered path and a short literal query.")
     }
-    let first:u64=1
+    let limited=ranged(job) && read
+    let visible=Vec.new<u64>()
+    let first:u64=if step.line>0 {step.line}else{1}
     if read {
         let parts=path.split(":")
         if parts.len()==2 {
             first=std.num.parse_u64(parts[1]) ?? 0
+            if step.line>0 && first!=step.line {return block(job,"Use one starting line.")}
             path=parts[0].clone()
         }
-        if first==0 || parts.len()>2 || path.is_empty() || step.offset!=0 {
+        if (step.end>0 && step.end<first) || first==0 || parts.len()>2 || path.is_empty() || step.offset!=0 {
             return block(job,"Use path or path:line with a positive line number.")
         }
     }
@@ -114,7 +117,11 @@ fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         for line in file.text.lines() {
             n+=1
             if n<first {continue}
+            if read && step.end>0 && n>step.end {break}
             let snippet=clip(line,320)
+            if limited {
+                snippet=if line.len()>1600 {"[Line too long to edit]"}else{line.clone()}
+            }
             if search {
                 let lower=std.text.ascii_lower_str(line)
                 let hit=lower.find(query) catch { NotFound {} => continue }
@@ -124,10 +131,12 @@ fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
                 if start>0 {snippet="…$snippet"}
             }
             let row="${file.path}:$n: $snippet\n"
-            if out.len()+row.len()>890 {
+            let budget:u64=if limited {1950}else{890}
+            if out.len()+row.len()>budget {
                 if read {out.push("Continue at line $n.\n")}else{more=true}
                 break
             }
+            if limited && file.writable && line.len()<=1600 {visible.push(n)}
             out.push(row)
             count+=1
         }
@@ -139,6 +148,44 @@ fn repository_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         out="No matches."
     }
     let label=if search {"${step.query} ${step.path}"}else{step.path.clone()}
-    Decision{task:job.clone(),kind:step.action.clone(),effect:"inspect",step:step.clone(),
+    let request=step.clone()
+    if limited {request.path=path}
+    Decision{task:job.clone(),kind:step.action.clone(),effect:"inspect",step:request,visible,
         text:label.trim().clone(),result:out}
+}
+
+// The host supplies only the complete lines returned by reads of this
+// exact task copy. Expand a match across LF boundaries only if every
+// touched line was visible. Positions are one-based, offsets are bytes.
+struct EditWindow { start:u64=0, end:u64=0, valid:bool=false }
+
+fn edit_window(job:Task, file:Snapshot, edit:Edit) -> EditWindow {
+    if !ranged(job) {
+        return EditWindow{end:file.text.len(),valid:edit.line==0}
+    }
+    if edit.line==0 || !file.visible.contains(edit.line) {return EditWindow{}}
+    let needed:u64=1
+    for c in edit.before.chars() {
+        if c==10 {needed+=1}
+    }
+    let newline=edit.before.ends_with("\n")
+    if newline {needed-=1}
+    let n:u64=0
+    let cursor:u64=0
+    let start:u64=0
+    for line in file.text.lines() {
+        n+=1
+        if n>=edit.line {
+            if !file.visible.contains(n) {return EditWindow{}}
+            if n==edit.line {start=cursor}
+            needed-=1
+            if needed==0 {
+                let end=cursor+line.len()
+                if newline && end<file.text.len() {end+=1}
+                return EditWindow{start,end,valid:true}
+            }
+        }
+        cursor+=line.len()+1
+    }
+    EditWindow{}
 }

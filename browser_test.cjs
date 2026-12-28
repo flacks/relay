@@ -1042,6 +1042,8 @@ const assert = require("node:assert/strict");
         const { revision: code, scopes } = relayCode;
         const markdown = scopes.find((scope) => scope.id === "markdown");
         const navigation = scopes.find((scope) => scope.id === "navigation");
+        const context = scopes.find((scope) => scope.id === "context");
+        assert.deepEqual(context.files, ["context.blood", "contracts.blood"]);
         assert.deepEqual(markdown.files, ["docs.blood"]);
         assert.deepEqual(navigation.files, ["navigation.blood", "tools.blood"]);
         const verifyScope = async (root, scope, revision = code) => {
@@ -1052,22 +1054,41 @@ const assert = require("node:assert/strict");
           assert.equal(await files.count(), scope.files.length);
           for (const [i, path] of scope.files.entries())
             assert.equal(await files.nth(i).innerText(), path);
+          const targeted =
+            scope.id === "context" || scope.id.startsWith("ranges-");
+          if (targeted) {
+            assert.match(text, /128 KiB/);
+            assert.match(text, /20,000 bytes/);
+            assert.match(
+              text,
+              /file paths, requested excerpts and tool results/,
+            );
+            assert.match(
+              text,
+              /exact text on lines it read in full during this run/,
+            );
+            assert.doesNotMatch(text, /11,000|receives the editable files/);
+          }
           if (scope.repository) {
             assert.doesNotMatch(text, /Other project files stay local/);
             assert.match(
               text,
               /requested excerpts go to the selected provider/,
             );
-            assert.match(text, /11,000 UTF-8 bytes/);
+            if (!targeted) assert.match(text, /11,000 UTF-8 bytes/);
             assert.deepEqual(
               await root.locator(".repository-access code").allTextContents(),
               scope.repository.files,
             );
           } else {
-            assert.match(text, /only (this file|these files) and task context/);
+            if (!targeted)
+              assert.match(
+                text,
+                /only (this file|these files) and task context/,
+              );
             assert.match(text, /Other project files stay local/);
           }
-          if (scope.id.startsWith("files-")) {
+          if (/^(files|ranges)-/.test(scope.id)) {
             assert.match(text, /skips builds and test runs/);
             assert.doesNotMatch(text, /build and checks in isolation/);
           } else assert.match(text, /build and checks in isolation/);
@@ -1206,6 +1227,36 @@ const assert = require("node:assert/strict");
           name: "Allow read-only repository access",
         });
         assert.ok(!(await access.isChecked()));
+        await access.check();
+        await picker.selectOption(context.id);
+        assert.ok(!(await access.isChecked()));
+        await verifyScope(note, context);
+        await viewport(320);
+        await p.locator("#fields textarea").fill("Review prompt limits");
+        const rangeAdd = p.waitForRequest("**/api/action");
+        await button("Create task").click();
+        const payload = (await rangeAdd).postDataJSON();
+        assert.equal(payload.scope, context.id);
+        assert.equal(payload.repository, undefined);
+        await button("Start worker").click();
+        await verifyScope(p.locator("#fields"), {
+          ...context,
+          repository: undefined,
+        });
+        await checkRepairConsent();
+        for (const width of [320, 390, 1280]) await viewport(width);
+        await button("Cancel").click();
+        await button("Context").click();
+        const preview = await p.locator("article > pre").textContent();
+        assert.ok(Buffer.byteLength(preview) <= 20000);
+        for (const path of context.files) {
+          assert.ok(preview.includes(path));
+          assert.ok(
+            !preview.includes(snap.files.find((f) => f.path === path).text),
+          );
+        }
+        await p.locator("#add").click();
+        await project.selectOption("Relay code");
         await access.check();
         await picker.selectOption(navigation.id);
         assert.ok(!(await access.isChecked()));
@@ -1386,7 +1437,18 @@ const assert = require("node:assert/strict");
           /Static checks only/,
         );
         await viewport(320);
-        console.log("Static file selection and scope disclosure passed");
+        scope.id = "ranges-0123456789abcdef";
+        saved.task.scope = scope.id;
+        await p.reload();
+        await button("Changes").click();
+        await p.locator(".code-scope summary").click();
+        await verifyScope(p.locator("article"), scope, external.revision);
+        assert.match(
+          await p.locator("article").innerText(),
+          /Static checks only/,
+        );
+        await viewport(320);
+        console.log("Static checks and targeted edit disclosures passed");
         // Exercise selective retrieval offline without sending a real report.
         const rows = [21, 22].map((key, i) => ({
           id: key,

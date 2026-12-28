@@ -10,6 +10,7 @@ from unittest.mock import patch
 import isolated_build as build
 
 ROOT = Path(__file__).resolve().parent
+SUITES = (build.relay_tests, build.navigation_tests, build.context_tests)
 
 
 class SourceBuild(unittest.TestCase):
@@ -36,7 +37,7 @@ class SourceBuild(unittest.TestCase):
             patch.object(build, "build", return_value=(1, "private", "private")),
             patch.object(build, "execute") as run,
         ):
-            for suite in (build.relay_tests, build.navigation_tests):
+            for suite in SUITES:
                 checks = suite(ROOT)
                 run.assert_not_called()
                 self.assertFalse(checks[0]["pass"])
@@ -80,7 +81,7 @@ class SourceBuild(unittest.TestCase):
                 (0, "", "private"),
             ]:
                 run.return_value = response
-                for suite in (build.relay_tests, build.navigation_tests):
+                for suite in SUITES:
                     checks = suite(ROOT)
                     self.assertTrue(checks[0]["pass"])
                     self.assertTrue(all(not c["pass"] for c in checks[1:]))
@@ -117,6 +118,52 @@ class SourceBuild(unittest.TestCase):
         self.assertIn("Unclosed code span", passed)
         self.assertIn("Fenced example", passed)
         self.assertFalse(any(c.get("skipped") for c in checks))
+
+    def test_context_protocol(self):
+        for _, request, expected, _ in build.context_cases():
+            self.assertLessEqual(len(json.dumps(request).encode()), 4096)
+            worker, required = expected
+            prompt = " ".join(required)
+            if worker == "openai":
+                field = "store"
+                body = {
+                    "input": prompt,
+                    "effort": "medium",
+                    "speed": "standard",
+                    "max_output_tokens": 1800,
+                }
+            else:
+                field = "stream"
+                body = {
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 1800,
+                }
+            reply = {**body, field: False, "model": request["task"]["model"]}
+            good = json.dumps(reply)
+            self.assertTrue(build.valid_context_reply(good, expected))
+            for raw in [
+                "[]",
+                "null",
+                good + "extra",
+                *(
+                    good.replace(term, "absent")
+                    for term in ("Preserve units", required[-1])
+                ),
+                good.replace("1800", "1800.0"),
+                good.replace(required[-1], required[-1] + " UNREQUESTED"),
+                good.replace(required[-1], required[-1] + "桜" * 6667),
+                json.dumps({**reply, field: 0}),
+                json.dumps({**reply, "model": "other"}),
+                json.dumps({**reply, "tools": []}),
+                '{"model":"other",' + good[1:],
+            ]:
+                self.assertFalse(build.valid_context_reply(raw, expected))
+
+    @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
+    def test_sandboxed_context_protocol(self):
+        checks = build.context_tests(ROOT)
+        self.assertGreaterEqual(len(checks), 3)
+        self.assertTrue(all(row["pass"] for row in checks), checks)
 
     def test_navigation_protocol(self):
         reply = {

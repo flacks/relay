@@ -291,6 +291,8 @@ class SelectedFiles(unittest.TestCase):
         plain = host.change(self.add)
         with self.assertRaises(ValueError):
             host.inspect_task(["read", str(plain["id"]), "src/grid.ts"])
+        with self.assertRaisesRegex(ValueError, "End lines"):
+            host.inspect_task(["read", str(plain["id"]), "docs/guide.md", "1"])
         card = host.change(add)
         tid = str(card["id"])
         self.assertEqual(inspect(card)["scope"]["repository"], meta)
@@ -313,6 +315,9 @@ class SelectedFiles(unittest.TestCase):
             "src/grid.ts:1502", host.inspect_task(["search", cid, "gridSize"])
         )
         self.assertIn("return 24", host.inspect_task(["read", cid, "src/grid.ts:1503"]))
+        line = host.inspect_task(["read", cid, "src/grid.ts:1502", "1502"])
+        self.assertIn("gridSize", line)
+        self.assertNotIn("return 24", line)
 
     def test_worker_reads_only_requested_excerpts_and_cannot_patch_them(self):
         self.repository()
@@ -473,3 +478,187 @@ class SelectedFiles(unittest.TestCase):
         self.assertTrue(host.valid_edit(self.project, files, self.key))
         files["docs/guide.md"] += "x"
         self.assertFalse(host.valid_edit(self.project, files, self.key))
+
+
+class RangeTasks(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(host, "DB", tmp / "db"))
+        self.enterContext(
+            patch.dict(os.environ, RELAY_BUILD_TOOLS="", RELAY_CODEX_SOCKET="")
+        )
+        self.files = {
+            "src/ui.ts": "// unrelated 桜\n" * 3700
+            + "const top = 12;\n// unseen neighbor\nconst bottom = 12;\n// trailing note\n",
+            "settings.json": '{"bottom":12}\n',
+        }
+        self.bundle = {
+            "project": "Columns",
+            "revision": PIN,
+            "profile": "ranges",
+            "files": self.files,
+            "references": {"lib/hint.ts": "const preferred = 24;\n"},
+        }
+        self.enterContext(
+            patch.object(host, "PROJECT_BUNDLES", {"Columns": self.bundle})
+        )
+        self.enterContext(patch.object(host, "SOURCE", None))
+        host.init()
+        self.read = {"action": "read", "path": "src/ui.ts:3703", "end": 3703}
+        self.edit = {"path": "src/ui.ts", "line": 3703, "before": "12", "after": "24"}
+        self.finish = {"action": "finish", "summary": "Updated the lower bound."}
+
+    def execute(self, steps, repo=False, card=None, repair=False):
+        flags = ["--repository"] if repo else []
+        card = card or host.change(
+            host.cli(["add", "Columns", "Adjust lower bound", *flags])
+        )
+        tid = card["id"]
+        start = host.cli(
+            ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
+        )
+        with patch.object(host.threading, "Thread"):
+            host.change({**start, "edit": True, "repair": repair})
+        with host.transaction() as c:
+            run = host.last_start(c, tid)
+        with patch.object(
+            host, "completion", side_effect=map(json.dumps, steps)
+        ) as worker:
+            host.work(tid, run)
+        self.prompts = [call.args[1]["input"] for call in worker.call_args_list]
+        for prompt in self.prompts:
+            self.assertLessEqual(len(prompt.encode()), 20_000)
+            for hidden in ("unrelated 桜", "unseen neighbor", "trailing note"):
+                self.assertNotIn(hidden, prompt)
+        return inspect(card)
+
+    def test_two_files_only_complete_reads_then_review_and_fork(self):
+        second = {"path": "settings.json", "line": 1, "before": "12", "after": "24"}
+        v = self.execute(
+            [
+                {"action": "search", "query": "const bottom"},
+                self.read,
+                {"action": "read", "path": "settings.json:1"},
+                {"action": "patch", "edits": [self.edit, second]},
+                self.finish,
+            ],
+            repo=True,
+        )
+        self.assertIn("src/ui.ts", self.prompts[0])
+        self.assertNotIn("const bottom", self.prompts[0])
+        self.assertIn("src/ui.ts:3703", self.prompts[2])
+        t = v["task"]
+        self.assertEqual(t["stage"], "Review", v["events"][-1])
+        self.assertTrue(t["commit"])
+        self.assertEqual(
+            v["files"]["src/ui.ts"],
+            self.files["src/ui.ts"].replace("bottom = 12", "bottom = 24"),
+        )
+        self.assertEqual(len(v["review"]["patches"]), 2)
+        self.assertIn("unseen neighbor", v["review"]["diff"])
+        self.assertEqual(
+            host.inspect_task(["read", str(t["id"]), "settings.json:1"])
+            .split(": ", 1)[1]
+            .strip(),
+            '{"bottom":24}',
+        )
+        child = host.change(
+            {"op": "fork", "id": t["id"], "rev": t["rev"], "text": "Follow up"}
+        )
+        blocked = self.execute(
+            [{"action": "replace", **self.edit, "before": "24", "after": "36"}],
+            True,
+            child,
+        )
+        self.assertEqual(blocked["task"]["stage"], "Blocked")
+
+    def test_search_or_claimed_lines_never_authorize_a_write(self):
+        for first, edit in [
+            ({"action": "search", "query": "const bottom"}, self.edit),
+            (self.read, {**self.edit, "line": 3701}),
+            (self.read, {**self.edit, "before": "12;\n// trailing note"}),
+            (self.read, {**self.edit, "line": 0}),
+        ]:
+            v = self.execute(
+                [
+                    first,
+                    {"action": "replace", "visible": [3701, 3703, 3704], **edit},
+                    self.finish,
+                ]
+            )
+            self.assertEqual(v["task"]["stage"], "Blocked")
+            self.assertEqual(v["files"], self.files)
+            self.assertFalse(v["task"]["commit"])
+
+    def test_mismatch_repair_and_read_expiry_after_a_change(self):
+        change = {"action": "replace", **self.edit}
+        v = self.execute(
+            [self.read, {**change, "before": "incorrect"}, change, self.finish],
+            repair=True,
+        )
+        self.assertEqual(v["task"]["stage"], "Review", v["events"][-1])
+        self.assertEqual(sum(e["kind"] == "repair" for e in v["events"]), 1)
+        again = {**change, "before": "24", "after": "36"}
+        blocked = self.execute([self.read, change, again, self.finish])
+        self.assertEqual(blocked["task"]["stage"], "Blocked")
+        self.assertFalse(blocked["task"]["commit"])
+        updated = self.execute([self.read, change, self.read, again, self.finish])
+        self.assertEqual(updated["task"]["stage"], "Review", updated["events"][-1])
+        self.assertIn("bottom = 36", updated["files"]["src/ui.ts"])
+
+    def test_failed_json_check_allows_a_fresh_read_before_repair(self):
+        read = {"action": "read", "path": "settings.json:1"}
+        first = {
+            "action": "replace",
+            "path": "settings.json",
+            "line": 1,
+            "before": "12",
+            "after": "NaN",
+        }
+        fixed = {**first, "before": "NaN", "after": "24"}
+        v = self.execute(
+            [read, first, self.finish, read, fixed, self.finish], repair=True
+        )
+        self.assertEqual(v["task"]["stage"], "Review", v["events"][-1])
+        self.assertEqual(v["task"]["turn"], 6)
+        self.assertIn("Read the changed lines", self.prompts[3])
+        self.assertIn("Invalid or deeply nested JSON", self.prompts[3])
+        self.assertEqual(v["files"]["settings.json"], '{"bottom":24}\n')
+        self.assertTrue(v["review"]["passed"])
+
+    def test_read_only_reference_and_second_unseen_file_are_never_writable(self):
+        for other in [
+            {"path": "lib/hint.ts", "line": 1, "before": "24", "after": "48"},
+            {"path": "settings.json", "line": 1, "before": "12", "after": "48"},
+        ]:
+            v = self.execute(
+                [
+                    self.read,
+                    {"action": "read", "path": "lib/hint.ts"},
+                    {"action": "patch", "edits": [self.edit, other]},
+                    self.finish,
+                ],
+                repo=True,
+                repair=True,
+            )
+            self.assertEqual(v["task"]["stage"], "Blocked")
+            self.assertEqual(v["files"], self.files)
+            self.assertFalse(any(e["kind"] == "repair" for e in v["events"]))
+
+    def test_profile_rotation_and_growth_cannot_silently_widen_access(self):
+        size = sum(len(k) + len(v.encode()) for k, v in self.files.items())
+        self.files["src/ui.ts"] += "x" * (128 * 1024 - size)
+        task = host.change(host.cli(["add", "Columns", "Bound the edit"]))
+        rejected = self.execute(
+            [self.read, {"action": "replace", **self.edit, "after": "123"}, self.finish]
+        )
+        self.assertEqual(rejected["task"]["stage"], "Blocked")
+        self.assertEqual(rejected["files"], self.files)
+        self.bundle["profile"] = "files"
+        self.bundle["files"] = {k: "small" for k in self.files}
+        with (
+            patch.object(host.threading, "Thread") as thread,
+            self.assertRaises(ValueError),
+        ):
+            host.change(host.cli(["start", str(task["id"]), "0", "--confirm-cloud"]))
+        thread.assert_not_called()

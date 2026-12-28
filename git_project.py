@@ -54,6 +54,12 @@ SCOPES = {
         "Release build, search results and line reads",
         lambda tree: blood.navigation_tests(tree),
     ),
+    "context": CodeScope(
+        "Worker prompts",
+        ("context.blood", "contracts.blood"),
+        "Release build and prompt checks for both provider formats",
+        lambda tree: blood.context_tests(tree),
+    ),
 }
 
 
@@ -70,7 +76,13 @@ EXTERNAL = {
 
 
 def selected(scope):
-    return isinstance(scope, str) and bool(re.fullmatch("files-[0-9a-f]{16}", scope))
+    return isinstance(scope, str) and bool(
+        re.fullmatch("(files|ranges)-[0-9a-f]{16}", scope)
+    )
+
+
+def ranged(scope):
+    return scope == "context" or (selected(scope) and scope.startswith("ranges-"))
 
 
 def external(scope):
@@ -79,7 +91,10 @@ def external(scope):
 
 def selection(scope, files):
     # Bind the allowlist to the saved task, even after bundle replacement.
-    if project_bundle.files_scope(files) != scope:
+    expected = (
+        project_bundle.ranges_scope if ranged(scope) else project_bundle.files_scope
+    )
+    if expected(files) != scope:
         raise ValueError("Selected paths differ from the saved project scope.")
     return project_bundle.file_paths(files)
 
@@ -116,7 +131,7 @@ def file_checks(tree, paths):
 def selected_scope(scope, files):
     paths = selection(scope, files)
     return CodeScope(
-        "Selected files",
+        "Selected ranges" if ranged(scope) else "Selected files",
         paths,
         "Text checks and JSON/TOML syntax only",
         lambda tree: file_checks(tree, paths),

@@ -305,16 +305,20 @@ def repository_candidate(project, revision, scope, targets):
 
 def describe_scope(project, revision, key, scope, targets):
     info = scope.describe(key)
-    if fits_repository(targets):
+    if fits_repository(targets, key):
         version, extra = repository_candidate(project, revision, key, targets)
         if version:
             info["repository"] = repository_info(version, extra)
     return info
 
 
-def fits_repository(files):
+def fits_repository(files, scope):
     size = sum(len(path.encode()) + len(body.encode()) for path, body in files.items())
-    return size <= project_bundle.MAX_WITH_REFERENCES
+    return size <= (
+        project_bundle.MAX_RANGES
+        if git_project.ranged(scope)
+        else project_bundle.MAX_WITH_REFERENCES
+    )
 
 
 def saved_repository(c, task):
@@ -349,13 +353,17 @@ def available_scopes():
 
 
 def bundle_key(bundle):
+    if bundle["profile"] == "ranges":
+        return project_bundle.ranges_scope(bundle["files"])
     if bundle["profile"] == "files":
         return project_bundle.files_scope(bundle["files"])
     return bundle["profile"]
 
 
 def available(bundle):
-    return bundle["profile"] == "files" or bool(os.environ.get("RELAY_BUILD_TOOLS"))
+    return bundle["profile"] in project_bundle.SELECTED_PROFILES or bool(
+        os.environ.get("RELAY_BUILD_TOOLS")
+    )
 
 
 def registered_projects():
@@ -392,7 +400,9 @@ def registered_projects():
 
 def valid_edit(project, files, scope=""):
     limit = project_bundle.MAX_SOURCE
-    if git_project.selected(scope):
+    if git_project.ranged(scope):
+        limit = project_bundle.MAX_RANGES - sum(map(len, files))
+    elif git_project.selected(scope):
         limit -= sum(map(len, files))
     return (
         set(files) == set(git_project.writable(project, scope, files))
@@ -475,9 +485,9 @@ def new(
     if parent:
         repository = source.get("repository", "")
     if repository:
-        if not scope or not tracked or not fits_repository(files):
+        if not scope or not tracked or not fits_repository(files, scope):
             raise ValueError(
-                "Repository access requires a code scope under 11,000 bytes."
+                "Repository access requires a registered scope within its byte limit."
             )
         if parent:
             saved_repository(c, source)
@@ -1004,11 +1014,12 @@ def packet(c, t):
     pinned = t["project"] == "Relay"
     source = {}
     if git_project.is_pinned(t):
-        if (t.get("repository") and not fits_repository(files)) or not valid_edit(
-            t["project"], files, t.get("scope", "")
-        ):
+        if (
+            t.get("repository") and not fits_repository(files, t["scope"])
+        ) or not valid_edit(t["project"], files, t.get("scope", "")):
             raise ValueError("Saved task files no longer match the project.")
-        source["snapshots"] = snapshots(t, files, set(files))
+        if not git_project.ranged(t.get("scope")):
+            source["snapshots"] = snapshots(t, files, set(files))
         if git_project.is_code(t):
             source["references"] = [row["text"] for row in reviews.attached(c, t["id"])]
             saved = reviews.handoff(c, t["id"])
@@ -1052,10 +1063,13 @@ def investigation(c, tid):
     return json.loads(data[0]) if data else None
 
 
-def tool_inputs(c, t, files, opened):
+def tool_inputs(c, t, files, opened, visible=None):
     # Only local tool execution gets the additional files. The model request
     # always uses packet(), which includes only editable snapshots and events.
     result = snapshots(t, files, opened)
+    if visible:
+        for row in result:
+            row["visible"] = sorted(visible.get(row["path"], ()))
     for name, text in saved_repository(c, t).items():
         if name in files:
             raise ValueError("Editable and read-only paths must be distinct.")
@@ -1100,12 +1114,19 @@ def inspect_task(args):
         "query": value,
         "path": "" if action == "search" else value,
     }
-    if len(args) > 3 and t.get("repository") and action in ("files", "search"):
+    paged = t.get("repository") or git_project.ranged(t.get("scope"))
+    if len(args) > 3 and paged and action in ("files", "search"):
         if len(args) != 4 or not re.fullmatch("[0-9]{1,7}", args[3]):
             raise ValueError("Use a nonnegative result offset.")
         request["offset"] = int(args[3])
     if request["action"] not in ("list", "read", "search"):
         raise ValueError("Unknown tool.")
+    if action == "read" and len(args) > 3:
+        if not paged:
+            raise ValueError("End lines require targeted edits or repository access.")
+        if len(args) != 4 or not re.fullmatch("[1-9][0-9]{0,6}", args[3]):
+            raise ValueError("Use a positive final line.")
+        request["end"] = int(args[3])
     decision = engine(
         op="answer",
         task={**t, "stage": "Working", "turn": 1, "edit": False},
@@ -1118,7 +1139,7 @@ def inspect_task(args):
     return decision["result"]
 
 
-def update_files(c, tid, files, opened, changes):
+def update_files(c, tid, files, opened, changes, *, ranged=False):
     diffs = []
     next_files = files.copy()
     for change in changes:
@@ -1126,6 +1147,11 @@ def update_files(c, tid, files, opened, changes):
         if name not in opened or name not in files or files[name] != next_files[name]:
             raise ValueError("Invalid edit target.")
         next_files[name] = change["text"]
+        if ranged:
+            # A normal diff would reveal adjacent lines the worker never requested.
+            # The review still gets an exact Git diff after independent checks.
+            diffs.append(f"Updated {name}. Read it again before another edit.")
+            continue
         diffs.extend(
             difflib.unified_diff(
                 files[name].splitlines(),
@@ -1142,6 +1168,9 @@ def update_files(c, tid, files, opened, changes):
 def work(tid, run_id, opened=None):
     if opened is None:
         opened = set()
+    # Grants exist only for this run and this version of each file. Never
+    # reconstruct them from a provider reply, a task log or a parent task.
+    visible = {}
     try:
         while True:
             with transaction() as c:
@@ -1149,7 +1178,8 @@ def work(tid, run_id, opened=None):
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 files, params = packet(c, t)
-                if git_project.is_pinned(t):
+                ranged = git_project.ranged(t.get("scope"))
+                if git_project.is_pinned(t) and not ranged:
                     opened.update(files)
                 request = engine(op="request", **params)
             raw = completion(t["worker"], request)
@@ -1174,7 +1204,7 @@ def work(tid, run_id, opened=None):
                     t,
                     "answer",
                     text=raw,
-                    snapshots=tool_inputs(c, t, files, opened),
+                    snapshots=tool_inputs(c, t, files, opened, visible),
                 )
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "retry":
@@ -1219,6 +1249,10 @@ def work(tid, run_id, opened=None):
                     result = commit_summary(t)
                 elif effect == "inspect":
                     opened.update(d["opened"])
+                    if ranged and d["visible"]:
+                        name = step["path"]
+                        visible.setdefault(name, set()).update(d["visible"])
+                        opened.add(name)
                     result = d["result"]
                 elif effect == "read":
                     opened.add(step["path"])
@@ -1233,7 +1267,11 @@ def work(tid, run_id, opened=None):
                         **files,
                         **{row["path"]: row["text"] for row in changes},
                     }
-                    if t.get("repository") and not fits_repository(candidate):
+                    if (
+                        not ranged
+                        and t.get("repository")
+                        and not fits_repository(candidate, t["scope"])
+                    ):
                         apply(
                             c,
                             t,
@@ -1250,10 +1288,16 @@ def work(tid, run_id, opened=None):
                             c,
                             t,
                             "failed",
-                            text="Use LF text and keep the editable files within 13,000 bytes combined.",
+                            text="Use LF text and keep editable files and paths within 128 KiB."
+                            if ranged
+                            else "Use LF text and keep the editable files within 13,000 bytes combined.",
                         )
                         return
-                    result = update_files(c, tid, files, opened, changes)
+                    result = update_files(c, tid, files, opened, changes, ranged=ranged)
+                    if ranged:
+                        for row in changes:
+                            visible.pop(row["path"], None)
+                            opened.discard(row["path"])
                 else:
                     return
                 apply(c, t, "observed", text=result)

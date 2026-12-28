@@ -290,3 +290,50 @@ test "repository evidence fits next to full files, plan, two prior reviews and o
     assert p.contains("NEEDLE") && p.contains("KEEP")
     assert p.contains("search") && p.contains("offset")
 }
+
+test "line anchors disambiguate duplicates and require every visible line" {
+    let job=Task{stage:"Working",edit:true,scope:"context",turn:2}
+    let file=Snapshot{path:"a",text:"🍎 apple\n\n🍎 apple\npear\npear",opened:true,visible:[3,4]}
+    let step=Step{path:"a",action:"replace",line:3,before:"apple\npear",after:"cherry"}
+    let ok=tool(job,step,[file.clone()])
+    assert ok.result=="🍎 apple\n\n🍎 cherry\npear"
+    assert tool(job,Step{before:"pear\n",line:4,..step.clone()},[file.clone()]).result=="🍎 apple\n\n🍎 apple\ncherrypear"
+    assert tool(job,step,[Snapshot{visible:[3],..file.clone()}]).task.stage=="Blocked"
+    assert tool(job,Step{line:1,before:"apple",..step.clone()},[file.clone()]).task.stage=="Blocked"
+    assert tool(job,Step{before:"p",..step.clone()},[file.clone()]).task.stage=="Blocked"
+    assert tool(job,Step{line:5,before:"pear\n",..step.clone()},[Snapshot{visible:[5],..file.clone()}]).task.stage=="Blocked"
+    let patch=answer(job,r#"{"action":"patch","edits":[{"path":"a","line":4,"before":"pear","after":"berry"},{"path":"a","line":3,"before":"apple","after":"pear"}]}"#,[file])
+    assert patch.changes[0].text=="🍎 apple\n\n🍎 pear\nberry\npear"
+}
+
+test "only complete editable rows returned by read count toward a range patch" {
+    let job=Task{stage:"Working",scope:"ranges-0000000000000000",edit:true}
+    let row=""
+    for i in 0..400 {row.push("🟪")}
+    let files:Vec<Snapshot>=[Snapshot{path:"a",text:"$row!\n$row\n$row\nlast"},Snapshot{path:"b",text:"hidden",writable:false}]
+    let page=answer(job,r#"{"action":"read","path":"a"}"#,files)
+    assert page.visible.len()==1 && page.visible[0]==2
+    assert page.result.contains("too long") && page.result.contains("Continue at line 3")
+    assert page.result.len()<2100
+    assert answer(job,r#"{"action":"read","path":"b"}"#,files).visible.is_empty()
+    assert answer(job,r#"{"action":"search","query":"last"}"#,files).visible.is_empty()
+    assert answer(job,r#"{"action":"read","path":"a:3","end":2}"#,files).task.stage=="Blocked"
+    let range=answer(job,r#"{"action":"read","path":"a:3","end":3}"#,files)
+    assert range.visible[0]==3 && !range.result.contains("last")
+    assert answer(job,r#"{"action":"read","path":"a","line":3,"end":3}"#,files).result==range.result
+    assert answer(job,r#"{"action":"read","path":"a:2","line":3}"#,files).task.stage=="Blocked"
+}
+
+test "range prompt preserves the complete recent read within a bounded history" {
+    let row=""
+    for i in 0..490 {row.push("🟪")}
+    let events=Vec.new<Event>()
+    for i in 0..12 {events.push(Event{kind:"evidence",text:"$row-$i"})}
+    events.push(Event{kind:"guide",text:"Use the latest direction"})
+    let input=Input{task:Task{scope:"context",title:"Review"},files:["context.blood","contracts.blood"],
+        snapshots:[Snapshot{path:"context.blood",text:"UNREAD SOURCE"}], events}
+    let prompt=context(input)
+    assert prompt.len()<=20000 && prompt.contains("$row-11")
+    assert prompt.contains("Use the latest direction") && prompt.contains("contracts.blood")
+    assert !prompt.contains("UNREAD SOURCE")
+}

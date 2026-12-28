@@ -322,7 +322,9 @@ class SourceTask(unittest.TestCase):
 
     def test_scope_registration_and_disclosure(self):
         cfg = host.read("/api/settings")
-        self.assertEqual([s["id"] for s in cfg["scopes"]], ["markdown", "navigation"])
+        self.assertEqual(
+            [s["id"] for s in cfg["scopes"]], ["markdown", "navigation", "context"]
+        )
         card = self.navigation()
         self.assertEqual(card["scope"], "navigation")
         info = host.read(f"/api/task/{card['id']}")
@@ -506,7 +508,8 @@ class SourceTask(unittest.TestCase):
             if row["path"] in ["tools.blood", "navigation.blood"]:
                 row["text"] = "🌐" * 1700
         self.assertEqual(
-            [s["id"] for s in host.read("/api/settings")["scopes"]], ["markdown"]
+            [s["id"] for s in host.read("/api/settings")["scopes"]],
+            ["markdown", "context"],
         )
         with self.assertRaises(ValueError):
             self.navigation()

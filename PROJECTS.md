@@ -74,9 +74,9 @@ Each change requires the skill's current numeric `id` and `rev`. Read the new re
 
 ## Review a patch
 
-A worker can submit up to four replacements in one patch. Each must match exactly once in the text as it stood before the patch. Multiple replacements in one file can appear in any order if they do not overlap. Relay applies the whole patch or skips it, preserving earlier edits.
+A worker can submit up to four replacements in one patch. Each must match exactly once in the original file or, for targeted edits, within the specified lines. Multiple replacements in one file can appear in any order if they do not overlap. Relay applies the whole patch or skips it, preserving earlier edits.
 
-In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two of the six calls left to edit and finish. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
+In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two of the six calls left to edit and finish. Repairing a failed check after a targeted edit also needs a call to reread the changed lines. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
 
 ## Register a project
 
@@ -98,11 +98,26 @@ RELAY_PROJECTS_DIR="$bundles" python3 host.py
 
 The worker receives the selected files and task context. The host checks for merge conflict markers and parses JSON and TOML files. These are static checks only. Run the project's build and tests independently before integrating a patch. The server never loads build instructions from a bundle.
 
+### Targeted edits in larger files
+
+Choose `ranges` for one to eight editable files totaling up to 128 KiB, including paths. The same file filters and static checks apply. Preview the selection before installing it as above.
+
+```sh
+python3 project_bundle.py --repo "$repo" --revision "$revision" \
+  --project "Example" --profile ranges --file src/options.ts --file README.md --dry-run
+```
+
+The worker starts with filenames and task context. Ask it to search for a symbol, read its definition and update the relevant lines together. To inspect lines 32 through 40 yourself, run `./relay read ID src/options.ts:32 40`. Both endpoints are inclusive. A long result may need another page.
+
+Only a worker read in the current run makes a line editable. Search hits, previous runs and shortened lines do not count. Lines over 1,600 UTF-8 bytes cannot be edited. Each replacement names its first line and must match the exact text across complete lines the worker has read. A change clears read access for further edits to that file until the worker reads it again. All six calls share the same budget for navigation, edits and finishing. Review the Git diff before integrating.
+
+**Relay code → Worker prompts** uses the same line rules with isolated build and provider checks. Select it with `--scope context`.
+
 ### Read beyond the edit scope
 
-In **New task**, expand the read-only file list and check **Allow read-only repository access** if the selected provider may receive excerpts from any listed file. This starts unchecked. Review the list again at **Start worker**. Relay keeps the snapshot on the board host. The provider receives editable files, task context and requested results, including paths and line numbers. Activity retains results. Follow-ups inherit the same snapshot. Start a new task to use a different revision or remove access.
+In **New task**, expand the read-only file list and check **Allow read-only repository access** if the selected provider may receive excerpts from any listed file. This starts unchecked. Review the list again at **Start worker**. Relay keeps the snapshot on the board host. The provider receives task context and requested results, including paths and line numbers. Whole-file scopes also send the editable files. Activity retains results. Follow-ups inherit the same snapshot. Start a new task to use a different revision or remove access.
 
-**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` profile with `--reference`. These paths stay outside the editable checkout and static checks. Review their contents before registering them.
+**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` or `ranges` profile with `--reference`. These paths stay outside the editable checkout and static checks. Review their contents before registering them.
 
 ```sh
 python3 project_bundle.py --repo "$repo" --revision "$revision" \
@@ -120,7 +135,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
 
 For a local model omit `--confirm-cloud`. CLI starts are read-only. For a second page append the suggested numeric offset to `search ID TEXT` or `files ID DIR` (use `.` for the root). Reads use one-based lines. Long lines are shortened. Literal search shows text around the match.
 
-External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. When references are registered, initial edit targets including paths must fit 11,000 UTF-8 bytes. Tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. All six calls, including navigation, count toward the usual limit.
+External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. For the `files` profile with references, initial edit targets including paths must fit 11,000 UTF-8 bytes. Whole-file tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. All six calls, including navigation, count toward the usual limit.
 
 For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 2 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
 

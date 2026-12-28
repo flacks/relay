@@ -478,16 +478,17 @@ def navigation_cases():
     )
 
 
-def valid_navigation_reply(raw, expected):
-    def unique(pairs):
-        data = dict(pairs)
-        if len(data) != len(pairs):
-            raise ValueError
-        return data
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
 
+
+def valid_navigation_reply(raw, expected):
     action, path, match = expected
     try:
-        reply = json.loads(raw, object_pairs_hook=unique)
+        reply = json.loads(raw, object_pairs_hook=_unique)
         if (
             not isinstance(reply, dict)
             or reply["error"] != ""
@@ -522,6 +523,97 @@ def navigation_tests(worktree):
     return run_engine_cases(
         worktree, ("engine",), navigation_cases(), valid_navigation_reply
     )
+
+
+def context_cases():
+    # Real request shapes, synthetic content only. A snapshot is available to
+    # local tools but its text must never be copied into the range prompt.
+    for name, worker, scope, files, kind, result in [
+        (
+            "Selected evidence",
+            "openai",
+            "ranges-0123456789abcdef",
+            ["src/grid.ts"],
+            "evidence",
+            "Reading row 17",
+        ),
+        (
+            "Repair direction",
+            "strata",
+            "context",
+            ["context.blood", "contracts.blood"],
+            "repair",
+            "Syntax check failed",
+        ),
+    ]:
+        request = {
+            "op": "request",
+            "task": {
+                "project": "Relay code" if scope == "context" else "Sample",
+                "scope": scope,
+                "edit": True,
+                "worker": worker,
+                "model": "fixture",
+                "effort": "medium",
+                "title": "Fix row sizing",
+                "turn": 3,
+            },
+            "files": files,
+            "snapshots": [
+                {"path": files[0], "text": "UNREQUESTED body"},
+                {"path": "other.ts", "text": "UNREQUESTED sibling", "writable": False},
+            ],
+            "events": [
+                {"kind": "guide", "text": "UNREQUESTED previous direction"},
+                {"kind": "guide", "text": "Preserve units"},
+                {"kind": kind, "text": result},
+            ],
+        }
+        required = (*files, '"read"', "Preserve units", result)
+        yield (
+            name,
+            request,
+            (worker, required),
+            "Keep requested evidence and direction without copying file bodies",
+        )
+
+
+def valid_context_reply(raw, expected):
+    worker, required = expected
+    try:
+        reply = json.loads(raw, object_pairs_hook=_unique)
+        if not isinstance(reply, dict) or reply.pop("model") != "fixture":
+            return False
+        if worker == "openai":
+            prompt = reply.pop("input")
+            limit = reply.pop("max_output_tokens")
+            if reply.pop("store") is not False or reply != {
+                "effort": "medium",
+                "speed": "standard",
+            }:
+                return False
+        else:
+            messages = reply.pop("messages")
+            limit = reply.pop("max_tokens")
+            if reply.pop("stream") is not False or reply:
+                return False
+            prompt = messages[0]["content"]
+            if messages != [{"role": "user", "content": prompt}]:
+                return False
+        return (
+            type(limit) is int
+            and limit == 1800
+            and isinstance(prompt, str)
+            and len(prompt.encode()) <= 20_000
+            and "UNREQUESTED" not in prompt
+            and all(text in prompt for text in required)
+        )
+    except (KeyError, IndexError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def context_tests(worktree):
+    return run_engine_cases(worktree, ("engine",), context_cases(), valid_context_reply)
 
 
 def run_engine_cases(worktree, args, cases, validate):

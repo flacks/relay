@@ -8,6 +8,7 @@ struct Snapshot {
     text: str = ""
     opened: bool = false
     writable: bool = true
+    visible: Vec<u64> = []
 }
 
 fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
@@ -18,7 +19,7 @@ fn tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
                 result: "${step.path}\n${clip(file.text,2400)}" }
         }
         if step.action=="replace" {
-            let edit=Edit{path:step.path.clone(),before:step.before.clone(),after:step.after.clone()}
+            let edit=Edit{path:step.path.clone(),line:step.line,before:step.before.clone(),after:step.after.clone()}
             let decision=patch(job,Step{edits:[edit]},files)
             if decision.effect!="patch" {return decision}
             return Decision{task:decision.task,kind:"edit",text:step.path.clone(),effect:"replace",

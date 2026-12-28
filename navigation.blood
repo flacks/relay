@@ -3,6 +3,7 @@ namespace relay
 @derive(std.Json)
 struct Edit {
     path: str = ""
+    line: u64 = 0
     before: str = ""
     after: str = ""
 }
@@ -101,7 +102,10 @@ fn patch(job:Task, step:Step, files:Vec<Snapshot>) -> Decision {
             let edit=step.edits[i]
             if edit.path!=file.path {continue}
             let label="${file.path}, change ${i+1}"
-            let at=file.text.find(edit.before) catch {
+            let window=edit_window(job,file,edit)
+            if !window.valid {return block(job,"Read every changed line first and specify its starting line.")}
+            let body=file.text[window.start..window.end].clone()
+            let at=body.find(edit.before) catch {
                 NotFound {} => {
                     issue.push("$label: text not found. ")
                     continue
@@ -109,12 +113,12 @@ fn patch(job:Task, step:Step, files:Vec<Snapshot>) -> Decision {
             }
             // Advance one character, not one match. "aa" occurs twice in "aaa".
             let next=at+1
-            while !file.text.is_char_boundary(next) {next+=1}
-            if file.text[next..file.text.len()].contains(edit.before) {
+            while !body.is_char_boundary(next) {next+=1}
+            if body[next..body.len()].contains(edit.before) {
                 issue.push("$label: ambiguous text. ")
                 continue
             }
-            ranges.push(Hunk{start:at,end:at+edit.before.len(),after:edit.after.clone()})
+            ranges.push(Hunk{start:window.start+at,end:window.start+at+edit.before.len(),after:edit.after.clone()})
         }
         ranges.sort_by { a, b => a.start.cmp(b.start) }
         let text=""
@@ -126,7 +130,7 @@ fn patch(job:Task, step:Step, files:Vec<Snapshot>) -> Decision {
             cursor=hunk.end
         }
         text.push(file.text[cursor..file.text.len()])
-        if text.len()>32000 {return block(job,"This lab limits each file to 32 KB.")}
+        if !ranged(job) && text.len()>32000 {return block(job,"This lab limits each file to 32 KB.")}
         if text==file.text {unchanged=file.path.clone()}
         changes.push(Snapshot{path:file.path.clone(),text})
     }

@@ -103,7 +103,7 @@ python3 browser_test.py
 
 Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the six-call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
 
-A source bundle enables **Relay docs** for the two README files. With the build manifest, **Relay code** lets you choose an edit scope before starting. **Markdown checker** opens `docs.blood` and checks link handling. **Task search and reading** opens `navigation.blood` and `tools.blood` and checks search results and file reads. By default the worker receives those files and task context. On new tasks, **Allow read-only repository access** also lets the worker request excerpts from the rest of the source bundle. The host compiles the pinned package and tests it in isolation.
+A source bundle enables **Relay docs** for both READMEs. With the build manifest, **Relay code** offers three scopes. **Markdown checker** checks links in `docs.blood`. **Task search and reading** tests `navigation.blood` and `tools.blood`. **Worker prompts** reads and edits selected lines in `context.blood` and `contracts.blood` and checks provider requests. The host builds and tests the pinned package in isolation. Enable **Allow read-only repository access** to let the worker request excerpts from the remaining source files.
 
 See `PROJECTS.md` for registration, plans and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 

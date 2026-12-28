@@ -10,9 +10,11 @@ import tempfile
 from pathlib import Path
 
 PROFILES = {"subq-routing": ("policy/package.blood", "policy/routing.blood")}
-PROFILE_NAMES = (*PROFILES, "files")
+SELECTED_PROFILES = ("files", "ranges")
+PROFILE_NAMES = (*PROFILES, *SELECTED_PROFILES)
 MAX_SOURCE = 13_000
 MAX_WITH_REFERENCES = 11_000
+MAX_RANGES = 128 * 1024
 MAX_REFERENCES = 512 * 1024
 MAX_JSON = 32 * 1024
 MAX_EXTENDED_JSON = 768 * 1024
@@ -65,10 +67,18 @@ def _selection(files, limit, flag, existing=()):
     return tuple(sorted(paths))
 
 
-def files_scope(files):
+def _selection_id(files):
     """Bind confirmations to the selected paths, independently of the source pin."""
     names = "\0".join(file_paths(files))
-    return "files-" + hashlib.sha256(names.encode()).hexdigest()[:16]
+    return hashlib.sha256(names.encode()).hexdigest()[:16]
+
+
+def files_scope(files):
+    return "files-" + _selection_id(files)
+
+
+def ranges_scope(files):
+    return "ranges-" + _selection_id(files)
 
 
 def _paths(project, revision, profile, selected=()):
@@ -84,23 +94,26 @@ def _paths(project, revision, profile, selected=()):
         raise ValueError(
             "Expected a simple project name, full commit ID and registered profile."
         )
-    if profile == "files":
+    if profile in SELECTED_PROFILES:
         return file_paths(selected)
     if selected:
-        raise ValueError("Only the files profile accepts --file.")
+        raise ValueError("Only the files and ranges profiles accept --file.")
     return PROFILES[profile]
 
 
 def _reference_paths(profile, paths, references):
-    if profile != "files":
-        raise ValueError("Only the files profile accepts --reference.")
+    if profile not in SELECTED_PROFILES:
+        raise ValueError("Only the files and ranges profiles accept --reference.")
     return _selection(references, 96, "--reference", paths)
 
 
 def _body_limit(profile, paths, refs):
-    if profile != "files":
+    if profile not in SELECTED_PROFILES:
         return MAX_SOURCE
-    return (MAX_WITH_REFERENCES if refs else MAX_SOURCE) - sum(map(len, paths))
+    limit = MAX_WITH_REFERENCES if refs else MAX_SOURCE
+    if profile == "ranges":
+        limit = MAX_RANGES
+    return limit - sum(map(len, paths))
 
 
 def _validate(data, size=None):
@@ -114,7 +127,10 @@ def _validate(data, size=None):
     files = data["files"]
     profile = data["profile"]
     paths = _paths(
-        data["project"], data["revision"], profile, files if profile == "files" else ()
+        data["project"],
+        data["revision"],
+        profile,
+        files if profile in SELECTED_PROFILES else (),
     )
     if set(files) != set(paths):
         raise ValueError("Project files differ from the profile.")
@@ -132,7 +148,7 @@ def _validate(data, size=None):
         raise ValueError("Reference files exceed 512 KiB.")
     if size is None:
         size = len(json.dumps(data, ensure_ascii=False).encode())
-    if size > (MAX_EXTENDED_JSON if refs else MAX_JSON):
+    if size > (MAX_EXTENDED_JSON if refs or profile == "ranges" else MAX_JSON):
         raise ValueError("Project bundle JSON exceeds the size limit.")
     return data
 
@@ -227,14 +243,14 @@ def main():
         action="append",
         default=[],
         metavar="PATH",
-        help="For the files profile, select 1–8 exact paths. Repeat for each file.",
+        help="For the files and ranges profiles, select 1–8 exact paths. Repeat for each file.",
     )
     parser.add_argument(
         "--reference",
         action="append",
         default=[],
         metavar="PATH",
-        help="For the files profile, add up to 96 read-only paths. Repeat for each file.",
+        help="For the files and ranges profiles, add up to 96 read-only paths. Repeat for each file.",
     )
     parser.add_argument("--revision", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)

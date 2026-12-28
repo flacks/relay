@@ -172,8 +172,11 @@ class ProjectBundle(unittest.TestCase):
         paths = tuple(selection)
         scope = bundle.files_scope(selection)
         self.assertEqual(bundle.file_paths(reversed(paths)), paths)
-        self.assertRegex(scope, r"^files-[0-9a-f]{16}$")
+        self.assertEqual(scope, "files-4ddc7a24ddbb2ed1")
         self.assertEqual(scope, bundle.files_scope(reversed(paths)))
+        self.assertEqual(
+            bundle.ranges_scope(reversed(paths)), "ranges-4ddc7a24ddbb2ed1"
+        )
         self.assertNotEqual(scope, bundle.files_scope(paths[:1]))
         self.assertEqual(len(bundle.file_paths([f"x{i}.nix" for i in range(8)])), 8)
         for names in (
@@ -234,6 +237,35 @@ class ProjectBundle(unittest.TestCase):
         with self.assertRaises(ValueError):
             bundle.load(self.path)
 
+    def test_ranges_edit_budget_counts_paths_and_utf8_but_excludes_references(self):
+        repo = self.repo()
+        path = "policy/routing.blood"
+        guide = "guide.md"
+        room = 128 * 1024 - len(path) - len(guide) - len("one")
+        body = "é" * (room // 2) + "x" * (room % 2)
+        (repo / path).write_text(body)
+        (repo / guide).write_text("one")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "Large file")
+        rev = git(repo, "rev-parse", "HEAD").strip()
+        (repo / path).write_text(body + "!")
+        for refs in [[], ["policy/package.blood"]]:
+            data = bundle.export(repo, rev, PROJECT, "ranges", [path, guide], refs)
+            self.assertEqual(data["files"], {path: body, guide: "one"})
+            self.assertEqual(list(data.get("references", {})), refs)
+            self.path.write_text(json.dumps(data, ensure_ascii=False))
+            self.assertEqual(bundle.load(self.path), data)
+            data["files"][path] += "!"
+            self.path.write_text(json.dumps(data, ensure_ascii=False))
+            with self.assertRaises(ValueError):
+                bundle.load(self.path)
+            with self.assertRaises(ValueError):
+                bundle.export(repo, rev, PROJECT, "files", [path, guide], refs)
+        git(repo, "commit", "-qam", "One byte too many")
+        rev = git(repo, "rev-parse", "HEAD").strip()
+        with self.assertRaises(ValueError):
+            bundle.export(repo, rev, PROJECT, "ranges", [path, guide])
+
     def test_named_export_uses_only_selected_blobs(self):
         repo = self.repo()
         selected = "policy/routing.blood"
@@ -288,6 +320,14 @@ class ProjectBundle(unittest.TestCase):
                 ]
             ),
         ):
+            self.path.write_text(json.dumps(invalid, ensure_ascii=False))
+            with self.assertRaises(ValueError):
+                bundle.load(self.path)
+        ranges = {**data, "profile": "ranges"}
+        self.path.write_text(json.dumps(ranges, ensure_ascii=False))
+        self.assertEqual(bundle.load(self.path), ranges)
+        for bad in ({"app.js": ""}, {**refs, "src/0.js": "", "extra.md": ""}):
+            invalid = {**ranges, "references": bad}
             self.path.write_text(json.dumps(invalid, ensure_ascii=False))
             with self.assertRaises(ValueError):
                 bundle.load(self.path)
@@ -349,6 +389,9 @@ class ProjectBundle(unittest.TestCase):
             "--reference",
             "policy/routing.blood",
         ]
+        ranges = invoke(*flags, "--dry-run", profile="ranges")
+        self.assertEqual(ranges.returncode, 0, ranges.stderr)
+        self.assertIn("Read only: policy/routing.blood", ranges.stdout)
         for mode in [["--dry-run"], ["--output", self.root / "book"]]:
             trial = invoke(*flags, *mode, profile="files")
             self.assertEqual(trial.returncode, 0, trial.stderr)

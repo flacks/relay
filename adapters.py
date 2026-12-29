@@ -211,20 +211,87 @@ def send_matrix(path, alert):
         not in ("Review requested", "Testing requested", "Intervention required")
     ):
         return False
+    reply = _matrix_exchange(path, alert, 64)
+    return bool(re.fullmatch(rb'\{[ \t]*"OK"[ \t]*:[ \t]*true[ \t]*\}\n', reply))
+
+
+def _matrix_exchange(path, request, limit):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         deadline = time.monotonic() + 75
         conn.settimeout(75)
         conn.connect(path)
         conn.settimeout(max(0, deadline - time.monotonic()))
-        conn.sendall(json.dumps(alert).encode() + b"\n")
-        reply = b""
-        while len(reply) < 64 and not reply.endswith(b"\n"):
+        conn.sendall(json.dumps(request).encode() + b"\n")
+        reply = bytearray()
+        while len(reply) < limit and not reply.endswith(b"\n"):
             conn.settimeout(max(0, deadline - time.monotonic()))
-            chunk = conn.recv(64 - len(reply))
+            chunk = conn.recv(limit - len(reply))
             if not chunk:
-                return False
-            reply += chunk
-        return bool(re.fullmatch(rb'\{[ \t]*"OK"[ \t]*:[ \t]*true[ \t]*\}\n', reply))
+                break
+            reply.extend(chunk)
+        if not reply.endswith(b"\n") or reply.count(b"\n") != 1:
+            raise ValueError("Incomplete Matrix reply.")
+        return bytes(reply)
+
+
+def _matrix_json(raw):
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError()
+        return data
+
+    return json.loads(raw.decode(), object_pairs_hook=unique)
+
+
+def matrix_devices(path, action, body):
+    # The browser may authorize a version, never supply identities or keys.
+    data = _matrix_json(body)
+    version = re.compile("[a-f0-9]{64}")
+    if action == "devices" and data == {}:
+        request = {"Action": "devices"}
+    elif (
+        action == "approve"
+        and isinstance(data, dict)
+        and set(data) == {"version"}
+        and version.fullmatch(data["version"])
+    ):
+        request = {"Action": "approve", "Version": data["version"]}
+    else:
+        raise ValueError()
+
+    result = _matrix_json(_matrix_exchange(path, request, 128 * 1024))
+    if set(result) != {"OK", "Review"} or result["OK"] is not True:
+        raise ValueError()
+    review = result["Review"]
+    if (
+        set(review) != {"version", "devices"}
+        or not version.fullmatch(review["version"])
+        or (action == "approve" and review["version"] == data["version"])
+        or not isinstance(review["devices"], list)
+        or not 1 <= len(review["devices"]) <= 256
+    ):
+        raise ValueError()
+    seen = set()
+    for device in review["devices"]:
+        if (
+            set(device) != {"id", "name", "key", "state", "optional", "ready"}
+            or not isinstance(device["id"], str)
+            or not 1 <= len(device["id"]) <= 255
+            or not device["id"].isprintable()
+            or device["id"] in seen
+            or not isinstance(device["name"], str)
+            or len(device["name"]) > 512
+            or not device["name"].isprintable()
+            or not re.fullmatch("[A-Za-z0-9+/]{43}", device["key"])
+            or device["state"] not in ("approved", "new", "changed", "removed")
+            or (action == "approve" and device["state"] != "approved")
+            or type(device["optional"]) is not bool
+            or type(device["ready"]) is not bool
+        ):
+            raise ValueError()
+        seen.add(device["id"])
+    return review
 
 
 def memory_preview(project, skill, key):

@@ -2440,3 +2440,71 @@ article h2 {
 .feedback-item:hover span:last-child {
   text-decoration: underline;
 }
+
+#matrix-devices[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(94vw, 490px);
+  max-height: calc(100dvh - 32px);
+  padding: clamp(16px, 4vw, 24px);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#matrix-devices p {
+  margin: 10px 0 16px;
+}
+#matrix-devices .check,
+#matrix-devices button {
+  min-height: 42px;
+}
+#matrix-devices button:disabled {
+  cursor: not-allowed;
+  background: var(--control, #f1f2f3);
+  color: var(--soft);
+  border-color: var(--line);
+  opacity: 1;
+  box-shadow: none;
+}
+.device-list {
+  max-height: 47dvh;
+  flex-shrink: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.device-list section {
+  padding: 12px 4px;
+  border-top: 1px solid var(--line);
+}
+.device-list section > div {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.device-list strong {
+  font-size: 14px;
+}
+.device-list code {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-block: 4px;
+  font-size: 12px;
+}
+.device-list small {
+  color: var(--soft);
+}
+.device-list summary {
+  margin-top: 4px;
+  padding-block: 3px;
+}
+@media (max-height: 480px) {
+  #matrix-devices[open] {
+    display: block;
+  }
+  .device-list {
+    max-height: none;
+  }
+}

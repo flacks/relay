@@ -55,6 +55,8 @@ EDIT_ROUTES = {
 }
 PROJECT_BUNDLES = {}
 ALERTS = threading.Event()
+MATRIX_LOCK = threading.Lock()
+MATRIX_ROUTES = {"/api/matrix/devices": "devices", "/api/matrix/approve": "approve"}
 
 
 def load_projects(directory):
@@ -881,6 +883,26 @@ def matrix_projects():
     return [*git_project.PINNED, *PROJECT_BUNDLES]
 
 
+def matrix_request(path, body):
+    sender = os.getenv("RELAY_MATRIX_SOCKET")
+    if not sender or not MATRIX_LOCK.acquire(blocking=False):
+        raise ValueError("Matrix sender busy or unavailable. Try again shortly.")
+    try:
+        action = MATRIX_ROUTES[path]
+        review = adapters.matrix_devices(sender, action, body)
+        if action == "approve":
+            with transaction(True) as c:
+                c.execute("UPDATE matrix_outbox SET due=0 WHERE due IS NOT NULL")
+            ALERTS.set()
+        return review
+    except (KeyError, TypeError, ValueError, OSError, RecursionError, sqlite3.Error):
+        raise ValueError(
+            "Matrix devices changed or unavailable. Refresh the list."
+        ) from None
+    finally:
+        MATRIX_LOCK.release()
+
+
 def next_alert():
     """One sender, one durable ticket per opted-in preview. Return seconds to wait."""
     # A wake-up can arrive before apply commits. Wait for that transaction,
@@ -915,7 +937,9 @@ def deliver_alerts():
     while True:
         ALERTS.clear()
         try:
-            delay = next_alert()
+            # An old failed attempt must not overwrite an approval's immediate retry.
+            with MATRIX_LOCK:
+                delay = next_alert()
         except sqlite3.OperationalError:
             delay = 5
         ALERTS.wait(delay)
@@ -2267,6 +2291,7 @@ class Browser(BaseHTTPRequestHandler):
                 if (
                     (
                         path not in EDIT_ROUTES
+                        and path not in MATRIX_ROUTES
                         and path
                         not in (
                             "/api/action",
@@ -2288,6 +2313,11 @@ class Browser(BaseHTTPRequestHandler):
                     or self.headers.get_content_type() != "application/json"
                 ):
                     return self.send(400, b"{}")
+                if path in MATRIX_ROUTES:
+                    if self.headers.get_all("Origin") != [origin] or self.path != path:
+                        return self.send(403, b"{}")
+                    result = matrix_request(path, self.rfile.read(size))
+                    return self.send(200, dump(result).encode())
                 data = json.loads(self.rfile.read(size))
                 if path.startswith("/api/library/") or (
                     path == "/api/cli"

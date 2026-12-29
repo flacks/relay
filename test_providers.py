@@ -4,6 +4,7 @@ import gzip
 import io
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -16,6 +17,15 @@ from unittest.mock import Mock, patch
 import adapters
 import codex_rpc
 import host
+
+DEVICE = {
+    "id": "A1",
+    "name": "Example",
+    "key": "A" * 43,
+    "state": "approved",
+    "optional": False,
+    "ready": True,
+}
 
 
 class Providers(unittest.TestCase):
@@ -73,9 +83,139 @@ class Providers(unittest.TestCase):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}"
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        return lambda path, **headers: client.open(
-            urllib.request.Request(url + path, headers=headers), timeout=6
-        )
+
+        def request(path, data=None, **headers):
+            if data is not None:
+                headers = {
+                    "Origin": url,
+                    "Content-Type": "application/json",
+                    "X-Relay": "1",
+                    **headers,
+                }
+            return client.open(
+                urllib.request.Request(url + path, data=data, headers=headers),
+                timeout=6,
+            )
+
+        return request
+
+    def test_matrix_browser_review_and_approval_wake_pending_alerts_only(self):
+        request = self.http()
+        review = {"version": "a" * 64, "devices": [{**DEVICE, "state": "new"}]}
+        approved = {"version": "b" * 64, "devices": [DEVICE]}
+        path = str(host.DB.parent / "sender")
+        os.environ["RELAY_MATRIX_SOCKET"] = path
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(5)
+        with host.transaction(True) as c:
+            c.executemany(
+                "INSERT INTO previews(task,channel,data) VALUES(1,'Matrix',?)",
+                [("{}",), ("{}",)],
+            )
+            c.execute("INSERT INTO matrix_outbox VALUES(1,3,123),(2,1,NULL)")
+        wake = self.enterContext(patch.object(host.ALERTS, "set"))
+
+        def fetch(action, body, responses):
+            with request(
+                "/api/matrix/" + action, json.dumps(body).encode()
+            ) as response:
+                responses.append(
+                    (response.headers["Cache-Control"], json.load(response))
+                )
+
+        for action, body, wire, result in [
+            ("devices", {}, {"Action": "devices"}, review),
+            (
+                "approve",
+                {"version": review["version"]},
+                {"Action": "approve", "Version": review["version"]},
+                approved,
+            ),
+        ]:
+            responses = []
+            thread = threading.Thread(target=fetch, args=(action, body, responses))
+            thread.start()
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as stream:
+                conn.settimeout(5)
+                line = stream.readline(512)
+                self.assertTrue(line.endswith(b"\n"))
+                self.assertEqual(json.loads(line), wire)
+                self.assertTrue(host.MATRIX_LOCK.locked())
+                with host.transaction(True) as c:
+                    self.assertEqual(
+                        c.execute(
+                            "SELECT due FROM matrix_outbox WHERE preview=1"
+                        ).fetchone()[0],
+                        123,
+                    )
+                wake.assert_not_called()
+                conn.sendall(
+                    json.dumps({"OK": True, "Review": result}).encode() + b"\n"
+                )
+            thread.join(5)
+            self.assertEqual(responses, [("no-store", result)])
+        wake.assert_called_once_with()
+        with host.transaction() as c:
+            self.assertEqual(
+                [
+                    r[0]
+                    for r in c.execute("SELECT due FROM matrix_outbox ORDER BY preview")
+                ],
+                [0, None],
+            )
+        for endpoint in ["/api/settings", "/api/task/1"]:
+            self.assertNotIn(DEVICE["key"], str(host.read(endpoint)))
+
+    def test_matrix_rejects_stale_or_untrusted_requests(self):
+        request = self.http()
+        view, approve = "/api/matrix/devices", "/api/matrix/approve"
+        version = b'{"version":"' + b"a" * 64 + b'"}'
+        os.environ["RELAY_MATRIX_SOCKET"] = str(host.DB.parent / "sender")
+        wake = self.enterContext(patch.object(host.ALERTS, "set"))
+        exchange = self.enterContext(patch.object(adapters, "_matrix_exchange"))
+        for path, body, headers in [
+            (view, None, {}),
+            (approve, None, {}),
+            (view, b"{}", {"X-Relay": "0"}),
+            (approve, version, {"Origin": "null"}),
+            (view, b"[]", {}),
+            (view, version, {}),
+            (approve, b"{}", {}),
+            (approve, version.replace(b"a", b"A"), {}),
+            (approve, b'{"version":"bad",' + version[1:], {}),
+            (approve, b'{"extra":false,' + version[1:], {}),
+            ("/api/cli", b'["matrix","devices"]', {}),
+        ]:
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                request(path, body, **headers)
+            with err.exception as resp:
+                self.assertIn(resp.code, (400, 403, 409))
+        exchange.assert_not_called()
+
+        def response(devices, digest="b" * 64):
+            review = {"version": digest, "devices": devices}
+            return json.dumps({"OK": True, "Review": review}).encode() + b"\n"
+
+        for raw in [
+            b'{"OK":false}\n',
+            b'{"OK":true,"Review":{"secret":"private"}}\n',
+            response([DEVICE], "a" * 64),
+            response([DEVICE, DEVICE]),
+            response([{**DEVICE, "state": "changed"}]),
+            response([{**DEVICE, "secret": "private"}]),
+            response([{**DEVICE, "key": "private"}]),
+            response([{**DEVICE, "ready": 1}]),
+        ]:
+            exchange.return_value = raw
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                request(approve, version)
+            with err.exception as resp:
+                self.assertEqual(resp.code, 409)
+                self.assertNotIn(b"private", resp.read())
+        wake.assert_not_called()
 
     def test_private_projection_reader_does_not_fall_back_on_errors(self):
         get = self.http()

@@ -225,3 +225,13 @@ Each connection carries one newline-terminated JSON object like this one.
 ```
 
 The sender should restrict access to the board process, validate projects and reasons, verify the room and trusted devices, and encrypt only the project and reason. Keep account credentials separate from the board. Use the ID as a stable transaction identifier across retries. Reply with `{"OK":true}` and a newline only after the server accepts the event. Unconfirmed attempts retry with increasing delays up to 15 minutes, including after a restart.
+
+### Reviewing device changes
+
+With a paired sender, choose **Delivery → Matrix devices** on any task. Relay checks the list while it’s open. The sender can prune devices that Matrix confirms were removed, even when it checks before an alert. Offline devices remain trusted. New devices and changed keys need approval. Check new or changed devices against your Matrix client's session list and fingerprints. Device names are labels and can be changed. A device with an existing encrypted session may still have notifications muted.
+
+Approval replaces the sender's trusted set with the current devices you reviewed. If the list changes during review, reload it and check again. Leave changes pending if you don't recognize them. Resolve unfamiliar sessions in Matrix before confirming. The board retries waiting alerts after approval.
+
+The socket also accepts `{"Action":"devices"}` and `{"Action":"approve","Version":"…"}`. A successful reply adds a `Review` object to the acknowledgement. It contains a `version` (64 lowercase hexadecimal characters) and a `devices` array. Each device has an `id`, display `name`, public Ed25519 `key`, `state` (approved, new, changed or removed), and `ready` and `optional` flags. Never accept a replacement room or keys from the board. Fetch fresh state, compare the reviewed version and validate the account, room and membership on the sender before updating trust.
+
+Only grant the board to operators authorized to change the alert recipients. Keep it behind private access controls.

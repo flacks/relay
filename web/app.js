@@ -1235,7 +1235,126 @@ function deliveryPanel(t) {
     }[delivery] || ["", "Preview only"];
     return `<section class="event ${kind}"><strong>${label}</strong><div class="prose">${esc(alert.Project)} · ${esc(alert.Reason)}</div></section>`;
   });
-  return `<h3>Matrix alerts</h3><p>${policy}</p><h3>Recent activity</h3>${rows.join("") || "<p>No alerts or memory previews yet.</p>"}`;
+  const devices = cfg.matrixProjects?.length
+    ? btn("matrix", "Matrix devices")
+    : "";
+  return `<h3>Matrix alerts</h3><p>${policy}</p>${devices}<h3>Recent activity</h3>${rows.join("") || "<p>No alerts or memory previews yet.</p>"}`;
+}
+
+function deviceRow(d) {
+  const state = {
+    approved: "Approved",
+    new: "New",
+    changed: "Key changed",
+    removed: "Removed",
+  }[d.state];
+  const status =
+    d.state === "removed" ? "" : d.ready ? "Session ready" : "Awaiting session";
+  return `<section>
+    <div><strong><bdi>${esc(d.name || "Unnamed device")}</bdi></strong>
+      <span class="${d.state === "approved" ? "recurring" : "removed"}">${state}</span></div>
+    <code dir="ltr">${esc(d.id)}</code>
+    ${status ? `<small>${status}${d.optional ? " · Optional" : ""}</small>` : ""}
+    <details ${d.state === "approved" ? "" : "open"}><summary>Ed25519 fingerprint</summary>
+      <code dir="ltr">${esc(d.key)}</code></details>
+  </section>`;
+}
+
+function matrixDevices() {
+  // Keep device names, keys and approvals out of task state and the shared form.
+  const dialog = document.createElement("dialog");
+  dialog.id = "matrix-devices";
+  dialog.setAttribute("aria-labelledby", "devices-title");
+  dialog.innerHTML = `<h2 id="devices-title">Matrix devices</h2>
+    <p role="status"></p><div class="device-list"></div>
+    <label class="check" hidden><input type="checkbox" autocomplete="off">I checked these changes in Matrix.</label>
+    <div class="buttons"><button>Close</button><button disabled>Checking…</button></div>`;
+  const status = dialog.querySelector("p"),
+    list = dialog.querySelector(".device-list"),
+    check = dialog.querySelector("input"),
+    [close, action] = dialog.querySelectorAll("button");
+  document.body.append(dialog);
+  close.onclick = () => dialog.close();
+  let previous,
+    busy = false;
+  const timer = setInterval(() => {
+    if (dialog.open && !document.hidden && !check.checked && previous)
+      load(null, true);
+  }, 30000);
+  dialog.onclose = () => {
+    clearInterval(timer);
+    dialog.remove();
+  };
+  dialog.showModal();
+  check.onchange = () => (action.disabled = !check.checked);
+  async function load(version, quiet = false) {
+    if (busy || (version && !check.checked)) return;
+    busy = true;
+    check.disabled = true;
+    if (!quiet) {
+      action.disabled = true;
+      check.checked = false;
+      check.parentElement.hidden = true;
+      action.textContent = version ? "Approving…" : "Checking…";
+      status.textContent = version
+        ? "Confirming device changes…"
+        : "Checking Matrix…";
+      action.onclick = () => load();
+    }
+    try {
+      const review = await api(
+        version ? "matrix/approve" : "matrix/devices",
+        version ? { version } : {},
+      );
+      if (!dialog.open) return;
+      const changed = (d) => d.state === "new" || d.state === "changed";
+      const pending = review.devices.some(changed);
+      const rows = review.devices.sort((a, b) => changed(b) - changed(a));
+      const snapshot = JSON.stringify([review.version, rows]);
+      if (quiet && snapshot === previous) return;
+      previous = snapshot;
+      const offset = list.scrollTop;
+      const expanded = new Set(
+        Array.from(
+          list.querySelectorAll("details[open]"),
+          (el) => el.parentElement.querySelector("code").textContent,
+        ),
+      );
+      list.innerHTML = rows.map(deviceRow).join("");
+      for (const row of list.children) {
+        if (expanded.has(row.querySelector("code").textContent))
+          row.querySelector("details").open = true;
+      }
+      list.scrollTop = pending ? 0 : offset;
+      status.textContent = pending
+        ? "Alerts paused for all projects. Compare IDs and fingerprints with your Matrix sessions."
+        : "Active devices approved. Refreshes every 30 seconds.";
+      status.textContent += " Signed-out devices are removed automatically.";
+      if (!pending && rows.some((d) => d.optional))
+        status.textContent += " Optional devices can join later.";
+      check.parentElement.hidden = !pending;
+      action.textContent = pending ? "Approve changes" : "Refresh devices";
+      action.classList.toggle("primary", pending);
+      action.disabled = pending;
+      action.onclick = pending ? () => load(review.version) : () => load();
+    } catch {
+      if (!dialog.open) return;
+      previous = null;
+      check.parentElement.hidden = true;
+      action.onclick = () => load();
+      list.replaceChildren();
+      status.textContent = version
+        ? "Approval unconfirmed. Review the latest devices before trying again."
+        : "Couldn’t check Matrix devices. Try again when the sender is available.";
+      action.classList.remove("primary");
+      action.textContent = "Review again";
+      action.disabled = false;
+    } finally {
+      busy = false;
+      check.disabled = false;
+    }
+  }
+  load();
 }
 
 const turnCount = (s) => `${Number(s.turns)} turn${s.turns === 1 ? "" : "s"}`;
@@ -1924,6 +2043,7 @@ document.addEventListener("click", async (e) => {
     id = button.dataset.id,
     t = current();
   try {
+    if (action === "matrix") return matrixDevices();
     if (action === "theme") {
       const root = document.documentElement;
       root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
@@ -2151,7 +2271,7 @@ document.addEventListener("click", async (e) => {
 });
 $("#search").oninput = list;
 document.addEventListener("keydown", (e) => {
-  if ($("#dialog").open || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))
+  if ($("dialog[open]") || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))
     return;
   if (e.key === "Escape") {
     document.body.classList.remove("reading", "menu");
@@ -2171,7 +2291,7 @@ window.addEventListener("hashchange", openLink);
 setInterval(() => {
   if (
     !document.hidden &&
-    !$("#dialog").open &&
+    !$("dialog[open]") &&
     mode !== "Learning" &&
     !window.getSelection()?.toString()
   )

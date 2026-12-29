@@ -628,6 +628,40 @@ const assert = require("node:assert/strict");
       );
       assert.match(await panel.innerText(), /Preview only/);
       // Exercise delivery refresh without changing the task or contacting a sender.
+      assert.equal(await button("Matrix devices").count(), 0);
+      const requests = [];
+      const devices = ["approved", "changed", "new", "removed"].map(
+        (state, i) => ({
+          state,
+          id: "device-" + i + "A".repeat(60),
+          name: i === 2 ? "<em>Tablet</em>" : "Desktop " + i,
+          key: String(i).repeat(43),
+          optional: i === 0,
+          ready: false,
+        }),
+      );
+      const matrix = async (call) => {
+        const req = call.request();
+        const approve = req.url().endsWith("/approve");
+        requests.push([approve, req.postDataJSON()]);
+        if (approve && requests.length === 2)
+          return call.fulfill({ status: 409, json: { error: "Stale review" } });
+        const version = (requests.length === 1 ? "a" : "b").repeat(64);
+        return call.fulfill({
+          json: {
+            version,
+            devices:
+              requests.length >= 4
+                ? devices.slice(0, 3).map((d, i) => ({
+                    ...d,
+                    state:
+                      requests.length === 5 && i === 1 ? "removed" : "approved",
+                  }))
+                : devices,
+          },
+        });
+      };
+      await p.route("**/api/matrix/*", matrix);
       chosen.live = true;
       settings.matrixProjects = [card.task.project];
       const alert = card.previews.find((row) => row.channel === "Matrix");
@@ -639,6 +673,78 @@ const assert = require("node:assert/strict");
       await p.evaluate(() => refresh(current().id, { soft: true }));
       assert.match(await panel.innerText(), /Sent to Matrix/);
       assert.doesNotMatch(await panel.innerText(), /Retry pending/);
+      assert.deepEqual(requests, []);
+      // Advance just the device poll on demand, leaving the board timer intact.
+      await p.evaluate(() => {
+        const start = window.setInterval;
+        window.setInterval = (fn, ms) => {
+          if (ms === 30000) window.pollDevices = fn;
+          return start(fn, ms);
+        };
+        window.restoreIntervals = () => {
+          window.setInterval = start;
+        };
+      });
+      await button("Matrix devices").click();
+      const review = p.locator("#matrix-devices");
+      const check = review.getByRole("checkbox");
+      const approve = button("Approve changes");
+      await check.waitFor();
+      const original = await p.evaluate(() => ({
+        width: innerWidth,
+        height: innerHeight,
+      }));
+      await viewport(320, 580);
+      assert.equal(
+        await review.evaluate((d) => d.scrollWidth > d.clientWidth),
+        false,
+      );
+      assert.equal(await review.locator("em").count(), 0);
+      assert.match(await review.innerText(), /<em>Tablet<\/em>/);
+      assert.match(await review.innerText(), /Optional/);
+      assert.match(await review.innerText(), /Key changed/);
+      assert.match(await review.innerText(), /Removed/);
+      assert.ok((await review.innerText()).includes(devices[1].key));
+      assert.ok(await approve.isDisabled());
+      await check.check();
+      await p.evaluate(() => window.pollDevices());
+      assert.deepEqual(requests, [[false, {}]]);
+      const before = errors.length;
+      await approve.click();
+      await button("Review again").waitFor();
+      if (errors.length > before) assert.match(errors.pop(), /409/);
+      assert.equal(await approve.count(), 0);
+      await button("Review again").click();
+      await check.waitFor();
+      assert.equal(await check.isChecked(), false);
+      await check.check();
+      await approve.click();
+      await button("Refresh devices").waitFor();
+      assert.equal(await check.count(), 0);
+      await p.evaluate(() => window.pollDevices());
+      await review.getByText("Removed", { exact: true }).waitFor();
+      assert.equal(await check.count(), 0);
+      assert.match(await review.innerText(), /removed automatically/);
+      await p.keyboard.press("Escape");
+      await review.waitFor({ state: "detached" });
+      await p.evaluate(() => {
+        window.pollDevices();
+        window.restoreIntervals();
+        delete window.pollDevices;
+        delete window.restoreIntervals;
+      });
+      assert.deepEqual(requests, [
+        [false, {}],
+        [true, { version: "a".repeat(64) }],
+        [false, {}],
+        [true, { version: "b".repeat(64) }],
+        [false, {}],
+      ]);
+      await p.setViewportSize(original);
+      await p.unroute("**/api/matrix/*", matrix);
+      console.log(
+        "Matrix device review, stale confirmation and narrow layout passed",
+      );
       await button("Activity").click();
       card.task.stage = "Ready";
       await p.reload();

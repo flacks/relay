@@ -71,6 +71,14 @@ priv fn dispatch(path: str, action: str, raw: str) -> str
 
 fn run_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
+    if args.len() == 2 && args[1] == "drive" {
+        drive(args[0]) catch {
+            bsqlite.Error.Constraint => return 3,
+            bsqlite.Error.Busy => return 75,
+            _ => return 1
+        }
+        return 0
+    }
     if args.len() != 1 && !(args.len() == 2 && (args[1] == "launch" || args[1] == "recover")) { return 2 }
     let action = if args.len() == 2 { args[1].clone() } else { "turn" }
     let data = std.sys.Stdio.read_all_bytes(8000000) catch { _ => return 2 }

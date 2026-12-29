@@ -36,7 +36,9 @@ Only the host can confirm a launch or recover interrupted work.
    each task to its most recent start. The host starts a thread only after
    commit. If the reply is lost or the thread fails to start, the host
    pauses only the matching run for explicit resume.
-2. Blood plans each local tool before opening the database. For read, list,
+2. The host starts one `relay-worker PATH drive` process for the run. Blood
+   builds prompts, decides when to continue or stop and tracks file access.
+   It plans each local tool before opening the database. For read, list,
    search, recall, replace and patch it rechecks the task, run and saved Codex
    checkpoint under a write lock. One transaction saves progress, the tool
    event, its evidence, any edits and the new checkpoint. Recall reads up to
@@ -47,14 +49,21 @@ Only the host can confirm a launch or recover interrupted work.
    outbox only if both the original and current routes allow them. Restarting
    again leaves paused tasks alone.
 
-Edits require the same ordered set of writable files and unchanged contents.
-The host gets the changed paths back. For line-limited grants it forgets
-which lines were read and the worker must open the file again. Only
-whole-file grants can include a diff in the tool evidence. The final review
-uses the independently verified Git diff.
+The worker asks for context, a model reply or a host transaction over a
+private pipe. Each exchange has an eight-second deadline and a limit of
+8,000,000 bytes per JSON line. Time spent on inference and Git checks
+between exchanges is separate. The host checks for new guidance before
+dispatch and again when Codex opens the thread. A changed prompt can be
+rebuilt for free up to that point. A superseded answer consumes a call.
 
-The host grants access only after a confirmed save. A stale reply grants
-nothing. Provider calls can run in parallel. The host queues native turns
+Blood grants file access only after a confirmed save. An edit requires the
+same ordered set of writable files and unchanged contents. Editing a file
+with a line limit invalidates its read ranges. A repair after failed checks
+requires fresh ranges, and stopping the run drops all grants. Only whole-file
+grants can include a diff in tool evidence. The final review uses the
+independently verified Git diff.
+
+Provider calls can run in parallel. The host queues native turns
 so concurrent replies do not compete for an exclusive SQLite writer lock.
 The worker waits up to two seconds in backoff before giving up on a busy
 database. It retries only before issuing writes.
@@ -70,7 +79,7 @@ source tree. Both tests use disposable databases.
 ```sh
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_store
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions
 ```
 
 The build checks the Blood package and runs its projection test. The separate

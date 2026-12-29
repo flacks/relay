@@ -28,6 +28,7 @@ import project_plan
 import related
 import reviews
 import source_ask
+import worker_pipe
 from adapters import (
     PROJECTS,
     check,
@@ -35,6 +36,9 @@ from adapters import (
     matrix_preview,
     memory_preview,
     memory_search,
+)
+from adapters import (
+    saved_completion as saved_reply,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -1476,13 +1480,10 @@ def investigation(c, tid):
     return json.loads(data[0]) if data else None
 
 
-def tool_inputs(c, t, files, opened, visible=None):
+def tool_inputs(c, t, files):
     # Only local tool execution gets the additional files. The model request
     # always uses packet(), which includes only editable snapshots and events.
-    result = snapshots(t, files, opened)
-    if visible:
-        for row in result:
-            row["visible"] = sorted(visible.get(row["path"], ()))
+    result = snapshots(t, files, set())
     for name, text in saved_repository(c, t).items():
         if name in files:
             raise ValueError("Editable and read-only paths must be distinct.")
@@ -1518,7 +1519,7 @@ def inspect_task(args):
     with transaction() as c:
         t = task(c, tid)
         files, _ = packet(c, t)
-        inputs = tool_inputs(c, t, files, set())
+        inputs = tool_inputs(c, t, files)
     if action == "history":
         return commit_summary(t)
     value = args[2] if len(args) > 2 else ""
@@ -1552,170 +1553,148 @@ def inspect_task(args):
     return decision["result"]
 
 
-def check_before_turn(tid, run_id):
-    def check_active(_target):
-        # Recheck after opening the provider, outside any long-held DB lock.
+class PromptChanged(Exception):
+    """Guidance arrived before any task text reached the model."""
+
+
+def check_before_turn(t, run_id, head):
+    def check_active(_target=None):
+        # Codex can take time to open a thread. Recheck the task immediately
+        # before releasing the prompt, including after a resume or fork.
         with transaction() as c:
-            if task(c, tid)["stage"] != "Working" or last_start(c, tid) != run_id:
+            tid = t["id"]
+            current = task(c, tid)
+            if current["stage"] != "Working" or last_start(c, tid) != run_id:
                 raise ValueError("Run stopped.")
+            if current["rev"] != t["rev"]:
+                raise PromptChanged()
+            if session_head(c, tid) != head:
+                raise ValueError("Worker checkpoint changed.")
 
     return check_active
 
 
-def saved_reply(tid, run_id, request, head):
-    return adapters.saved_completion(request, head, check_before_turn(tid, run_id))
+class Run:
+    """Host callbacks for one native run. Never hold SQLite across a pipe read."""
 
+    def __init__(self, tid, run_id):
+        self.tid, self.run = tid, run_id
 
-def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
-    # Release the snapshot before asking Blood to acquire a writer lease.
-    # A host effect is rechecked under BEGIN IMMEDIATE before applying it.
-    tid = t["id"]
-    with transaction() as c:
-        if task(c, tid) != t or last_start(c, tid) != run_id:
-            return "stale", None
-        request = {
-            "op": "worker",
-            "task": t,
-            "rev": t["rev"],
-            "text": raw,
-            "snapshots": tool_inputs(c, t, files, opened, visible),
-            "events": recent_tools(c, tid),
+    def prepare(self):
+        with transaction() as c:
+            self.task = task(c, self.tid)
+            if self.task["stage"] != "Working" or last_start(c, self.tid) != self.run:
+                return {"stopped": True}
+            self.files, params = packet(c, self.task)
+            self.head = session_head(c, self.tid)
+        head = self.head
+        self.thread = self.turn = ""
+        return {
+            "packet": params,
+            "head": {
+                k: head[k] if head[k] is not None else ""
+                for k in ("model", "mode", "turns", "thread", "turn")
+            }
+            if head
+            else {},
         }
-    try:
-        # Only one rollback-journal writer can acquire the board at a time.
-        # Queue these short turns without holding a host connection. Provider
-        # requests and detached project checks stay parallel.
-        with WORKER_LOCK:
-            reply = invoke(
-                [WORKER, DB],
-                {"request": request, "run": run_id, "checkpoint": checkpoint},
-            )
-    except subprocess.CalledProcessError as error:
-        if error.returncode == 75:
-            raise sqlite3.OperationalError("Worker database busy.") from None
-        if error.returncode == 3:
-            raise sqlite3.IntegrityError("Worker transaction rejected.") from None
-        raise
-    state, d = reply["state"], reply["decision"]
-    if state == "stale":
-        return state, None
-    if (
-        state not in ("host", "saved")
-        or d["error"]
-        or (
-            (state == "saved") != (d["effect"] in ("read", "inspect", "recall", "edit"))
-        )
-    ):
-        raise ValueError("Unexpected worker response.")
-    return state, d
 
-
-def grant(d, opened, visible, inspected):
-    if d["effect"] == "edit" and git_project.ranged(d["task"].get("scope")):
-        for row in d["changes"]:
-            visible.pop(row["path"], None)
-            opened.discard(row["path"])
-    opened.update(d["opened"])
-    if d["inspected"]:
-        inspected.add(d["inspected"])
-    if d["visible"]:
-        visible.setdefault(d["inspected"], set()).update(d["visible"])
-
-
-def work(tid, run_id, opened=None):
-    if opened is None:
-        opened = set()
-    # Grants exist only for this run and this version of each file. Never
-    # reconstruct them from a provider reply, a task log or a parent task.
-    visible = {}
-    inspected = set()
-    try:
-        while True:
-            with transaction() as c:
-                t = task(c, tid)
-                if t["stage"] != "Working" or last_start(c, tid) != run_id:
-                    return
-                files, params = packet(c, t)
-                ranged = git_project.ranged(t.get("scope"))
-                if git_project.is_pinned(t) and not ranged:
-                    opened.update(files)
-                head = session_head(c, tid)
-            # Rendering a prompt needs no database lease. Let a concurrent
-            # observation commit while the model request is being built.
-            request = engine(op="request", **params)
-            with transaction() as c:
-                current = task(c, tid)
-                if current["stage"] != "Working" or last_start(c, tid) != run_id:
-                    return
-                if current["rev"] != t["rev"]:
-                    continue  # Guidance arrived before dispatch. Rebuild for free.
-            require_worker()
-            checkpoint = {}
-            if head:
-                if t["worker"] != "openai" or request["model"] != head["model"]:
-                    raise ValueError("Saved session model mismatch.")
-                raw, thread, turn = saved_reply(tid, run_id, request, head)
-                checkpoint = {
-                    "model": head["model"],
-                    "mode": head["mode"],
-                    "turns": head["turns"],
-                    "thread": head["thread"] or "",
-                    "turn": head["turn"] or "",
-                    "newThread": thread,
-                    "newTurn": turn,
-                }
-            elif t["worker"] == "openai" and adapters.live("openai"):
-                raw = completion(
-                    "openai", request, on_open=check_before_turn(tid, run_id)
+    def model(self, request):
+        t = self.task
+        check_active = check_before_turn(t, self.run, self.head)
+        try:
+            check_active()
+            if self.head:
+                raw, self.thread, self.turn = saved_reply(
+                    request, self.head, check_active
                 )
+            elif t["worker"] == "openai" and adapters.live("openai"):
+                raw = completion("openai", request, on_open=check_active)
             else:
                 raw = completion(t["worker"], request)
-            state, d = worker_reply(t, run_id, raw, files, opened, visible, checkpoint)
-            if state == "saved":
-                grant(d, opened, visible, inspected)
-                continue
-            with transaction(True) as c:
-                t = task(c, tid)
-                if t["stage"] != "Working" or last_start(c, tid) != run_id:
-                    return
-                if t["rev"] != params["task"]["rev"]:
-                    apply(c, t, "redirect")
-                    continue
-                if state == "stale" or session_head(c, tid) != head:
-                    raise ValueError("Worker checkpoint changed.")
-                if head:
-                    # Commit the boundary together with the Relay action. A late
-                    # answer must never move the checkpoint of a different run.
-                    c.execute(
-                        """UPDATE codex_sessions SET mode='saved',thread=?,turn=?,
-                              turns=turns+1 WHERE task=?""",
-                        (thread, turn, tid),
+        except PromptChanged:
+            return {"state": "refresh"}
+        with transaction() as c:
+            if task(c, self.tid) != t or last_start(c, self.tid) != self.run:
+                return {"state": "stale"}
+            return {
+                "state": "answer",
+                "text": raw,
+                "thread": self.thread,
+                "turn": self.turn,
+                "snapshots": tool_inputs(c, t, self.files),
+                "events": recent_tools(c, self.tid),
+            }
+
+    def commit(self, frame):
+        # Scope, review and Git effects need host resources. Save a Codex
+        # checkpoint with the matching action or discard both on redirection.
+        with transaction(True) as c:
+            t = task(c, self.tid)
+            if t["stage"] != "Working" or last_start(c, self.tid) != self.run:
+                return "stop"
+            if t["rev"] != self.task["rev"]:
+                apply(c, t, "redirect")
+                return "redirect"
+            if frame["state"] != "host" or session_head(c, self.tid) != self.head:
+                raise ValueError("Worker checkpoint changed.")
+            if self.head:
+                c.execute(
+                    """UPDATE codex_sessions SET mode='saved',thread=?,turn=?,
+                          turns=turns+1 WHERE task=?""",
+                    (self.thread, self.turn, self.tid),
+                )
+            d = record(c, t, "worker", frame["decision"], frame["inspected"])
+            t, lesson = d["task"], d["step"]["lesson"]
+            if d["effect"] == "history":
+                apply(c, t, "observed", text=commit_summary(t))
+            if d["effect"] != "check":
+                return "applied"
+            if not t["base"]:
+                if t["project"] == "Relay":
+                    apply(
+                        c,
+                        t,
+                        "passed",
+                        text="Read-only review of saved excerpts. No edits or tests ran.",
                     )
-                d = record(c, t, "worker", d, inspected)
-                t, step, effect = d["task"], d["step"], d["effect"]
-                if effect == "retry":
-                    continue  # Blood already charged the next call. No edits applied.
-                if effect == "check":
-                    if t["base"]:
-                        break
-                    if t["project"] == "Relay":
-                        apply(
-                            c,
-                            t,
-                            "passed",
-                            text="Read-only review of saved excerpts. No edits or tests ran.",
-                        )
-                        return
-                    ok, report = check(t["project"], files, t["edit"])
+                else:
+                    ok, report = check(t["project"], self.files, t["edit"])
                     apply(c, t, "passed" if ok else "failed", text=report)
                     if ok:
-                        suggest(c, t, step["lesson"])
-                    return
-                if effect != "history":
-                    return
-                apply(c, t, "observed", text=commit_summary(t))
-        if verify_checkout(t, run_id, files, step["lesson"]):
-            work(tid, run_id, opened)
+                        suggest(c, t, lesson)
+                return "applied"
+        if verify_checkout(t, self.run, self.files, lesson):
+            return "repair"
+        return "applied"
+
+
+def work(tid, run_id):
+    host = Run(tid, run_id)
+    try:
+        with worker_pipe.connect(require_worker(), DB) as exchange:
+            frame = exchange({"task": tid, "run": run_id})
+            while frame["op"] == "prepare":
+                prompt = exchange(host.prepare())
+                if prompt["op"] == "done":
+                    frame = prompt
+                    break
+                if prompt["op"] != "model":
+                    raise ValueError("Unexpected worker request.")
+                answer = host.model(prompt["request"])
+                # Serialize SQLite writers only. Model calls and detached
+                # project checks stay parallel, each on its own worker pipe.
+                with WORKER_LOCK:
+                    frame = exchange(answer)
+                if frame["op"] == "commit":
+                    frame = exchange({"state": host.commit(frame)})
+            if frame["op"] != "done":
+                raise ValueError("Unexpected worker response.")
+        # Process exit alone cannot confirm a completed task. A mismatched
+        # worker must never leave this run waiting for a restart to recover.
+        with transaction() as c:
+            if task(c, tid)["stage"] == "Working" and last_start(c, tid) == run_id:
+                raise ValueError("Worker ended before committing a result.")
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
         with transaction(True) as c:
             t = task(c, tid)

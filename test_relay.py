@@ -80,6 +80,22 @@ class Relay(unittest.TestCase):
         infer.assert_not_called()
         self.assertEqual(self.view()["task"]["stage"], "Blocked")
 
+    def test_premature_worker_completion_cannot_strand_a_task(self):
+        # Even a cleanly exited child can speak an incompatible protocol.
+        for tid, frames in [
+            (1, [{"op": "done"}]),
+            (2, [{"op": "prepare"}, {"op": "done"}]),
+        ]:
+            with (
+                self.subTest(tid=tid),
+                patch.object(host.worker_pipe, "connect") as connect,
+                patch.object(host, "completion") as infer,
+            ):
+                connect.return_value.__enter__.return_value.side_effect = frames
+                self.run_worker(tid)
+                self.assertEqual(self.view(tid)["task"]["stage"], "Blocked")
+                infer.assert_not_called()
+
     def test_large_transcript_and_fork(self):
         # More than 320,000 words. Omitted payloads must never reach the task log.
         def row(role, text):
@@ -162,21 +178,41 @@ class Relay(unittest.TestCase):
         self.assertNotIn("stale report", str(self.view()["events"]))
         self.assertIn("fresh report", str(self.view()["events"]))
 
-    def test_fenced_read_records_evidence_in_one_worker_decision(self):
+    def test_fenced_read_and_finish_share_one_native_worker(self):
         replies = [
             f"```json\n{json.dumps(self.read_clock)}\n```",
             '~~~json\n{"action":"finish","summary":"Checked widths."}\n~~~',
         ]
+        exchange = host.worker_pipe.exchange
+        processes, models, answers = set(), [], []
+
+        def trace(proc, payload):
+            processes.add(proc)
+            response = exchange(proc, payload)
+            if response["op"] == "model":
+                models.append(response["request"])
+            if payload.get("state") == "answer":
+                answers.append(response["op"])
+            return response
+
         with (
-            patch.object(host, "completion", side_effect=replies),
+            patch.object(host, "completion", side_effect=replies) as provider,
             patch.object(host, "engine", wraps=host.engine) as engine,
-            patch.object(host, "worker_reply", wraps=host.worker_reply) as turn,
+            patch.object(host.worker_pipe, "exchange", side_effect=trace),
         ):
             self.run_worker()
-        ops = [call.kwargs.get("op") for call in engine.call_args_list]
-        self.assertEqual(turn.call_count, 2)
-        self.assertNotIn("worker", ops)
-        self.assertNotIn("observed", ops)
+        (proc,) = processes
+        self.assertIsNotNone(proc.poll())
+        self.assertEqual(answers, ["prepare", "commit"])
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(models, [call.args[1] for call in provider.call_args_list])
+        self.assertNotIn("480px", models[0]["messages"][0]["content"])
+        self.assertIn("480px", models[1]["messages"][0]["content"])
+        ops = {
+            call.args[0] if call.args else call.kwargs.get("op")
+            for call in engine.call_args_list
+        }
+        self.assertFalse(ops & {"request", "worker", "observed"})
         v = self.view()
         t = v["task"]
         self.assertEqual((t["stage"], t["rev"], t["turn"]), ("Review", 5, 2))
@@ -298,12 +334,14 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.view()["task"]["rev"], 0)
 
     def test_stop_or_guide_during_prompt_build_precedes_dispatch(self):
-        original = host.engine
+        exchange = host.worker_pipe.exchange
         actions = iter(["stop", "guide", None])
+        prompts = []
 
-        def intercept(*args, **kwargs):
-            result = original(*args, **kwargs)
-            if kwargs.get("op") == "request":
+        def intercept(proc, payload):
+            result = exchange(proc, payload)
+            if result["op"] == "model":
+                prompts.append(result["request"]["messages"][0]["content"])
                 action = next(actions)
                 if action:
                     self.do(action, text="Check small screens")
@@ -311,7 +349,7 @@ class Relay(unittest.TestCase):
 
         finish = json.dumps({"action": "finish", "summary": "Checked"})
         with (
-            patch.object(host, "engine", side_effect=intercept),
+            patch.object(host.worker_pipe, "exchange", side_effect=intercept),
             patch.object(host, "completion", return_value=finish) as provider,
             patch.object(host.threading, "Thread") as thread,
         ):
@@ -321,7 +359,12 @@ class Relay(unittest.TestCase):
             self.do("resume")
             host.work(*thread.call_args.kwargs["args"])
             provider.assert_called_once()
-            self.assertIn("Check small screens", str(provider.call_args))
+            self.assertEqual(len(prompts), 3)
+            self.assertNotIn("Check small screens", prompts[1])
+            self.assertIn("Check small screens", prompts[2])
+            self.assertEqual(
+                provider.call_args.args[1]["messages"][0]["content"], prompts[2]
+            )
             self.assertEqual(self.view()["task"]["turn"], 1)
 
     def test_late_response_after_stop_and_resume_is_discarded(self):

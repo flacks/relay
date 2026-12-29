@@ -199,6 +199,40 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.launch(paused, "continue", "resume")["stage"], "Review")
         self.assertEqual(self.inputs[-1], (*self.outputs[0], True))
 
+    def test_guide_while_opening_codex_rebuilds_before_sending_or_spending(self):
+        sent = []
+
+        def opening(*args, **kwargs):
+            if self.provider.saved_turn.call_count == 1:
+                action(
+                    view(self.ready)["task"], "guide", text="Check the dial on mobile."
+                )
+            reply = self.turn(*args, **kwargs)
+            sent.append(args[3])
+            return reply
+
+        self.provider.saved_turn.side_effect = opening
+        done = self.launch(self.ready, "save")
+        self.assertEqual((done["stage"], done["turn"]), ("Review", 1))
+        self.assertEqual(self.provider.saved_turn.call_count, 2)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Check the dial on mobile.", sent[0])
+        self.assertEqual(view(done)["session"]["turns"], 1)
+        self.assertNotIn("Discarded the previous response", str(view(done)["events"]))
+
+    def test_stop_during_codex_setup_keeps_prompt_on_host(self):
+        def opening(*args, **kwargs):
+            action(view(self.ready)["task"], "stop")
+            return self.turn(*args, **kwargs)
+
+        self.provider.saved_turn.side_effect = opening
+        stopped = self.launch(self.ready, "save")
+        self.assertTrue(stopped["paused"])
+        self.assertIsNone(view(stopped)["session"])
+        self.assertFalse(self.outputs)
+        self.provider.saved_turn.assert_called_once()
+        self.provider.complete.assert_not_called()
+
     def test_steering_excludes_a_superseded_answer_from_future_context(self):
         def redirect():
             action(view(self.ready)["task"], "guide", text="Inspect label colors.")

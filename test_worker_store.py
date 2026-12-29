@@ -363,17 +363,19 @@ class WorkerStore(unittest.TestCase):
         self.assertEqual(head["turns"], 1)
 
     def test_lost_ack_does_not_replay_a_committed_turn(self):
-        invoke = host.invoke
+        exchange = host.worker_pipe.exchange
+        dropped = []
 
-        def drop_reply(command, data):
-            result = invoke(command, data)
-            if command[0] == host.WORKER:
+        def drop_reply(proc, payload):
+            result = exchange(proc, payload)
+            if payload.get("state") == "answer" and result["op"] == "prepare":
+                dropped.append(proc)
                 raise OSError("lost acknowledgment")
             return result
 
         reply = host.dump({"action": "read", "path": "theme.css"})
         with (
-            patch.object(host, "invoke", side_effect=drop_reply),
+            patch.object(host.worker_pipe, "exchange", side_effect=drop_reply),
             patch.object(
                 host,
                 "saved_reply",
@@ -383,15 +385,18 @@ class WorkerStore(unittest.TestCase):
                     self.checkpoint["newTurn"],
                 ),
             ) as provider,
-            patch.object(host, "grant") as grant,
+            patch.object(host, "completion") as fallback,
         ):
             host.work(1, self.run_id)
-        grant.assert_not_called()
+        (proc,) = dropped
+        self.assertIsNotNone(proc.poll())
         provider.assert_called_once()
+        fallback.assert_not_called()
         task, events, head = self.snapshot()
         self.assertEqual(task["stage"], "Blocked")
         self.assertEqual([r["kind"] for r in events], ["read", "evidence", "blocked"])
         self.assertEqual((head["turns"], head["mode"]), (1, "fork"))
+        self.assertEqual(head["turn"], self.checkpoint["newTurn"])
 
     def test_concurrent_workers_queue_commits_without_serializing_model_calls(self):
         size = 6

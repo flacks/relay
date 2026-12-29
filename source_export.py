@@ -112,6 +112,10 @@ NATIVE_FILES = [
     "native/main.blood",
     "native/package.blood",
     "native/worker/main.blood",
+    "native/worker/drive.blood",
+    "native/worker/grants.blood",
+    "worker_pipe.py",
+    "test_worker_pipe.py",
     "native/worker/package.blood",
     "native/worker/recovery.blood",
     "native/worker/launch.blood",
@@ -145,6 +149,12 @@ ROUTES = {
             "The host commits the start event before launching the worker. Its event number identifies this run.",
         ),
         (
+            "Worker loop",
+            "native/worker/drive.blood",
+            "fn drive(path:",
+            "One process builds prompts and checks the task, revision and call count throughout this run.",
+        ),
+        (
             "Context",
             "context.blood",
             'let tail = "Latest events',
@@ -175,6 +185,12 @@ ROUTES = {
             "navigation.blood",
             "fn patch(job:",
             "Each replacement must match an opened, writable file. A bad match rejects the whole patch.",
+        ),
+        (
+            "Read access",
+            "native/worker/grants.blood",
+            "fn remember(",
+            "The worker remembers confirmed reads for this run and clears stale line ranges after an edit.",
         ),
         (
             "Task copy",

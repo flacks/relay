@@ -6,7 +6,7 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. Python serves HTTP, manages writes, worker runs and model connections. The optional [native reader](native/README.md) queries SQLite directly for Peek.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. The [native tools](native/README.md) read the Peek board and save worker observations directly to SQLite. Python serves HTTP, runs model and Git adapters and coordinates the remaining database writes.
 
 ```sh
 blood check
@@ -69,7 +69,7 @@ For Strata and SubQ, use HTTPS or `http://127.0.0.1:PORT` with the full endpoint
 ```sh
 export BLOOD_SOURCE=/path/to/blood
 BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh
-bash native/build.sh build/relay-peek
+bash native/build.sh build/relay-peek build/relay-worker
 ```
 
 Restart the host and open [Peek](http://127.0.0.1:8492/peek/). Only static assets use compression and cache revalidation. Private responses use `no-store`.

@@ -39,10 +39,14 @@ from adapters import (
 )
 
 ROOT = Path(__file__).resolve().parent
-PEEK_READER = next(
-    (p for p in (ROOT / "relay-peek", ROOT / "build" / "relay-peek") if p.is_file()),
-    None,
-)
+
+
+def native(name):
+    return next((p for p in (ROOT / name, ROOT / "build" / name) if p.is_file()), None)
+
+
+PEEK_READER = native("relay-peek")
+WORKER = native("relay-worker")
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
 # Set only from an offline, operator-supplied source export.
 SOURCE = None
@@ -125,8 +129,12 @@ def ask_source(data):
 
 
 def engine(*mode, **data):
+    return invoke([ROOT / "relay", "engine", *mode], data)
+
+
+def invoke(command, data):
     out = subprocess.run(
-        [ROOT / "relay", "engine", *mode],
+        command,
         input=dump(data),
         capture_output=True,
         text=True,
@@ -811,11 +819,15 @@ def recent_tools(c, tid):
     return [dict(row) for row in rows]
 
 
-def apply(c, t, op, *, inspected=(), **kw):
-    tid = t["id"]
-    if op in ("worker", "observed", "redirect"):
-        kw["events"] = recent_tools(c, tid)
+def apply(c, t, op, **kw):
+    if op in ("observed", "redirect"):
+        kw["events"] = recent_tools(c, t["id"])
     d = engine(op=op, task=t, rev=t["rev"], **kw)
+    return record(c, t, op, d)
+
+
+def record(c, t, op, d, inspected=()):
+    tid = t["id"]
     if d["effect"] == "scope-request":
         step = d["step"]
         try:
@@ -1530,6 +1542,53 @@ def saved_reply(tid, run_id, request, head):
     return adapters.saved_completion(request, head, check_active)
 
 
+def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
+    # Release the snapshot before asking Blood to acquire a writer lease.
+    # A host effect is rechecked under BEGIN IMMEDIATE before applying it.
+    tid = t["id"]
+    with transaction() as c:
+        if task(c, tid) != t or last_start(c, tid) != run_id:
+            return "stale", None
+        request = {
+            "op": "worker",
+            "task": t,
+            "rev": t["rev"],
+            "text": raw,
+            "snapshots": tool_inputs(c, t, files, opened, visible),
+            "events": recent_tools(c, tid),
+        }
+    if WORKER is None:
+        # Standalone source checkout without the optional native build.
+        return "host", engine(**request)
+    try:
+        reply = invoke(
+            [WORKER, DB],
+            {"request": request, "run": run_id, "checkpoint": checkpoint},
+        )
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 3:
+            raise sqlite3.IntegrityError("Worker transaction rejected.") from None
+        raise
+    state, d = reply["state"], reply["decision"]
+    if state == "stale":
+        return state, None
+    if (
+        state not in ("host", "saved")
+        or d["error"]
+        or ((state == "saved") != (d["effect"] in ("read", "inspect", "recall")))
+    ):
+        raise ValueError("Unexpected worker response.")
+    return state, d
+
+
+def grant(d, opened, visible, inspected):
+    opened.update(d["opened"])
+    if d["inspected"]:
+        inspected.add(d["inspected"])
+    if d["visible"]:
+        visible.setdefault(d["inspected"], set()).update(d["visible"])
+
+
 def work(tid, run_id, opened=None):
     if opened is None:
         opened = set()
@@ -1549,12 +1608,26 @@ def work(tid, run_id, opened=None):
                     opened.update(files)
                 request = engine(op="request", **params)
                 head = session_head(c, tid)
+            checkpoint = {}
             if head:
                 if t["worker"] != "openai" or request["model"] != head["model"]:
                     raise ValueError("Saved session model mismatch.")
                 raw, thread, turn = saved_reply(tid, run_id, request, head)
+                checkpoint = {
+                    "model": head["model"],
+                    "mode": head["mode"],
+                    "turns": head["turns"],
+                    "thread": head["thread"] or "",
+                    "turn": head["turn"] or "",
+                    "newThread": thread,
+                    "newTurn": turn,
+                }
             else:
                 raw = completion(t["worker"], request)
+            state, d = worker_reply(t, run_id, raw, files, opened, visible, checkpoint)
+            if state == "saved":
+                grant(d, opened, visible, inspected)
+                continue
             with transaction(True) as c:
                 t = task(c, tid)
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
@@ -1562,6 +1635,8 @@ def work(tid, run_id, opened=None):
                 if t["rev"] != params["task"]["rev"]:
                     apply(c, t, "redirect")
                     continue
+                if state == "stale" or session_head(c, tid) != head:
+                    raise ValueError("Worker checkpoint changed.")
                 if head:
                     # Commit the boundary together with the Relay action. A late
                     # answer must never move the checkpoint of a different run.
@@ -1570,14 +1645,7 @@ def work(tid, run_id, opened=None):
                               turns=turns+1 WHERE task=?""",
                         (thread, turn, tid),
                     )
-                d = apply(
-                    c,
-                    t,
-                    "worker",
-                    text=raw,
-                    snapshots=tool_inputs(c, t, files, opened, visible),
-                    inspected=inspected,
-                )
+                d = record(c, t, "worker", d, inspected)
                 t, step, effect = d["task"], d["step"], d["effect"]
                 if effect == "retry":
                     continue  # Blood already charged the next call. No edits applied.
@@ -1610,17 +1678,8 @@ def work(tid, run_id, opened=None):
                     continue
                 if effect == "history":
                     result = commit_summary(t)
-                elif effect == "inspect":
-                    if step["action"] == "read":
-                        inspected.add(step["path"].split(":", 1)[0])
-                    opened.update(d["opened"])
-                    if ranged and d["visible"]:
-                        name = step["path"]
-                        visible.setdefault(name, set()).update(d["visible"])
-                        opened.add(name)
-                    continue
-                elif effect == "read":
-                    opened.add(step["path"])
+                elif effect in ("read", "inspect"):
+                    grant(d, opened, visible, inspected)
                     continue
                 elif effect in ("replace", "patch"):
                     changes = (

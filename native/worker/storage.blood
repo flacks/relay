@@ -1,0 +1,120 @@
+namespace relay
+
+@derive(std.Json)
+struct Checkpoint {
+    model: str = ""
+    mode: str = ""
+    turns: i64 = 0
+    thread: str = ""
+    turn: str = ""
+    newThread: str = ""
+    newTurn: str = ""
+}
+
+priv fn begin_observation(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    db
+}
+
+priv fn still_current(mut db: bsqlite.Database, job: Task, run: i64, head: Checkpoint) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() != 1 { return false }
+    let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let current = std.json.decode<Task>(data) catch { _ => fail bsqlite.Error.Mismatch }
+    // Match the host's defaults for older task records.
+    if current.worker == "openai" && current.effort.is_empty() { current.effort = "medium" }
+    if current.stage != "Working" || std.json.encode(current) != std.json.encode(job) { return false }
+    let starts = db.query_params("SELECT seq FROM events WHERE task=? AND kind='started' ORDER BY seq DESC LIMIT 1", [.Int(id)])?
+    if starts.len() != 1 || starts.rows[0].vals[0].as_i64() != .Some(run) { return false }
+
+    let heads = db.query_params("SELECT model,mode,turns,coalesce(thread,''),coalesce(turn,'') FROM codex_sessions WHERE task=?", [.Int(id)])?
+    if head.mode.is_empty() { return heads.len() == 0 }
+    if heads.len() != 1 { return false }
+    let row = heads.rows[0].vals
+    row[0].as_str() == .Some(head.model.clone()) && row[1].as_str() == .Some(head.mode.clone()) &&
+        row[2].as_i64() == .Some(head.turns) && row[3].as_str() == .Some(head.thread.clone()) &&
+        row[4].as_str() == .Some(head.turn.clone())
+}
+
+// Match the activity search, but disclose at most four short excerpts. A
+// pinned fork can only search its own activity, even with an exact phrase.
+priv fn recall_evidence(mut db: bsqlite.Database, job: Task, query: str) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let phrase = query.trim()
+    if first_chars(phrase,1) == phrase { fail bsqlite.Error.Mismatch }
+    let id = job.id.to_i64()
+    let first: i64 = 0
+    if job.parent > 0 && (job.project == "Relay docs" || pinned_code(job)) {
+        let fork = db.query_params("SELECT seq FROM events WHERE task=? AND kind='fork' ORDER BY seq DESC LIMIT 1", [.Int(id)])?
+        if fork.len() != 1 { fail bsqlite.Error.Mismatch }
+        let .Some(seq) = fork.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        first = seq
+    }
+    let hits = db.query_params(r#"SELECT seq,kind,
+        substr(text,max(1,instr(lower(text),lower(?1))-99),210)
+        FROM events WHERE task=?2 AND seq>=?3
+        AND kind NOT IN ('recall','skill','suggestion','reference')
+        AND instr(lower(text),lower(?1))>0 ORDER BY seq DESC LIMIT 4"#,
+        [bsqlite.OwnedVal.text(phrase), .Int(id), .Int(first)])?
+    let lines = Vec.new<str>()
+    for row in hits.rows {
+        let .Some(seq) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(kind) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(body) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+        lines.push("[#$seq $kind] $body")
+    }
+    if lines.is_empty() { return "No matching event." }
+    std.text.join(lines,"\n")
+}
+
+priv fn append_observation(mut db: bsqlite.Database, id: i64, kind: str, text: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // The events.at default uses unixepoch(). Blood's SQL clock starts stopped.
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let n = db.exec_params("INSERT INTO events(task,kind,text) VALUES(?,?,?)",
+        [.Int(id), bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(text)])?
+    if n != 1 { fail bsqlite.Error.Mismatch }
+}
+
+fn save_observation(path: str, job: Task, run: i64, checkpoint: Checkpoint, mut decision: Decision) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // Retry admission only. Closing without COMMIT rolls back an abandoned
+    // transaction. Never replay a failed write or an uncertain commit.
+    let delay: i64 = 30
+    loop {
+        let db = begin_observation(path) catch {
+            bsqlite.Error.Busy => {
+                if delay > 480 { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                delay *= 2
+                continue
+            }
+            e => fail e
+        }
+        defer bsqlite.Database.close(move db)
+        if !still_current(mut db, job, run, checkpoint)? { return false }
+        if !checkpoint.mode.is_empty() && (checkpoint.newThread.is_empty() || checkpoint.newTurn.is_empty()) {
+            fail bsqlite.Error.Mismatch
+        }
+        if decision.effect == "recall" {
+            decision.following[0].text = recall_evidence(mut db,job,decision.step.path)?
+        }
+        let id = job.id.to_i64()
+        let n = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+            [bsqlite.OwnedVal.text(std.json.encode(decision.task)), .Int(id)])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+        if !checkpoint.mode.is_empty() {
+            let saved = db.exec_params("UPDATE codex_sessions SET mode='saved',thread=?,turn=?,turns=turns+1 WHERE task=?",
+                [bsqlite.OwnedVal.text(checkpoint.newThread), bsqlite.OwnedVal.text(checkpoint.newTurn), .Int(id)])?
+            if saved != 1 { fail bsqlite.Error.Mismatch }
+        }
+        append_observation(mut db, id, decision.kind, decision.text)?
+        append_observation(mut db, id, "evidence", decision.following[0].text)?
+        let _ = db.exec("COMMIT")?
+        return true
+    }
+}

@@ -641,3 +641,14 @@ test "a late response consumes its call and cannot extend the run" {
     assert last.uncertainTurn && last.kind=="paused" && last.task.turn==6
     assert last.alert=="Intervention required" && last.task.progress==d.task.progress
 }
+
+test "worker grants only the visible lines of an explicit read" {
+    let job = Task { stage:"Working", scope:"context", turn:1 }
+    let input = Input { op:"worker", task:job, snapshots:[Snapshot { path:"a", text:"one\ntwo" }],
+        text:r#"{"action":"read","path":"a:2"}"# }
+    let read = act(input)
+    assert read.inspected == "a" && read.opened.contains("a")
+    assert read.visible.len() == 1 && read.visible[0] == 2
+    let search = act(Input { text:r#"{"action":"search","query":"two"}"#, ..input })
+    assert search.inspected.is_empty() && search.opened.is_empty() && search.visible.is_empty()
+}

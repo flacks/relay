@@ -138,10 +138,12 @@ class Relay(unittest.TestCase):
         with (
             patch.object(host, "completion", side_effect=replies),
             patch.object(host, "engine", wraps=host.engine) as engine,
+            patch.object(host, "worker_reply", wraps=host.worker_reply) as turn,
         ):
             self.run_worker()
         ops = [call.kwargs.get("op") for call in engine.call_args_list]
-        self.assertEqual(ops.count("worker"), 2)
+        self.assertEqual(turn.call_count, 2)
+        self.assertEqual(ops.count("worker"), 0 if host.WORKER else 2)
         self.assertNotIn("observed", ops)
         v = self.view()
         t = v["task"]

@@ -1,0 +1,6 @@
+Package {
+    name: "relay"
+    src: "."
+    entry: "relay.main"
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

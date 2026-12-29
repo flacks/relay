@@ -96,6 +96,7 @@ struct Decision {
     step: Step = Step {}
     changes: Vec<Snapshot> = []
     opened: Vec<str> = []
+    inspected: str = ""
     visible: Vec<u64> = []
 }
 
@@ -218,18 +219,32 @@ fn observed(job: Task, rows: Vec<Event>) -> Task {
     Task { turn: job.turn+1, progress: tool_progress(rows), ..job.clone() }
 }
 
+fn with_evidence(move d: Decision, prior: Vec<Event>) -> Decision {
+    let rows: Vec<Event> = [Event { kind: d.kind.clone(), text: d.text.clone() }]
+    for row in prior { rows.push(row.clone()) }
+    // Return run-local grants with the observation. Search hits and recall
+    // never count as having read a file or seen the lines required to edit it.
+    if d.effect == "read" {
+        d.opened.push(d.step.path.clone())
+    }
+    if d.effect == "inspect" && d.step.action == "read" {
+        d.inspected = d.step.path.split(":")[0].clone()
+        if !d.visible.is_empty() { d.opened.push(d.step.path.clone()) }
+    }
+    d.task = observed(d.task,rows)
+    d.task.rev += 1
+    d.following.push(Event { kind: "evidence", text: d.result.clone() })
+    d.result = ""
+    d
+}
+
 // A pure read already has its evidence. Return both events in order and
 // advance the same two revisions as a tool followed by a host observation.
 // Only the host can confirm edits, external results or a checkout.
 fn worker_turn(job: Task, input: Input) -> Decision {
     let d = answer(job, worker_json(input.text), input.snapshots)
     if d.effect == "read" || d.effect == "inspect" {
-        let rows: Vec<Event> = [Event { kind: d.kind.clone(), text: d.text.clone() }]
-        for row in input.events { rows.push(row.clone()) }
-        d.task = observed(d.task,rows)
-        d.task.rev += 1
-        d.following.push(Event { kind: "evidence", text: d.result.clone() })
-        d.result = ""
+        return with_evidence(move d,input.events)
     }
     if d.effect == "check" && !job.base.is_empty() {
         d.following.push(Event { kind: "testing", text: testing_label(job) })

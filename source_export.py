@@ -94,12 +94,16 @@ PROVIDER_FILES = [
     "test_providers.py",
     "web/providers.js",
 ]
-PEEK_FILES = [
+NATIVE_FILES = [
     "native/README.md",
     "native/build.sh",
     "native/check.py",
     "native/main.blood",
     "native/package.blood",
+    "native/worker/main.blood",
+    "native/worker/package.blood",
+    "native/worker/storage.blood",
+    "test_worker_store.py",
     "peek/README.md",
     "peek/browser_test.cjs",
     "peek/build.sh",
@@ -109,7 +113,7 @@ PEEK_FILES = [
     "peek/peek.js",
     "peek/view.blood",
 ]
-FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + PEEK_FILES)
+FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_FILES)
 
 
 # Curated paths through the code, checked against the selected commit during export.

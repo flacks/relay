@@ -1,0 +1,65 @@
+namespace relay
+
+// A private host request, separate from the model's Step. The checkpoint
+// never goes into a prompt, event, Decision or diagnostic.
+@derive(std.Json)
+struct WorkerTurn {
+    request: Input
+    run: i64
+    checkpoint: Checkpoint = Checkpoint {}
+}
+
+@derive(std.Json)
+struct TurnResult {
+    state: str
+    decision: Decision = Decision {}
+}
+
+// Local observations are complete here. Everything with a host side effect
+// (checkout, edits, scope requests, alerts) keeps its original transaction.
+fn resolve_turn(path: str, turn: WorkerTurn) -> TurnResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let input = turn.request
+    let job = input.task
+    if turn.run <= 0 || input.op != "worker" || job.id == 0 || job.stage != "Working" ||
+        job.rev != input.rev || job.turn == 0 || job.turn > job.budget {
+        fail bsqlite.Error.Mismatch
+    }
+    let d = act(input)
+    if d.effect == "recall" {
+        // Reserve the observation. Storage fills it from the locked snapshot.
+        d = with_evidence(move d,input.events)
+    } else if d.effect != "read" && d.effect != "inspect" {
+        return TurnResult { state: "host", decision: d }
+    }
+    if !d.error.is_empty() || !d.alert.is_empty() || d.uncertainTurn ||
+        d.following.len() != 1 || d.following[0].kind != "evidence" ||
+        (d.kind != "read" && d.kind != "list" && d.kind != "search" && d.kind != "recall") ||
+        d.task.stage != "Working" || d.task.id != job.id ||
+        d.task.rev != job.rev + 2 || d.task.turn != job.turn + 1 || d.task.turn > job.budget {
+        fail bsqlite.Error.Mismatch
+    }
+    if !save_observation(path,job,turn.run,turn.checkpoint,mut d)? {
+        return TurnResult { state: "stale" }
+    }
+    TurnResult { state: "saved", decision: d }
+}
+
+fn run_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let data = std.sys.Stdio.read_all_bytes(8000000) catch { _ => return 2 }
+    let raw = data.to_str() catch { _ => return 2 }
+    let turn = std.json.decode<WorkerTurn>(raw) catch { _ => return 2 }
+    let result = resolve_turn(args[0],turn) catch {
+        bsqlite.Error.Constraint => return 3,
+        _ => return 1
+    }
+    std.sys.Stdio.write_out(std.json.encode(result)) catch { _ => return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        run_worker()
+    }
+}

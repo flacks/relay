@@ -1,0 +1,134 @@
+namespace codex
+
+@derive(std.Json)
+struct Model {
+    worker: str = "openai"
+    model: str
+    label: str
+    live: bool = true
+    efforts: Vec<str> = []
+    speeds: Vec<str> = ["standard"]
+}
+
+priv fn capabilities(row: std.json.Value, list: str, key: str) -> Vec<str> fails { Unavailable } {
+    let .Some(values) = row.get_view(list) else {
+        if list == "serviceTiers" { return [] }
+        fail Unavailable {}
+    }
+    let .List { items } = values else { fail Unavailable {} }
+    let result = Vec.new<str>()
+    for i in 0..items.len() {
+        result.push(required_text(items.get(i),key)?)
+    }
+    result
+}
+
+// Later visible rows replace earlier ones, including on the same page.
+// The picker always presents models and modes in Relay's preferred order.
+priv fn catalog_page(mut found: std.Map<str, Model>, page: std.json.Value) -> str fails { Unavailable } {
+    let .Some(data) = page.get_view("data") else { fail Unavailable {} }
+    let .List { items } = data else { fail Unavailable {} }
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let model = required_text(row,"model")?
+        let label = match model {
+            "gpt-6.3-astra" => "GPT-6.3 Astra",
+            "gpt-6.2-astra" => "GPT-6.2 Astra",
+            _ => continue,
+        }
+        if row.get_view("hidden") is .Some(hidden) {
+            let .Some(flag) = hidden.as_bool() else { fail Unavailable {} }
+            if flag { continue }
+        }
+        let efforts = capabilities(row,"supportedReasoningEfforts","reasoningEffort")?
+        let tiers = capabilities(row,"serviceTiers","id")?
+        let entry = Model { model: model.clone(), label }
+        for effort in ["low","medium","high","xhigh","max","ultra"] {
+            if efforts.contains(effort) { entry.efforts.push(effort.clone()) }
+        }
+        if tiers.contains("priority") { entry.speeds.push("fast") }
+        if tiers.contains("ultrafast") { entry.speeds.push("ultrafast") }
+        found.insert(model,entry)
+    }
+    let .Some(next) = page.get_view("nextCursor") else { return "" }
+    if next.is_null() { return "" }
+    let .Some(cursor) = next.as_str() else { fail Unavailable {} }
+    cursor
+}
+
+fn catalog(mut client: Client) -> Vec<Model>
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let params = std.json.object()
+    params.push("refreshToken", .Bool { value: false })
+    let session = rpc(mut client, "account/read", params.finish())?
+    let .Some(account) = session.get_view("account") else { fail Unavailable {} }
+    if !account.is_object() || account.len() == 0 { fail Unavailable {} }
+
+    let found = std.Map.new<str, Model>()
+    let cursor = ""
+    for _ in 0..5 {
+        let query = std.json.object()
+        query.push("limit", std.json.Value.from_u64(100))
+        if !cursor.is_empty() { query.push("cursor", string_value(cursor)) }
+        let page = rpc(mut client,"model/list",query.finish())?
+        cursor = catalog_page(mut found,page)?
+        if cursor.is_empty() || found.len() == 2 { break }
+    }
+    let rows = Vec.new<Model>()
+    for name in ["gpt-6.3-astra","gpt-6.2-astra"] {
+        if found.get_cloned(name) is .Some(row) {
+            if !row.efforts.is_empty() { rows.push(row) }
+        }
+    }
+    rows
+}
+
+fn tier_for(rows: Vec<Model>, model: str, effort: str, speed: str) -> str fails { Unavailable } {
+    for row in rows {
+        if row.model == model && row.efforts.contains(effort) && row.speeds.contains(speed) {
+            return match speed {
+                "standard" => "default",
+                "fast" => "priority",
+                "ultrafast" => "ultrafast",
+                _ => fail Unavailable {},
+            }
+        }
+    }
+    fail Unavailable {}
+}
+
+test "catalog uses the last visible entry and filters unrecognized modes" {
+    let found = std.Map.new<str, Model>()
+    let page = std.json.Value.parse(r#"{"data":[
+        {"model":"other"},
+        {"model":"gpt-6.2-astra","supportedReasoningEfforts":[{"reasoningEffort":"low"}]},
+        {"model":"gpt-6.2-astra","extra":1,"supportedReasoningEfforts":[
+            {"reasoningEffort":"max"},{"reasoningEffort":"unknown"},
+            {"reasoningEffort":"medium"},{"reasoningEffort":"medium"}
+        ],"serviceTiers":[{"id":"ultrafast"},{"id":"priority"},{"id":"unknown"}]},
+        {"model":"gpt-6.2-astra","hidden":true}
+    ],"nextCursor":"page2"}"#)?
+    assert catalog_page(mut found,page)? == "page2"
+    assert found.len() == 1
+    let .Some(row) = found.get_cloned("gpt-6.2-astra") else { assert false; return }
+    assert row.efforts == ["medium","max"]
+    assert row.speeds == ["standard","fast","ultrafast"]
+    let rows: Vec<Model> = [row]
+    assert tier_for(rows,"gpt-6.2-astra","medium","standard")? == "default"
+    assert tier_for(rows,"gpt-6.2-astra","max","fast")? == "priority"
+    assert tier_for(rows,"gpt-6.2-astra","max","ultrafast")? == "ultrafast"
+    assert (try tier_for(rows,"gpt-6.2-astra","ultra","fast")) is .Err(_)
+    assert (try tier_for(rows,"gpt-6.3-astra","medium","fast")) is .Err(_)
+}
+
+test "catalog rejects malformed supported models and cursors" {
+    let found = std.Map.new<str, Model>()
+    for raw in [
+        r#"{"data":[{"model":"gpt-6.3-astra"}]}"#,
+        r#"{"data":[{"model":"gpt-6.3-astra","supportedReasoningEfforts":[{}]}]}"#,
+        r#"{"data":[],"nextCursor":42}"#
+    ] {
+        let page = std.json.Value.parse(raw)?
+        assert (try catalog_page(mut found,page)) is .Err(_)
+    }
+}

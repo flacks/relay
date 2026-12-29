@@ -1,7 +1,6 @@
 """Model transport tests with scripted app-server messages and disposable state."""
 
 import gzip
-import io
 import json
 import os
 import socket
@@ -12,11 +11,12 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import adapters
 import codex_rpc
 import host
+from test_codex_rpc import ACCOUNT, MODEL, PARENT, TURN, wire_client
 
 DEVICE = {
     "id": "A1",
@@ -314,28 +314,29 @@ class Providers(unittest.TestCase):
             send.assert_not_called()
 
 
+@unittest.skipUnless(codex_rpc.BINARY, "Build the native Codex client first")
 class Protocol(unittest.TestCase):
     def client(self, mode="priority"):
-        self.conn = Mock()
-        messages = [
-            {"id": 1, "result": {"account": {"type": "chatgpt"}}},
-            {
-                "id": 2,
-                "result": {
+        self.sent = []
+        calls = [
+            ("account/read", ACCOUNT),
+            (
+                "model/list",
+                {
                     "data": [
                         {
-                            "model": "gpt-6.3-astra",
+                            "model": MODEL,
                             "supportedReasoningEfforts": [{"reasoningEffort": "ultra"}],
                             "serviceTiers": [{"id": "priority"}],
                         }
                     ]
                 },
-            },
-            {
-                "id": 3,
-                "result": {
-                    "thread": {"id": "t", "ephemeral": True},
-                    "model": "gpt-6.3-astra",
+            ),
+            (
+                "thread/start",
+                {
+                    "thread": {"id": PARENT, "ephemeral": True},
+                    "model": MODEL,
                     "modelProvider": "openai",
                     "approvalPolicy": "never",
                     "sandbox": {"type": "readOnly"},
@@ -343,13 +344,15 @@ class Protocol(unittest.TestCase):
                     "reasoningEffort": "ultra",
                     "serviceTier": mode,
                 },
-            },
-            {"id": 4, "result": {"turn": {"id": "r"}}},
+            ),
+            ("turn/start", {"turn": {"id": TURN}}),
+        ]
+        messages = [
             {
                 "method": "item/completed",
                 "params": {
-                    "threadId": "t",
-                    "turnId": "r",
+                    "threadId": PARENT,
+                    "turnId": TURN,
                     "item": {
                         "type": "agentMessage",
                         "phase": "commentary",
@@ -360,8 +363,8 @@ class Protocol(unittest.TestCase):
             {
                 "method": "item/completed",
                 "params": {
-                    "threadId": "t",
-                    "turnId": "r",
+                    "threadId": PARENT,
+                    "turnId": TURN,
                     "item": {
                         "type": "agentMessage",
                         "phase": "final_answer",
@@ -371,28 +374,27 @@ class Protocol(unittest.TestCase):
             },
             {
                 "method": "turn/completed",
-                "params": {"threadId": "t", "turn": {"id": "r", "status": "completed"}},
+                "params": {
+                    "threadId": PARENT,
+                    "turn": {"id": TURN, "status": "completed"},
+                },
             },
         ]
-        stream = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
-        return codex_rpc.Client(self.conn, stream, 3)
+        return wire_client(self, self.sent, calls, messages)
 
     def test_transport(self):
-        text = self.client().complete("gpt-6.3-astra", "ultra", "fast", "test input")
+        with self.client() as client:
+            text = client.complete(MODEL, "ultra", "fast", "test input")
         self.assertEqual(text, "Final")
-        calls = [
-            json.loads(call.args[0])["params"]
-            for call in self.conn.sendall.call_args_list
-        ]
+        calls = [request["params"] for request in self.sent]
         self.assertTrue(calls[2]["ephemeral"])
         self.assertFalse(calls[2]["allowProviderModelFallback"])
         self.assertEqual(calls[3]["serviceTierForTurn"], "priority")
         self.assertEqual(calls[3]["effort"], "ultra")
+        self.assertEqual(calls[3]["input"][0]["text"], "test input")
 
     def test_unconfirmed_mode_withholds_prompt(self):
         for mode, speed in [("default", "fast"), ("priority", "ultrafast")]:
-            with self.assertRaises(codex_rpc.Unavailable):
-                self.client(mode).complete(
-                    "gpt-6.3-astra", "ultra", speed, "private content"
-                )
-            self.assertNotIn("private content", str(self.conn.sendall.call_args_list))
+            with self.client(mode) as client, self.assertRaises(codex_rpc.Unavailable):
+                client.complete(MODEL, "ultra", speed, "private content")
+            self.assertNotIn("private content", str(self.sent))

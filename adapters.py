@@ -162,7 +162,7 @@ def saved_completion(data, head, on_open):
         )
 
 
-def completion(worker, data):
+def completion(worker, data, *, on_open=None):
     selected = selection({**data, "worker": worker})
     if not live(worker):
         return json.dumps(
@@ -174,7 +174,11 @@ def completion(worker, data):
     if worker == "openai":
         with codex_rpc.connect(os.environ["RELAY_CODEX_SOCKET"]) as client:
             return client.complete(
-                selected["model"], selected["effort"], selected["speed"], data["input"]
+                selected["model"],
+                selected["effort"],
+                selected["speed"],
+                data["input"],
+                on_open=on_open,
             )
     key = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / worker).read_text().strip()
     url = os.environ["RELAY_" + worker.upper() + "_URL"]

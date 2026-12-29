@@ -1,0 +1,116 @@
+namespace codex
+
+@derive(std.Json)
+struct Request {
+    path: str
+    mode: str
+    timeoutMs: u64
+    model: str = ""
+    effort: str = ""
+    speed: str = ""
+    threadId: str = ""
+    lastTurn: str = ""
+    fork: bool = false
+}
+
+@derive(std.Json)
+struct Answer {
+    text: str
+    thread: str
+    turn: str
+}
+
+priv fn turn_input(job: Request, target: str, tier: str, prompt: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type",string_value("text"))
+    item.push("text",string_value(prompt))
+    item.push("text_elements",.List { items: std.buf.new<std.json.Value>() })
+    let input = std.buf.new<std.json.Value>()
+    input.push(item.finish())
+    let args = std.json.object()
+    args.push("threadId",string_value(target))
+    args.push("environments",.List { items: std.buf.new<std.json.Value>() })
+    args.push("input",.List { items: input })
+    args.push("effort",string_value(job.effort))
+    args.push("serviceTierForTurn",string_value(tier))
+    args.finish()
+}
+
+priv fn answer(mut client: Client, target: str, turn: str) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let text = ""
+    loop {
+        let msg = next_frame(mut client)?
+        let method = required_text(msg,"method")?
+        if method != "item/completed" && method != "turn/completed" { continue }
+        let data = property(msg,"params")?
+        if required_text(data,"threadId")? != target { continue }
+        if method == "item/completed" {
+            if required_text(data,"turnId")? != turn { continue }
+            let item = property(data,"item")?
+            if required_text(item,"type")? != "agentMessage" { continue }
+            let phase = optional(item,"phase")
+            if phase.is_null() || phase.as_str() == .Some("final_answer") || phase.as_str() == .Some("finalAnswer") {
+                text = required_text(item,"text")?.trim()
+            }
+            continue
+        }
+        let completed = property(data,"turn")?
+        if required_text(completed,"id")? != turn { continue }
+        if required_text(completed,"status")? != "completed" || text.is_empty() || text.len() > 64000 {
+            fail Unavailable {}
+        }
+        if completed.get_view("items") is .Some(items) {
+            let .List { items: entries } = items else { fail Unavailable {} }
+            for i in 0..entries.len() {
+                if !text_item(entries.get(i)) { fail Unavailable {} }
+            }
+        }
+        return text
+    }
+}
+
+// The first frame contains only route and session metadata. Even a short
+// prompt stays with the caller until the thread is verified and the host
+// has had a chance to cancel an obsolete run.
+priv fn header() -> Request needs { std.sys.Stdio } fails { Unavailable } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 4096 {
+        let n = std.sys.Stdio.read_in_max(mut bytes,4096-bytes.len()) catch { _ => fail Unavailable {} }
+        if n == 0 { fail Unavailable {} }
+        if bytes.view_of()[bytes.len()-1] == 10 {
+            let raw = bytes.to_str() catch { _ => fail Unavailable {} }
+            return std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+        }
+    }
+    fail Unavailable {}
+}
+
+fn run() -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Unavailable } {
+    let job = header()?
+    validate(job)?
+    let client = Client { wire: dial(job.path,job.timeoutMs)? }
+    defer shutdown(move client)
+    initialize(mut client)?
+    let rows = catalog(mut client)?
+    if job.mode == "models" { return std.json.encode(rows) }
+    let tier = tier_for(rows,job.model,job.effort,job.speed)?
+    let target = open_thread(mut client,job,tier)?
+    std.sys.Stdio.write_out("${std.json.encode(target)}\n") catch { _ => fail Unavailable {} }
+    let data = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail Unavailable {} }
+    if data.is_empty() { fail Unavailable {} }
+    let prompt = data.to_str() catch { _ => fail Unavailable {} }
+    let result = rpc(mut client,"turn/start",turn_input(job,target,tier,prompt))?
+    let turn = required_text(property(result,"turn")?,"id")?
+    if job.mode == "saved" && !saved_id(turn) { fail Unavailable {} }
+    let text = answer(mut client,target,turn)?
+    std.json.encode(Answer { text, thread: target, turn })
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let result = run() catch { Unavailable {} => return 1 }
+        std.sys.Stdio.write_out(result) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

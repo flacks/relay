@@ -89,6 +89,12 @@ ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
 PROVIDER_FILES = [
     "LICENSE",
     "codex_rpc.py",
+    "native/codex/catalog.blood",
+    "native/codex/main.blood",
+    "native/codex/package.blood",
+    "native/codex/rpc.blood",
+    "native/codex/sessions.blood",
+    "native/codex/transport.blood",
     "test_codex_rpc.py",
     "test_sessions.py",
     "test_providers.py",
@@ -142,7 +148,7 @@ ROUTES = {
         (
             "Model",
             "adapters.py",
-            "def completion(worker, data):",
+            "def completion(",
             "Relay sends the request to the selected provider only. Unconfigured connections simulate a reply.",
         ),
         (
@@ -214,6 +220,38 @@ ROUTES = {
             "context.blood",
             "Approved project skill:",
             "The context builder bounds each selected skill before adding it to the prompt.",
+        ),
+    ],
+    "Codex session": [
+        (
+            "Catalog",
+            "native/codex/catalog.blood",
+            "fn catalog(",
+            "Relay checks the signed-in account and the model options available on this connection.",
+        ),
+        (
+            "Thread",
+            "native/codex/sessions.blood",
+            "fn confirm_open(",
+            "The client checks the requested model, speed, effort and read-only sandbox before releasing any prompt.",
+        ),
+        (
+            "Fork",
+            "native/codex/sessions.blood",
+            "fn position(",
+            "When a fork has new turn IDs, Relay compares the child length with the saved cutoff in the original thread.",
+        ),
+        (
+            "Stop",
+            "host.py",
+            "def check_before_turn(",
+            "A stopped or replaced worker cannot release the task prompt after the thread opens.",
+        ),
+        (
+            "Answer",
+            "native/codex/main.blood",
+            "fn answer(",
+            "Only the matching completed turn can supply a final answer to the task.",
         ),
     ],
 }

@@ -1,0 +1,141 @@
+namespace codex
+
+// Every frame includes its terminating LF in the byte budget. Keep unread
+// bytes in the wire so one recv can contain the end of one reply and the
+// start of the next, even when a UTF-8 character spans two reads.
+priv const FRAME_LIMIT: u64 = 4_194_304
+
+struct Wire {
+    fd: std.os.Fd
+    deadline: u64
+    buffer: [u8; 16384] = [0; 16384]
+    first: u64 = 0
+    end: u64 = 0
+}
+
+fn close_wire(move wire: Wire) needs { std.os.Libc } {
+    match wire { Wire { fd, .. } => std.os.close_quiet(move fd) }
+}
+
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { Unavailable } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Unavailable {} }
+    deadline - now
+}
+
+fn dial(path: str, timeout_ms: u64) -> Wire needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    if timeout_ms == 0 || timeout_ms > 180000 { fail Unavailable {} }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    loop {
+        let _ = time_left(deadline)?
+        let fd = std.os.unix_connect_nonblocking(path) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINPROGRESS { fail Unavailable {} }
+                // A full Unix listener has no connected descriptor to poll.
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(time_left(deadline)?, 5000000u64)))
+                continue
+            }
+        }
+        errdefer std.os.close_quiet(move fd)
+        let _ = time_left(deadline)?
+        return Wire { fd, deadline }
+    }
+}
+
+// Poll only after a nonblocking operation would wait. A hangup may still
+// carry the final bytes, so let recv drain it before treating EOF as failure.
+priv fn wait_ready(wire: Wire, interest: i16) needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    loop {
+        let ms = std.os.remaining_ms(wire.deadline,std.sys.Clock.now())
+        if ms == 0 { fail Unavailable {} }
+        let fds = std.os.poll_batch_fd(wire.fd.borrow(),interest)
+        let n = std.os.Libc.poll(mut fds,std.ffi.CNfds.from_u64(1),ms) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail Unavailable {}
+            }
+        }
+        if n == 0 { fail Unavailable {} }
+        return
+    }
+}
+
+fn send(mut wire: Wire, raw: str) needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    if raw.len() >= FRAME_LIMIT || raw.contains("\n") { fail Unavailable {} }
+    let line = "$raw\n"
+    let bytes: [u8] = line
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let _ = time_left(wire.deadline)?
+        let n = std.os.send(wire.fd,bytes[pos..bytes.len]) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail Unavailable {} }
+                wait_ready(wire,std.os.POLLOUT)?
+                continue
+            }
+        }
+        if n == 0 { fail Unavailable {} }
+        pos += n
+    }
+    let _ = time_left(wire.deadline)?
+}
+
+fn receive(mut wire: Wire) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let frame = std.bytes.Bytes.new()
+    loop {
+        let _ = time_left(wire.deadline)?
+        if wire.first == wire.end {
+            let n = std.os.recv(wire.fd,mut wire.buffer) catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EAGAIN { fail Unavailable {} }
+                    wait_ready(wire,std.os.POLLIN)?
+                    continue
+                }
+            }
+            if n == 0 { fail Unavailable {} }
+            wire.first = 0
+            wire.end = n
+        }
+        let chunk = wire.buffer[wire.first..wire.end]
+        let size = std.bytes.find_byte(chunk,0,chunk.len,10)
+        if frame.len() + size >= FRAME_LIMIT { fail Unavailable {} }
+        frame.push_bytes(chunk[0..size])
+        let complete = size < chunk.len
+        wire.first += size
+        if complete {
+            wire.first += 1
+            let line = frame.to_str() catch { _ => fail Unavailable {} }
+            let _ = time_left(wire.deadline)?
+            return line
+        }
+    }
+}
+
+test "a split UTF-8 character and the next frame survive the same read" {
+    provide { std.os.Libc, std.sys.Clock.Test } {
+        let (a,b) = std.os.unix_pair_nonblocking()?
+        let wire = Wire { fd: a, deadline: 1000000 }
+        defer close_wire(move wire)
+        defer std.os.close_quiet(move b)
+        wire.buffer[0] = 0xc3
+        wire.end = 1
+        std.os.send_all(b,[0xa9,10,65,10])?
+        assert receive(mut wire)? == "é"
+        assert receive(mut wire)? == "A"
+    }
+}
+
+test "pending frames and writes still obey the original deadline" {
+    provide { std.os.Libc, std.sys.Clock.Test } {
+        let (a,b) = std.os.unix_pair_nonblocking()?
+        let wire = Wire { fd: a, deadline: 1000000 }
+        defer close_wire(move wire)
+        defer std.os.close_quiet(move b)
+        assert (try send(mut wire,"first\nsecond")) is .Err(_)
+        std.os.send_all(b,b"first\nsecond\n")?
+        assert receive(mut wire)? == "first"
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert (try receive(mut wire)) is .Err(_)
+        assert (try send(mut wire,"late")) is .Err(_)
+    }
+}

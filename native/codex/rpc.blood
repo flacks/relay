@@ -1,0 +1,92 @@
+namespace codex
+
+@derive(Copy)
+struct Unavailable {}
+
+struct Client {
+    wire: Wire
+    counter: u64 = 0
+}
+
+fn shutdown(move client: Client) needs { std.os.Libc } {
+    match client { Client { wire, .. } => close_wire(move wire) }
+}
+
+fn string_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn property(obj: std.json.Value, key: str) -> std.json.Value fails { Unavailable } {
+    obj.get(key) catch { _ => fail Unavailable {} }
+}
+
+fn optional(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) catch { NotFound {} => .Null }
+}
+
+fn required_text(obj: std.json.Value, key: str) -> str fails { Unavailable } {
+    let .Some(text) = property(obj,key)?.as_str() else { fail Unavailable {} }
+    if text.is_empty() { fail Unavailable {} }
+    text
+}
+
+fn element(list: std.json.Value, index: u64) -> std.json.Value fails { Unavailable } {
+    list.at(index) catch { _ => fail Unavailable {} }
+}
+
+fn text_item(item: std.json.Value) -> bool {
+    let kind = optional(item,"type").as_str() ?? ""
+    kind == "agentMessage" || kind == "userMessage" || kind == "reasoning" || kind == "contextCompaction"
+}
+
+// A server request, automatic fallback, error or unexpected tool invalidates
+// the entire response, including an answer already seen on this connection.
+fn check_frame(raw: str) -> std.json.Value fails { Unavailable } {
+    let msg = std.json.decode<std.json.Value>(raw) catch { _ => fail Unavailable {} }
+    if !msg.is_object() || msg.get_view("error") is .Some(_) { fail Unavailable {} }
+    if msg.get_view("id") is .Some(_) {
+        if msg.get_view("method") is .Some(_) || msg.get_view("result") is .None { fail Unavailable {} }
+    } else {
+        let method = required_text(msg,"method")?
+        if method == "error" || method == "model/rerouted" { fail Unavailable {} }
+        if method == "item/started" || method == "item/completed" {
+            if !text_item(property(property(msg,"params")?,"item")?) { fail Unavailable {} }
+        }
+    }
+    msg
+}
+
+fn next_frame(mut client: Client) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    check_frame(receive(mut client.wire)?)?
+}
+
+fn rpc(mut client: Client, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    client.counter += 1
+    let request = std.json.object()
+    request.push("id",std.json.Value.from_u64(client.counter))
+    request.push("method",string_value(method))
+    request.push("params",params)
+    send(mut client.wire,request.finish().encode())?
+    loop {
+        let msg = next_frame(mut client)?
+        if msg.get_view("id") is .None { continue }
+        if property(msg,"id")?.as_u64() != .Some(client.counter) { fail Unavailable {} }
+        return property(msg,"result")?
+    }
+}
+
+fn initialize(mut client: Client) needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let raw = r#"{"clientInfo":{"name":"relay","version":"0.1.0"},"capabilities":{"experimentalApi":true}}"#
+    let params = std.json.decode<std.json.Value>(raw) catch { _ => fail Unavailable {} }
+    let _ = rpc(mut client,"initialize",params)?
+    send(mut client.wire,r#"{"method":"initialized"}"#)?
+}
+
+test "reject server requests, unexpected tools and ambiguous replies" {
+    for frame in [r#"{"id":1,"method":"approval","result":{}}"#,
+                  r#"{"id":1,"error":{},"result":{}}"#,r#"{"method":"model/rerouted"}"#,
+                  r#"{"method":"item/started","params":{"item":{"type":"commandExecution"}}}"#] {
+        assert (try check_frame(frame)) is .Err(_)
+    }
+    assert (try check_frame(r#"{"id":1,"result":{}}"#)) is .Ok(_)
+}

@@ -3,6 +3,7 @@ Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 Rebuild with `blood build --release -o relay` before running `python3 -m unittest`.
+For the Codex adapter, run `mkdir -p build && (cd native/codex && blood check && blood test && blood build --release -o ../../build/relay-codex)` before the Python tests. Wire fixtures use disposable Unix sockets.
 Test browser changes with `python3 browser_test.py` using Playwright and Chromium.
 Use disposable snapshots and mocked providers by default. Keep state, credentials and personal transcripts out of Git.
 For Folio and Parcel, generate the Nix tool manifest and set `RELAY_BUILD_TOOLS` as described in README.md. Verify both compiler and runtime isolation before running generated edits.

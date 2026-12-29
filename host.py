@@ -1575,14 +1575,18 @@ def inspect_task(args):
     return decision["result"]
 
 
-def saved_reply(tid, run_id, request, head):
+def check_before_turn(tid, run_id):
     def check_active(_target):
         # Recheck after opening the provider, outside any long-held DB lock.
         with transaction() as c:
             if task(c, tid)["stage"] != "Working" or last_start(c, tid) != run_id:
                 raise ValueError("Run stopped.")
 
-    return adapters.saved_completion(request, head, check_active)
+    return check_active
+
+
+def saved_reply(tid, run_id, request, head):
+    return adapters.saved_completion(request, head, check_before_turn(tid, run_id))
 
 
 def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
@@ -1685,6 +1689,10 @@ def work(tid, run_id, opened=None):
                     "newThread": thread,
                     "newTurn": turn,
                 }
+            elif t["worker"] == "openai" and adapters.live("openai"):
+                raw = completion(
+                    "openai", request, on_open=check_before_turn(tid, run_id)
+                )
             else:
                 raw = completion(t["worker"], request)
             state, d = worker_reply(t, run_id, raw, files, opened, visible, checkpoint)

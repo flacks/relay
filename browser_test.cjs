@@ -1040,9 +1040,14 @@ const assert = require("node:assert/strict");
             text.split("\n")[s.line - 1],
           );
         }
+        const previous = route.steps.at(-2);
+        if (previous) {
+          await button("Previous step").click();
+          await p.locator("#which").filter({ hasText: previous.name }).waitFor();
+          assert.equal(await p.locator("#path").textContent(), previous.path);
+          assert.equal(await target.getAttribute("data-line"), String(previous.line));
+        }
       }
-      await button("Previous step").click();
-      await p.locator("#which").filter({ hasText: "Select" }).waitFor();
       for (const w of [320, 390, 510, 620, 800, 876, 920, 1220, 1560, 390]) {
         await viewport(w);
         await p.waitForFunction(() => {

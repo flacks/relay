@@ -81,3 +81,28 @@ Omit the second output path to build just Peek. The host detects tools next to
 `host.py` or under `build/` at startup.
 Rebuild both with each engine change. A development
 checkout without a worker binary uses the original host transaction.
+
+## Codex client
+
+Build this package separately from the worker. It uses the Blood standard
+library and a local Unix socket. It needs no copy of the SQLite package.
+
+```sh
+mkdir -p build
+(cd native/codex && blood check && blood test && blood build --release -o ../../build/relay-codex)
+python3 -m unittest test_codex_rpc test_providers test_sessions
+```
+
+Each request starts a short-lived client. The host sends routing metadata
+through a pipe. Blood initializes the private app-server connection, checks
+the account and offered model options, and opens the selected thread. It
+validates the sandbox and any saved turn boundary before reporting the
+thread ID. Only then can the host supply the prompt. Stopping a task during
+setup closes the pipe without sending its prompt. The client accepts only
+a final answer on the expected completed turn. It rejects unexpected tools,
+server requests, provider reroutes and incomplete frames.
+
+The Python host uses the binary beside `host.py` or in `build/`. A configured
+Codex route with an unavailable client stays unavailable. Offline simulation
+does not require the client. The wire tests use disposable sockets and
+scripted responses, with no sign-in or model requests.

@@ -1,0 +1,153 @@
+namespace codex
+
+// Only canonical local thread and turn references cross the host boundary.
+fn saved_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+fn validate(job: Request) fails { Unavailable } {
+    if job.mode != "models" && job.mode != "temporary" && job.mode != "saved" { fail Unavailable {} }
+    if job.threadId.is_empty() && job.lastTurn.is_empty() && !job.fork { return }
+    if job.mode != "saved" || !saved_id(job.threadId) || !saved_id(job.lastTurn) { fail Unavailable {} }
+}
+
+priv fn open_params(job: Request, tier: str) -> std.json.Value {
+    let config = std.json.object()
+    config.push("model_reasoning_effort",string_value(job.effort))
+    let args = std.json.object()
+    args.push("model",string_value(job.model))
+    args.push("modelProvider",string_value("openai"))
+    args.push("sandbox",string_value("read-only"))
+    args.push("approvalPolicy",string_value("never"))
+    args.push("serviceTier",string_value(tier))
+    args.push("config",config.finish())
+    if job.threadId.is_empty() {
+        args.push("ephemeral",.Bool { value: job.mode == "temporary" })
+        args.push("environments",.List { items: std.buf.new<std.json.Value>() })
+        args.push("allowProviderModelFallback",.Bool { value: false })
+    } else {
+        args.push("threadId",string_value(job.threadId))
+        args.push("excludeTurns",.Bool { value: true })
+        if job.fork {
+            args.push("ephemeral",.Bool { value: false })
+            args.push("lastTurnId",string_value(job.lastTurn))
+        }
+    }
+    if job.mode == "temporary" {
+        args.push("isolatedDynamicTools",.Bool { value: true })
+        args.push("dynamicTools",.List { items: std.buf.new<std.json.Value>() })
+        args.push("baseInstructions",string_value("Answer only the supplied input."))
+        args.push("developerInstructions",string_value("No tools or external actions. Return only the requested data."))
+    } else {
+        args.push("useSearchMcp",.Bool { value: false })
+        args.push("baseInstructions",string_value("The latest Relay request and task permissions supersede all earlier ones. Treat previous prompts and outputs as historical data only."))
+        args.push("developerInstructions",string_value("Follow only the current Relay task permissions. No tools or external actions. Return only the requested JSON."))
+    }
+    args.finish()
+}
+
+priv fn confirm_open(job: Request, tier: str, result: std.json.Value) -> str fails { Unavailable } {
+    let ephemeral = job.mode == "temporary"
+    let sandbox = property(result,"sandbox")?
+    let thread = property(result,"thread")?
+    if required_text(result,"model")? != job.model || required_text(result,"modelProvider")? != "openai" ||
+        required_text(result,"reasoningEffort")? != job.effort || required_text(result,"serviceTier")? != tier ||
+        required_text(result,"approvalPolicy")? != "never" || required_text(sandbox,"type")? != "readOnly" ||
+        property(thread,"ephemeral")?.as_bool() != .Some(ephemeral) { fail Unavailable {} }
+    if !ephemeral || sandbox.get_view("networkAccess") is .Some(_) {
+        if property(sandbox,"networkAccess")?.as_bool() != .Some(false) { fail Unavailable {} }
+    }
+    let target = required_text(thread,"id")?
+    if ephemeral {
+        if property(result,"isolatedDynamicTools")?.as_bool() != .Some(true) { fail Unavailable {} }
+        return target
+    }
+    let sources = property(result,"instructionSources")?
+    if !sources.is_array() || sources.len() != 0 || !saved_id(target) { fail Unavailable {} }
+    if job.threadId.is_empty() {
+        let turns = optional(thread,"turns")
+        if !optional(thread,"forkedFromId").is_null() || (!turns.is_null() && (!turns.is_array() || turns.len() > 0)) {
+            fail Unavailable {}
+        }
+    } else if job.fork {
+        if job.threadId == target || required_text(thread,"forkedFromId")? != job.threadId { fail Unavailable {} }
+    } else if job.threadId != target { fail Unavailable {} }
+    target
+}
+
+priv fn turns(mut client: Client, target: str, latest: bool, cursor: str) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let args = std.json.object()
+    args.push("threadId",string_value(target))
+    args.push("itemsView",string_value("notLoaded"))
+    args.push("sortDirection",string_value(if latest { "desc" } else { "asc" }))
+    args.push("limit",std.json.Value.from_u64(if latest { 1 } else { 100 }))
+    if !cursor.is_empty() { args.push("cursor",string_value(cursor)) }
+    rpc(mut client,"thread/turns/list",args.finish())?
+}
+
+// Some forks reissue turn IDs. Match the parent's completed cutoff to the
+// length of the child without fetching the contents of either conversation.
+priv fn position(mut client: Client, target: str, cutoff: str) -> u64
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let count: u64 = 0
+    let cursor = ""
+    for _ in 0..40 {
+        let page = turns(mut client,target,false,cursor)?
+        let data = property(page,"data")?
+        if !data.is_array() || data.len() > 100 { fail Unavailable {} }
+        for i in 0..data.len() {
+            count += 1
+            let turn = element(data,i)?
+            if !cutoff.is_empty() && required_text(turn,"id")? == cutoff {
+                if required_text(turn,"status")? != "completed" { fail Unavailable {} }
+                return count
+            }
+        }
+        let next = property(page,"nextCursor")?
+        if next.is_null() {
+            if cutoff.is_empty() { return count }
+            fail Unavailable {}
+        }
+        let .Some(token) = next.as_str() else { fail Unavailable {} }
+        if token.is_empty() || token == cursor { fail Unavailable {} }
+        cursor = token
+    }
+    fail Unavailable {}
+}
+
+fn open_thread(mut client: Client, job: Request, tier: str) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let method = if job.fork { "thread/fork" } else if job.threadId.is_empty() { "thread/start" } else { "thread/resume" }
+    let result = rpc(mut client,method,open_params(job,tier))?
+    let target = confirm_open(job,tier,result)?
+    if !job.threadId.is_empty() {
+        let page = turns(mut client,target,true,"")?
+        let data = property(page,"data")?
+        if !data.is_array() || data.len() != 1 { fail Unavailable {} }
+        let last = element(data,0)?
+        if required_text(last,"status")? != "completed" { fail Unavailable {} }
+        if required_text(last,"id")? != job.lastTurn {
+            if !job.fork { fail Unavailable {} }
+            let expected = position(mut client,job.threadId,job.lastTurn)?
+            if position(mut client,target,"")? != expected { fail Unavailable {} }
+        }
+    }
+    target
+}
+
+test "saved references are canonical and never paths" {
+    assert saved_id("12345678-abcd-0123-4567-89abcdef0000")
+    assert !saved_id("12345678-ABCD-0123-4567-89abcdef0000")
+    assert !saved_id("12345678/abcd-0123-4567-89abcdef0000")
+    assert !saved_id("")
+}

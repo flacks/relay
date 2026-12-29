@@ -1,0 +1,6 @@
+Package {
+    name: "codex"
+    src: "."
+    entry: "codex.main"
+    ffi: Ffi {}
+}

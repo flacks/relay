@@ -6,12 +6,14 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. The [native tools](native/README.md) read the Peek board, commit worker starts and edits to SQLite and pause interrupted runs. Python serves HTTP, runs model and Git adapters and coordinates the remaining database writes.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles task rules, context, tools and the Codex protocol. The [native tools](native/README.md) read Peek, commit starts and edits to SQLite and pause interrupted runs. Python serves HTTP and coordinates workers, Git and remaining writes.
 
 ```sh
 blood check
 blood test
 blood build --release -o relay
+mkdir -p build
+(cd native/codex && blood build --release -o ../../build/relay-codex)
 python3 -m unittest -v
 python3 host.py
 ```
@@ -56,7 +58,7 @@ New tasks default to **GPT-6.3 Astra · Medium · Standard**. Choose Fast, Max o
 
 Configure the host process for each live connection. Check the destination shown before each **Ask** or **Start**. Cloud requests can include code, task history and approved project rules.
 
-- **OpenAI** uses a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
+- **OpenAI** requires `relay-codex` and a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
 - **Strata** uses `RELAY_STRATA=live`, the local chat completions URL in `RELAY_STRATA_URL` and the `strata` credential.
 - **SubQ** uses the proxy’s chat completions URL in `RELAY_SUBQ_URL` and the `subq` credential. The proxy forwards requests to SubQ.
 

@@ -1,37 +1,36 @@
 # Peek
 
-Open `/peek/` for a read-only view of unfinished tasks. Each bar shows that
-stage’s share of open work. **Waiting** groups paused and blocked tasks. Select a bar twice to filter and reset. Each link opens the task’s Activity tab.
+Open `/peek/` to triage unfinished work. Pick a project, then select a stage.
+Bars show that project’s stage totals. Select the stage again to clear it or
+choose **Reset filters** to see everything. A selected project stays selected
+even when its last task closes.
 
 Select **Review** to filter the tasks. Open a task in **Activity**, then switch
 to **Changes** to [review and export the edit](../README.md#run-locally).
 
-The page requests `GET /api/peek` when it becomes visible and every 20 seconds
-while visible. It needs only the ID, stage, priority flag, title and project of
-each open task. Titles are visible on this screen. The last view stays in
-memory if a request fails and disappears when the page closes.
+The queue puts reviews first, then waiting, ready and working tasks. **Waiting**
+groups blocked and paused tasks. Pinned tasks lead each stage.
+
+Peek reads `GET /api/peek` on return and every 20 seconds while visible.
+Offline, the last view stays in memory until you close the page. Blood owns
+the filters, counts and queue order. The browser paints the chart, mirrors
+controls and keeps native task links available if WebAssembly fails. Titles
+remain in the browser, outside the WASM module.
 
 ## Build
 
-Use Blood 0.0.25, LLVM’s `wasm-ld` and a local checkout of
-[Blood at 427981f](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46).
+Use Blood 0.0.26, LLVM’s `wasm-ld` and the matching
+[Blood source](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d).
 From the Relay repository root, run
 
 ```sh
 BLOOD_SOURCE=/path/to/blood BLOOD_WASM_LD="$(command -v wasm-ld)" bash peek/build.sh
 ```
 
-The script builds the UI in a temporary workspace. A local Relay host reads the
-result from `build/peek`. Packaging can pass a different destination as the
-first argument and install the result under `web/peek`. Keep `BLOOD-LICENSE.txt`
-alongside the generated module and the four upstream JavaScript files.
-
-The Blood [ui.web adapter](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/pkg/ui/web/README.md)
-handles surface layout and produces drawing commands and text runs. The
-read-only surface uses the host's UTF-8 input channel to receive stage names.
-The browser paints with Canvas 2D and mirrors the metrics as native buttons.
-Links and selectable titles remain usable if WebAssembly fails. Only Peek’s
-document needs `'wasm-unsafe-eval'` in its script policy.
+The script stages the upstream `ui.web` host and adds one read-only data plane
+for the ordered rows and project list. It writes to `build/peek` or the first
+argument. Keep `BLOOD-LICENSE.txt` with the assets. Only Peek needs
+`'wasm-unsafe-eval'` in its script policy.
 
 ## Test
 
@@ -41,6 +40,5 @@ With Playwright available to Node and Chromium installed, run
 CHROMIUM="$(command -v chromium)" node peek/browser_test.cjs
 ```
 
-The test intercepts every request and supplies synthetic data. Set `PEEK_SHOTS`
-to an existing directory to save phone and desktop screenshots. Pass the path
-of a packaged asset directory as the first argument to test those files.
+The test intercepts all requests with synthetic data. Pass an asset directory
+as the first argument. Set `PEEK_SHOTS` to save screenshots.

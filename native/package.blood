@@ -1,0 +1,6 @@
+Package {
+    name: "peek"
+    src: "."
+    entry: "peek.main"
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+}

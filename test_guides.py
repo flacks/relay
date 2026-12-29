@@ -28,6 +28,11 @@ def snapshot(rev="a", body=RULE):
     )
 
 
+def passages(body):
+    (spans,) = host.engine("guide-spans", bodies=[body])
+    return list(guides.passages(body, spans))
+
+
 def find(card, query=""):
     return host.find_guides(card["id"], card["rev"], query)
 
@@ -236,10 +241,10 @@ class Guides(unittest.TestCase):
             "## Timezones\nRecord the offset before trying again.\n"
         )
         self.assertEqual(
-            [(line, text) for line, _, text, _ in guides.passages(body)],
+            [(line, text) for line, _, text, _ in passages(body)],
             [(10, RULE), (13, "Record the offset before trying again.")],
         )
-        self.assertFalse(list(guides.passages("\n---\nprivate: SECRET")))
+        self.assertFalse(passages("\n---\nprivate: SECRET"))
         task = self.new("Other work")
         host.LIBRARY = library.Library(
             {
@@ -254,6 +259,53 @@ class Guides(unittest.TestCase):
         self.assertEqual(hit["text"], "Record the offset before trying again.")
         self.assertEqual(find(task, "clock timer")[0]["text"], RULE)
         self.assertEqual(find(task, "timezones missing"), [])
+
+    def test_spans_preserve_unicode_headings_and_exact_utf8_boundaries(self):
+        line = "🌱" * 139
+        body = (
+            "\ufeff---\nname: hidden\n---\n"
+            "\u3000##\u00a0Straße\u3000\n"
+            + line
+            + "\nabc\n日本語\n"
+            + "é" * 281
+            + "\n> hidden\n"
+            + "## Lessons from reviews\n- Trailing space  \n- Separate"
+        )
+        self.assertEqual(
+            passages(body),
+            [
+                (5, 6, line + "\nabc", "Straße"),
+                (7, 7, "日本語", "Straße"),
+                (11, 11, "- Trailing space  ", "Lessons from reviews"),
+                (12, 12, "- Separate", "Lessons from reviews"),
+            ],
+        )
+
+    def test_search_batches_exact_ranges_and_rechecks_selection(self):
+        text = "## Straße\nVerify the Zürich boundary without sending metadata."
+        docs = [
+            {
+                "path": f"dev/guide-{i:02d}/SKILL.md",
+                "text": text if i == 24 else "Unrelated.",
+            }
+            for i in range(25)
+        ]
+        host.LIBRARY = library.Library({"revision": "e" * 40, "files": docs})
+        task = self.new("Unrelated")
+        with patch.object(host, "engine", wraps=host.engine) as engine:
+            (hit,) = find(task, "STRASSE ZÜRICH")
+            batches = [
+                len(call.kwargs["bodies"])
+                for call in engine.call_args_list
+                if call.args and call.args[0] == "guide-spans"
+            ]
+            self.assertEqual(batches, [12, 12, 1])
+            self.assertEqual(hit["id"], "dev/guide-24")
+            self.assertEqual(hit["line"], 2)
+            self.assertEqual(hit["text"], text.splitlines()[1])
+            self.assertFalse(view(task)["guides"])
+            ready = attach(task, hit)
+            self.assertEqual(view(ready)["guides"][0]["text"], hit["text"])
 
     def test_task_and_path_evidence_with_two_excerpt_budget(self):
         card = self.new(TITLE)

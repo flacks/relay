@@ -7,11 +7,10 @@ const summary = $("#summary"),
   canvas = $("canvas"),
   filters = $("[role=group]");
 const status = $("[role=status]");
-const order = ["Review", "Working", "Waiting", "Ready"];
-const group = ({ stage }) =>
-  stage === "Blocked" || stage === "Paused" ? "Waiting" : stage;
+const project = $("#project"),
+  reset = $("#reset");
+const decoder = new TextDecoder("utf-8", { fatal: true });
 let ui,
-  selected = "",
   tasks = [],
   last,
   timer,
@@ -24,34 +23,28 @@ function element(tag, text) {
 }
 
 // Keep native links and text selection, including when WebAssembly isn't available.
-function list() {
-  const rows = tasks.filter((t) => !selected || selected === group(t));
-  $("#title").textContent = selected || "Open tasks";
+function list(rows, stage = "") {
+  $("#title").textContent = (stage || "Open tasks") + " · " + rows.length;
   $("#empty").hidden = rows.length > 0;
-  $("#empty").textContent = selected
+  $("#empty").textContent = stage
     ? "No tasks in this stage."
     : "All caught up.";
-  for (const button of filters.children)
-    button.setAttribute(
-      "aria-pressed",
-      String(button.dataset.stage === selected),
-    );
   const focused = document.activeElement?.closest("li a")?.hash;
-  $("ul").replaceChildren(
-    ...rows.map((t) => {
-      const link = element("a", "");
-      link.href = "/#task/" + t.id + "/activity";
-      link.dataset.stage = t.stage;
-      link.append(
-        element("span", t.stage),
-        element("strong", t.title),
-        element("small", (t.priority ? "★ " : "") + t.project + " · #" + t.id),
-      );
-      const row = element("li", "");
-      row.append(link);
-      return row;
-    }),
-  );
+  const links = document.createDocumentFragment();
+  for (const t of rows) {
+    const link = element("a", "");
+    link.href = "/#task/" + t.id + "/activity";
+    link.dataset.stage = t.stage;
+    link.append(
+      element("span", t.stage),
+      element("strong", t.title),
+      element("small", (t.priority ? "★ " : "") + t.project + " · #" + t.id),
+    );
+    const row = element("li", "");
+    row.append(link);
+    links.append(row);
+  }
+  $("ul").replaceChildren(links);
   if (focused)
     Array.from(document.links)
       .find((a) => a.hash === focused)
@@ -70,37 +63,81 @@ function paint() {
   drawQuads2d(ctx, frame, w, h, ratio);
   labels(ctx, frame.runs, w, h, ratio, "all", false);
   // Mirror Blood's metrics with native controls for keyboard and touch.
-  if (frame.runs.length !== order.length * 2) throw Error();
-  for (const [i, stage] of order.entries()) {
-    if (frame.runs[i * 2].text !== stage) throw Error();
-    const button = filters.children[i];
-    const value = frame.runs[2 * i + 1].text;
-    button.setAttribute("aria-label", stage + " · " + value);
+  if (frame.runs.length !== filters.children.length * 2) throw Error();
+  for (const [i, button] of Array.from(filters.children).entries()) {
+    button.dataset.stage = frame.runs[i * 2].text;
+    button.setAttribute(
+      "aria-label",
+      button.dataset.stage + " · " + frame.runs[i * 2 + 1].text,
+    );
   }
 }
 
 function fallback() {
   ui?.close();
   ui = null;
-  summary.hidden = true;
+  summary.hidden = $("#toolbar").hidden = true;
   $("#notice").hidden = false;
-  selected = "";
-  if (last) list();
+  if (last) list(tasks);
 }
+
+function update(action) {
+  if (!ui || !last) return;
+  try {
+    if (!ui.edit(performance.now(), 0n, 0, 0, 0, JSON.stringify(action)))
+      throw Error();
+    // Copy before step(), which may invalidate the WASM view.
+    const view = JSON.parse(decoder.decode(ui.projection()));
+    summary.hidden = $("#toolbar").hidden = false;
+    paint();
+    for (const button of filters.children)
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.stage === view.stage),
+      );
+    if (action.op !== "stage") {
+      project.replaceChildren(new Option("All projects · " + tasks.length, ""));
+      for (const { name, count } of view.projects)
+        project.add(new Option(name + " · " + count, name));
+    }
+    project.value = view.project;
+    reset.disabled = !view.stage && !view.project;
+    list(
+      view.rows.map((i) => tasks[i]),
+      view.stage,
+    );
+  } catch {
+    fallback();
+  }
+}
+
+function sync() {
+  if (!ui) return list(tasks);
+  update({
+    op: "snapshot",
+    tasks: tasks.map(({ stage, project, priority }) => ({
+      stage,
+      project,
+      priority,
+    })),
+  });
+}
+
+project.onchange = () => update({ op: "project", value: project.value });
+reset.onclick = () => {
+  update({ op: "reset" });
+  project.focus();
+};
 
 async function chart() {
   try {
     const data = await fetch("surface.wasm");
     if (!data.ok) throw Error();
     ui = await openWindow(await data.arrayBuffer(), 640, 100, true);
-    for (const stage of order) {
+    for (let i = 0; i < 4; i++) {
       const button = element("button", "");
-      button.dataset.stage = stage;
-      button.setAttribute("aria-pressed", "false");
-      button.onclick = () => {
-        selected = selected === stage ? "" : stage;
-        list();
-      };
+      button.onclick = () =>
+        update({ op: "stage", value: button.dataset.stage });
       filters.append(button);
     }
     new ResizeObserver(() => {
@@ -111,18 +148,6 @@ async function chart() {
       }
     }).observe(summary);
     sync();
-  } catch {
-    fallback();
-  }
-}
-
-function sync() {
-  if (!ui || !last) return;
-  try {
-    const stages = JSON.stringify(tasks.map((t) => t.stage));
-    if (!ui.edit(performance.now(), 0n, 0, 0, 0, stages)) throw Error();
-    summary.hidden = false;
-    paint();
   } catch {
     fallback();
   }
@@ -139,15 +164,17 @@ async function refresh() {
     });
     if (!response.ok) throw Error();
     const { tasks: rows } = await response.json();
-    rows.sort((a, b) => order.indexOf(group(a)) - order.indexOf(group(b)));
     const signature = JSON.stringify(rows);
+    // A polling update must not replace text while someone is copying it.
+    if (signature !== last && last && window.getSelection()?.toString()) return;
     if (signature !== last) {
       tasks = rows;
       last = signature;
       sync();
-      list();
     }
-    status.textContent = "Updated " + new Date().toLocaleTimeString();
+    status.textContent =
+      "Updated " +
+      new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     status.className = "";
   } catch {
     status.textContent = last

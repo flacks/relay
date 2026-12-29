@@ -59,7 +59,9 @@ priv fn doc_links(line: str, nested: bool) -> bool {
         if path == "README.md" || path == "./README.md" { continue }
         if nested {
             if path != "../README.md" && path != "../LICENSE" { return false }
-        } else if path != "peek/README.md" && path != "./peek/README.md" && path != "LICENSE" && path != "./LICENSE" {
+        } else if path != "peek/README.md" && path != "./peek/README.md" &&
+                  path != "native/README.md" && path != "./native/README.md" &&
+                  path != "LICENSE" && path != "./LICENSE" {
             return false
         }
     }
@@ -129,6 +131,8 @@ fn doc_checks(files: Vec<Snapshot>) -> str {
 
 test "Relay docs ignore links only in matched inline code" {
     assert doc_links("Ü `[example](missing.md)` and `` ` [other](bad) ` `` [ok](LICENSE)", false)
+    assert doc_links("[Reader](native/README.md)", false)
+    assert !doc_links("[Reader](native/main.blood)", false)
     assert !doc_links("[bad](missing.md) `code`", false)
     assert !doc_links("`one` [bad](missing.md) `two`", false)
     assert !doc_links("``code`` [bad](missing.md)", false)

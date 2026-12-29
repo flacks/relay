@@ -73,6 +73,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
             std.sys.Stdio.write_out(std.json.encode(guide_preferences(std.json.decode<GuideVotes>(raw)?)))?
             return
         }
+        if args.len()>1 && args[1]=="guide-spans" {
+            std.sys.Stdio.write_out(std.json.encode(guide_spans(std.json.decode<GuideBodies>(raw)?)))?
+            return
+        }
         if args.len()>1 && args[1]=="guides" {
             std.sys.Stdio.write_out(std.json.encode(guide_matches(std.json.decode<GuideSearch>(raw)?)))?
             return

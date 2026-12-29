@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager, suppress
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import batched
 from pathlib import Path
@@ -38,6 +39,10 @@ from adapters import (
 )
 
 ROOT = Path(__file__).resolve().parent
+PEEK_READER = next(
+    (p for p in (ROOT / "relay-peek", ROOT / "build" / "relay-peek") if p.is_file()),
+    None,
+)
 DB = Path(os.environ.get("STATE_DIRECTORY", ROOT / ".state")) / "relay.sqlite3"
 # Set only from an offline, operator-supplied source export.
 SOURCE = None
@@ -1046,7 +1051,7 @@ def change(data):
             guides.rate(c, t, data)
             return t
         if op in ("include-guide", "remove-guide"):
-            guides.change(c, t, LIBRARY, data)
+            guides.change(c, t, LIBRARY, data, engine)
             return apply(c, t, op)["task"]
         if op in ("include-handoff", "remove-handoff"):
             continuity.change(c, engine, t, data)
@@ -1843,10 +1848,29 @@ def library_request(path, data=None):
     raise ValueError("Choose a document or a search from the library.")
 
 
+class PeekUnavailable(Exception):
+    pass
+
+
 def read(path, before=2**63 - 1):
     if path == "/api/library":
         return library_request(path)
     if path == "/api/peek":
+        if PEEK_READER is not None:
+            # An installed native reader owns this projection. Propagate a
+            # failed read so the client retains its last successful snapshot.
+            try:
+                result = subprocess.run(
+                    [PEEK_READER, DB.absolute()],
+                    env={"LANG": "C.UTF-8"},
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                return json.loads(result.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise PeekUnavailable from None
+        # Source checkouts can still run the CLI without a native build.
         return {
             "tasks": [
                 {
@@ -1964,12 +1988,56 @@ PEEK_ASSETS = {
 }
 
 
+# Only the fixed, public application assets below are eligible. Never
+# compress or cache a response containing task, source or provider data.
+@lru_cache(maxsize=24)
+def static_asset(data):
+    return hashlib.sha256(data).hexdigest(), gzip.compress(
+        data, compresslevel=6, mtime=0
+    )
+
+
 class Browser(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, code, body, mime="application/json", filename=None):
+    def asset(self, path, mime):
+        body = path.read_bytes()
+        digest, compressed = static_asset(body)
+        # Conservatively serve plain bytes for unrecognized preferences.
+        encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
+        zipped = len(compressed) < len(body) and any(
+            coding.strip() == "gzip" for coding in encodings
+        )
+        tag = f'"{digest}{"-gz" if zipped else ""}"'
+        match = self.headers.get("If-None-Match") == tag
+        return self.send(
+            304 if match else 200,
+            compressed if zipped else body,
+            mime,
+            etag=tag,
+            zipped=zipped,
+        )
+
+    def send(
+        self,
+        code,
+        body,
+        mime="application/json",
+        filename=None,
+        *,
+        etag=None,
+        zipped=False,
+    ):
         self.send_response(code)
+        if etag:
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if zipped:
+                self.send_header("Content-Encoding", "gzip")
+        else:
+            self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Content-Type",
             mime if mime == "application/wasm" else mime + "; charset=utf-8",
@@ -1979,7 +2047,6 @@ class Browser(BaseHTTPRequestHandler):
                 "Content-Disposition", f'attachment; filename="{filename}"'
             )
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
@@ -1993,7 +2060,8 @@ class Browser(BaseHTTPRequestHandler):
         # A refresh may cancel the prior poll while we prepare its response.
         with suppress(BrokenPipeError, ConnectionResetError):
             self.end_headers()
-            self.wfile.write(body)
+            if code != 304:
+                self.wfile.write(body)
 
     def handle_api(self, post):
         try:
@@ -2143,12 +2211,12 @@ class Browser(BaseHTTPRequestHandler):
                     "/library.css": ("library.css", "text/css"),
                     "/library.js": ("library.js", "text/javascript"),
                 }[path]
-                return self.send(200, (ROOT / "web" / name).read_bytes(), mime)
+                return self.asset(ROOT / "web" / name, mime)
             elif path.startswith("/peek/"):
                 name = path[6:] or "index.html"
                 if name not in PEEK_ASSETS or not (PEEK / name).is_file():
                     return self.send(404, b"{}")
-                return self.send(200, (PEEK / name).read_bytes(), PEEK_ASSETS[name])
+                return self.asset(PEEK / name, PEEK_ASSETS[name])
             elif path in (
                 "/",
                 "/app.js",
@@ -2169,11 +2237,13 @@ class Browser(BaseHTTPRequestHandler):
                     "style.css": "text/css",
                     "mark.svg": "image/svg+xml",
                 }[name]
-                return self.send(200, (ROOT / "web" / name).read_bytes(), mime)
+                return self.asset(ROOT / "web" / name, mime)
             else:
                 query = parse_qs(urlsplit(self.path).query)
                 result = read(path, int(query.get("before", [2**63 - 1])[0]))
             self.send(200, dump(result).encode())
+        except PeekUnavailable:
+            self.send(503, b'{"error":"Task list unavailable. Retry shortly."}')
         except (
             TypeError,
             KeyError,

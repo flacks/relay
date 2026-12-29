@@ -151,3 +151,97 @@ fn guide_preferences(input: GuideVotes) -> Vec<GuidePreference> {
     }
     result
 }
+
+// Select complete lines only. The approval path runs this same parser against
+// the pinned guide and rechecks the exact excerpt. All line numbers are one-based.
+@derive(std.Json)
+struct GuideBodies { bodies: Vec<str> }
+@derive(std.Json)
+struct GuideSpan { first:u64, end:u64, heading:u64 }
+
+// std.text.trim handles ASCII. Headings and fences can have Unicode spaces.
+fn guide_trim(s:str) -> str {
+    let start:u64=0
+    let end=s.len()
+    while start<end {
+        let ch=std.text.decode_char(s,start)
+        if !std.text.is_whitespace(ch.c) {break}
+        start+=ch.len
+    }
+    while start<end {
+        let prev=std.text.char_start_before(s,end)
+        if !std.text.is_whitespace(std.text.decode_char(s,prev).c) {break}
+        end=prev
+    }
+    s[start..end].clone()
+}
+
+fn guide_passages(body:str) -> Vec<GuideSpan> {
+    let lines=body.split("\n")
+    let result=Vec.new<GuideSpan>()
+    let header=true
+    let metadata=false
+    let heading:u64=0
+    let lessons=false
+    let fence:u8=0
+    let width:u64=0
+    let first:u64=0
+    let size:u64=0
+    for i in 0..lines.len() {
+        let raw=lines[i]
+        let line=guide_trim(raw)
+        if header {
+            let pos:u64=0
+            while pos<raw.len() && raw.scalar_at(pos)==0xFEFF {pos+=3}
+            let first_line=guide_trim(raw[pos..raw.len()])
+            if first_line.is_empty() {continue}
+            header=false
+            if first_line=="---" {metadata=true;continue}
+        }
+        if metadata {
+            if raw.starts_with("---") && line=="---" {metadata=false}
+            continue
+        }
+        let marker:u8=if line.is_empty() {0}else{line.byte(0)}
+        let run:u64=0
+        while run<line.len() && line.byte(run)==marker {run+=1}
+        if fence!=0 {
+            if marker==fence && run>=width && run==line.len() {fence=0}
+            continue
+        }
+        let title=marker==35 && run<=6 && run<line.len() && std.text.is_whitespace(std.text.decode_char(line,run).c)
+        let opening=(marker==96 || marker==126) && run>=3
+        let gap=title || opening || line.is_empty() || marker==62
+        let bullet=lessons && raw.starts_with("- ")
+        if first>0 && (gap || bullet || size+raw.len()>560) {
+            result.push(GuideSpan{first,end:i,heading})
+            first=0
+            size=0
+        }
+        if title {
+            heading=i+1
+            let at=run
+            while at<line.len() && (line.byte(at)==35 || line.byte(at)==32) {at+=1}
+            lessons=guide_trim(line[at..line.len()])=="Lessons from reviews"
+        }
+        if opening {fence=marker;width=run}
+        if gap || raw.len()>560 {continue}
+        if first==0 {first=i+1}
+        size+=raw.len()+1
+    }
+    if first>0 {result.push(GuideSpan{first,end:lines.len(),heading})}
+    result
+}
+
+fn guide_spans(input:GuideBodies) -> Vec<Vec<GuideSpan>> {
+    let all=Vec.new<Vec<GuideSpan>>()
+    for body in input.bodies {all.push(guide_passages(body))}
+    all
+}
+
+test "guide line numbers skip metadata and fenced blocks until the full closing width" {
+    let rows=guide_passages("---\nprivate\n---\n## How\nRead\nthis\n~~~~x\n~~~\nprivate\n~~~~~\nAfter")
+    assert rows.len()==2
+    assert rows[0].first==5 && rows[0].end==6 && rows[0].heading==4
+    assert rows[1].first==11 && rows[1].heading==4
+}

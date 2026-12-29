@@ -92,7 +92,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(set(latest)), 84)
+        self.assertEqual(len(set(latest)), 89)
         for path in [
             "web/source.js",
             "source_ask.py",
@@ -100,6 +100,7 @@ class Source(unittest.TestCase):
             "library_git.py",
             "web/providers.js",
             "peek/view.blood",
+            "native/main.blood",
         ]:
             self.assertIn(path, latest)
         self.assertNotIn("build/tools.json", latest)

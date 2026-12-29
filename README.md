@@ -6,7 +6,7 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. A Python standard library host serves the board and manages SQLite, worker runs and model connections. Build the engine before running host tests. The board needs no JavaScript build step.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. Python serves HTTP, manages writes, worker runs and model connections. The optional [native reader](native/README.md) queries SQLite directly for Peek.
 
 ```sh
 blood check
@@ -64,13 +64,15 @@ For Strata and SubQ, use HTTPS or `http://127.0.0.1:PORT` with the full endpoint
 
 ## Peek and the source map
 
-[Peek](peek/README.md) is a read-only Blood WebAssembly dashboard. Filter by stage and open a task on the board. It refreshes every 20 seconds while visible. Build it with the matching Blood sources and WebAssembly linker.
+[Peek](peek/README.md) is a read-only Blood WebAssembly dashboard. Filter by project and stage, then open a task on the board. It refreshes every 20 seconds while visible.
 
 ```sh
-BLOOD_SOURCE=/path/to/blood BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh
+export BLOOD_SOURCE=/path/to/blood
+BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh
+bash native/build.sh build/relay-peek
 ```
 
-The host serves `build/peek` at [Peek](http://127.0.0.1:8492/peek/) when the assets are present.
+Restart the host and open [Peek](http://127.0.0.1:8492/peek/). Only static assets use compression and cache revalidation. Private responses use `no-store`.
 
 The optional **Source map** opens a committed Relay snapshot with guided walkthroughs, code search and history. Check the file list in `source_export.py` and preview the exact commit before exporting. Use `--previous PATH` with `--dry-run` to compare an older bundle. The exporter refuses to overwrite a file. The final command uses the optional browser test dependencies below.
 

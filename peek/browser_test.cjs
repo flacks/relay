@@ -99,6 +99,21 @@ const csp =
     const review = page.getByRole("button", { name: "Review · 2" });
     await review.waitFor();
     assert.equal(await page.locator("li").count(), 6);
+    const project = page.getByRole("combobox", { name: "Project" });
+    const reset = page.getByRole("button", { name: "Reset filters" });
+    const ids = () =>
+      page
+        .locator("li a")
+        .evaluateAll((links) => links.map((a) => Number(a.hash.split("/")[1])));
+    assert.deepEqual(await ids(), [2, 4, 3, 6, 1, 5]);
+    assert.deepEqual(await project.locator("option").allTextContents(), [
+      "All projects · 6",
+      "Cadence · 1",
+      "Canopy · 1",
+      "Folio · 1",
+      "Relay · 3",
+    ]);
+    assert.ok(await reset.isDisabled());
     await resize(100, "wide");
     await page.setViewportSize({ width: 360, height: 736 });
     await resize(212, "phone");
@@ -109,6 +124,24 @@ const csp =
       await page.locator("li a").first().getAttribute("href"),
       "/#task/2/activity",
     );
+    await project.selectOption("Relay");
+    assert.deepEqual(await ids(), [2]);
+    assert.equal(
+      await page
+        .locator("button[aria-pressed=true]")
+        .getAttribute("aria-label"),
+      "Review · 1",
+    );
+    await page.getByRole("button", { name: "Waiting · 1" }).press("Space");
+    assert.deepEqual(await ids(), [6]);
+    await project.selectOption("Folio");
+    assert.deepEqual(await ids(), []);
+    await page.getByText("No tasks in this stage.").waitFor();
+    await reset.press("Enter");
+    assert.equal(await project.inputValue(), "");
+    assert.ok(await project.evaluate((el) => el === document.activeElement));
+    await review.press("Enter");
+    assert.deepEqual(await ids(), [2, 4]);
     await review.press("Enter");
     assert.equal(await page.locator("li").count(), 6);
     const waiting = page.locator('button[data-stage="Waiting"]');
@@ -130,6 +163,31 @@ const csp =
       "Blocked",
     ]);
     await waiting.press("Enter");
+    await project.selectOption("Folio");
+    const name = "LongTitleΔ".repeat(4);
+    tasks[0].project = name;
+    await refresh();
+    await project.getByText("Folio · 0").waitFor({ state: "attached" });
+    assert.equal(await project.inputValue(), "Folio");
+    assert.deepEqual(await ids(), []);
+    await project.selectOption(name);
+    await page.setViewportSize({ width: 320, height: 660 });
+    await resize(212, "narrow");
+    assert.deepEqual(await ids(), [1]);
+    await page
+      .locator("li strong")
+      .evaluate((el) => window.getSelection().selectAllChildren(el));
+    tasks[0].title = "Check revised title";
+    await Promise.all([page.waitForResponse(site + "/api/peek"), refresh()]);
+    assert.equal(
+      await page.evaluate(() => window.getSelection().toString()),
+      "Check the line wrapping in code blocks",
+    );
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await refresh();
+    await page.getByText("Check revised title").waitFor();
+    tasks[0].project = "Folio";
+    await reset.tap();
     tasks[5].stage = "Paused";
     await page.locator("li a").first().focus();
     tasks[0].stage = "Review";
@@ -139,14 +197,21 @@ const csp =
       await page.evaluate(() => document.activeElement.hash),
       "#task/2/activity",
     );
+    assert.deepEqual(await ids(), [2, 1, 4, 3, 6, 5]);
+    await project.selectOption("Relay");
+    await page.getByRole("button", { name: "Waiting · 1" }).tap();
+    await resize(212, "filtered");
     online = false;
     await refresh();
     await page.getByText(/Offline/).waitFor();
-    assert.equal(await page.locator("li").count(), 6);
+    assert.deepEqual(await ids(), [6]);
+    assert.equal(await project.inputValue(), "Relay");
     online = true;
     wasm = false;
     await page.reload();
     await page.locator("#notice").waitFor();
+    assert.ok(await project.isHidden());
+    assert.ok(await reset.isHidden());
     await page.locator("li").first().waitFor();
     assert.equal(await page.locator("li").count(), 6);
     assert.equal(
@@ -162,7 +227,7 @@ const csp =
     await page.getByText("All caught up.").waitFor();
     assert.deepEqual(errors, []);
     console.log(
-      "Peek desktop, touch, keys, refresh, offline, fallback and empty board passed",
+      "Peek project and stage filters, priority, touch, keys, refresh, offline, fallback and empty board passed",
     );
   } finally {
     await browser.close();

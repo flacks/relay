@@ -9,8 +9,6 @@ from itertools import batched
 import library
 import reviews
 
-# With its prompt delimiters each passage uses one 640-byte context slot.
-LIMIT = 560
 ALIASES = {
     "gtk4": "gtk",
     "porting": "port",
@@ -38,54 +36,13 @@ def words(text):
     )
 
 
-def passages(body):
-    """Yield contiguous full lines outside YAML, headings and fenced code."""
+def passages(body, spans):
+    """Recover exact source text and headings from Blood's one-based ranges."""
     lines = body.split("\n")
-    start = next(
-        (i for i, line in enumerate(lines) if line.lstrip("\ufeff").strip()), len(lines)
-    )
-    if start == len(lines):
-        return
-    if lines[start].lstrip("\ufeff").strip() == "---":
-        start = next(
-            (
-                i + 1
-                for i, line in enumerate(lines[start + 1 :], start + 1)
-                if line.rstrip() == "---"
-            ),
-            len(lines),
-        )
-    heading = fence = ""
-    first = None
-    size = 0
-    for i in range(start, len(lines) + 1):
-        line = lines[i] if i < len(lines) else ""
-        stripped = line.strip()
-        if fence:
-            if stripped.startswith(fence) and not stripped[len(fence) :].strip(
-                fence[0]
-            ):
-                fence = ""
-            continue
-        heading_line = re.match(r"^#{1,6}\s+", stripped)
-        marker = re.match(r"^(?:\x60{3,}|~{3,})", stripped)
-        gap = not stripped or heading_line or marker or stripped.startswith(">")
-        n = len(line.encode())
-        # Each bullet added by the library editor is an independent lesson.
-        lesson = heading == "Lessons from reviews" and line.startswith("- ")
-        if first is not None and (gap or lesson or size + n > LIMIT):
-            yield first + 1, i, "\n".join(lines[first:i]), heading
-            first = None
-            size = 0
-        if heading_line:
-            heading = stripped.lstrip("# ").strip()
-        if marker:
-            fence = marker[0]
-        if gap or n > LIMIT:
-            continue
-        if first is None:
-            first = i
-        size += n + 1
+    for span in spans:
+        first, end, title = span["first"], span["end"], span["heading"]
+        heading = lines[title - 1].strip().lstrip("# ").strip() if title else ""
+        yield first, end, "\n".join(lines[first - 1 : end]), heading
 
 
 def excerpt(task, lib, skill, entry):
@@ -112,7 +69,7 @@ FILLER = frozenset(
 )
 
 
-def _best(body, clues, required=frozenset(), feedback=None):
+def _best(entries, clues, required=frozenset(), feedback=None):
     clues = clues - FILLER
 
     def order(entry):
@@ -145,7 +102,7 @@ def _best(body, clues, required=frozenset(), feedback=None):
             len(text) >= 60,
         )
 
-    best = max(passages(body), key=order, default=None)
+    best = max(entries, key=order, default=None)
     if best and order(best)[0]:
         return best
     return None
@@ -214,6 +171,22 @@ def _rank(lib, signals, query, engine):
         yield skill, match, focus, required
 
 
+def _candidates(lib, signals, query, engine, selected=(), *, destinations=False):
+    ranked = _rank(lib, signals, query, engine)
+    # Even if every byte needs JSON escaping, twelve 256 KiB documents
+    # fit in the engine's 8 MB input. Each batch uses one local process.
+    for group in batched((row for row in ranked if row[0] not in selected), 12):
+        bodies = [
+            lib.docs[skill, "SKILL.md"] if required or not destinations else ""
+            for skill, _, _, required in group
+        ]
+        ranges = (
+            engine("guide-spans", bodies=bodies) if any(bodies) else [[]] * len(group)
+        )
+        for row, body, spans in zip(group, bodies, ranges, strict=True):
+            yield (*row, passages(body, spans))
+
+
 def find(lib, task, paths, milestone, selected, query, engine, ratings=()):
     if lib is None or task["stage"] != "Ready":
         raise ValueError("Choose a Ready task with a skill library.")
@@ -227,14 +200,14 @@ def find(lib, task, paths, milestone, selected, query, engine, ratings=()):
     scores = preferences(ratings, engine)
     out = []
     cutoff = None
-    for skill, match, focus, required in _rank(lib, signals, query, engine):
-        if skill in selected:
-            continue
+    for skill, match, focus, required, entries in _candidates(
+        lib, signals, query, engine, selected
+    ):
         strength = (match["tier"], len(match["hits"]))
         if cutoff is not None and strength != cutoff:
             break
         votes = scores.get(skill, {})
-        entry = _best(lib.docs[skill, "SKILL.md"], focus, required, votes)
+        entry = _best(entries, focus, required, votes)
         if not entry:
             continue
         item = excerpt(task, lib, skill, entry)
@@ -261,8 +234,10 @@ def destinations(lib, lesson, query, engine):
             [("Review", review["title"]), ("Milestone", review["milestone"])]
         )
     targets = {}
-    for skill, match, focus, required in _rank(lib, signals, query, engine):
-        if required and not _best(lib.docs[skill, "SKILL.md"], focus, required):
+    for skill, match, focus, required, entries in _candidates(
+        lib, signals, query, engine, destinations=True
+    ):
+        if required and not _best(entries, focus, required):
             continue
         targets[skill] = match["reasons"]
         if query.strip() and len(targets) == 8:
@@ -300,7 +275,7 @@ def attached(c, tid):
     ]
 
 
-def change(c, task, lib, data):
+def change(c, task, lib, data, engine):
     if (
         task["stage"] != "Ready"
         or set(data) != {"op", "id", "rev", "skill", "version", "line"}
@@ -323,7 +298,9 @@ def change(c, task, lib, data):
         return
     if not lib or skill in current or reviews.slots(c, tid) >= 2:
         raise ValueError("Choose a new skill and keep at most two context items.")
-    for item in passages(lib.docs.get((skill, "SKILL.md"), "")):
+    body = lib.docs.get((skill, "SKILL.md"), "")
+    (spans,) = engine("guide-spans", bodies=[body])
+    for item in passages(body, spans):
         if item[0] != data["line"]:
             continue
         saved = excerpt(task, lib, skill, item)

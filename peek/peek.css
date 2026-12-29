@@ -52,7 +52,7 @@ header a span {
   padding-left: 8px;
 }
 #summary {
-  margin-top: 28px;
+  margin-top: 12px;
   position: relative;
   container-type: inline-size;
 }
@@ -67,7 +67,7 @@ canvas {
   grid-template-columns: repeat(4, 1fr);
   gap: 12px;
 }
-button {
+[role="group"] button {
   position: relative;
   height: 100px;
   padding: 0;
@@ -76,9 +76,41 @@ button {
   cursor: pointer;
   border-radius: 14px;
 }
-button[aria-pressed="true"] {
-  outline: 2px solid #ff956f;
-  outline-offset: -2px;
+#toolbar:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 24px;
+}
+select,
+#reset {
+  border: 1px solid #363c48;
+  border-radius: 10px;
+  height: 44px;
+  font:
+    550 0.95rem system-ui,
+    sans-serif;
+  background: #20242b;
+  padding: 0 12px;
+  color: inherit;
+  cursor: pointer;
+}
+#reset {
+  flex: none;
+}
+#reset:disabled {
+  color: #9da5b6;
+  background: #191c22;
+  cursor: default;
+}
+select {
+  min-width: 0;
+  width: min(100%, 320px);
+  text-overflow: ellipsis;
+}
+#reset:enabled:hover,
+select:hover {
+  background: #303640;
 }
 a:hover {
   background: #282d36;
@@ -101,6 +133,7 @@ p,
 small {
   font-size: 0.9rem;
   color: #adb3bf;
+  overflow-wrap: anywhere;
 }
 p.stale,
 #notice {
@@ -116,7 +149,7 @@ ul {
 }
 li a {
   display: grid;
-  grid-template-columns: 90px minmax(0, 1fr) auto;
+  grid-template-columns: 90px minmax(0, 1fr) fit-content(32%);
   gap: 16px;
   align-items: center;
   min-height: 74px;
@@ -146,16 +179,25 @@ strong {
   }
 }
 @media (max-width: 650px) {
+  main {
+    margin: 16px auto;
+  }
+  #toolbar:not([hidden]) {
+    margin-top: 16px;
+  }
   li a {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: 1fr fit-content(65%);
     gap: 6px;
-    padding: 16px 4px;
+    padding: 13px 4px;
+  }
+  small {
+    text-align: right;
   }
   strong {
     grid-area: 2/1/3/-1;
   }
   .heading {
-    margin-top: 24px;
+    margin: 18px 0 10px;
   }
 }
 
@@ -163,13 +205,16 @@ strong {
   canvas {
     visibility: hidden;
   }
-  button {
+  [role="group"] button {
     background: ButtonFace;
     color: ButtonText;
     border: 1px solid ButtonText;
     font: inherit;
   }
-  button::before {
+  button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+  [role="group"] button::before {
     content: attr(aria-label);
   }
 }

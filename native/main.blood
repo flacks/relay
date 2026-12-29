@@ -1,0 +1,108 @@
+namespace peek
+
+// Load only the task metadata column. Keep the wire type distinct so a
+// future change to stored tasks cannot expose extra fields in Peek.
+@derive(std.Json)
+struct Stored {
+    id: u64
+    priority: bool
+    title: str
+    project: str
+    stage: str
+    paused: bool = false
+}
+
+@derive(std.Json)
+struct Card {
+    id: u64
+    priority: bool
+    title: str
+    project: str
+    stage: str
+}
+
+@derive(std.Json)
+struct Board { tasks: Vec<Card> }
+
+fn snapshot(path: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let columns = db.query("PRAGMA table_info(tasks)")?
+    if columns.len() < 2 ||
+        columns.rows[0].vals[1].as_str() != .Some("id") ||
+        columns.rows[0].vals[5].as_i64() != .Some(1) ||
+        columns.rows[1].vals[1].as_str() != .Some("data") {
+        fail bsqlite.Error.Mismatch
+    }
+    db.query("SELECT id, data FROM tasks ORDER BY id")?
+}
+
+fn card_for(id: i64, data: str) -> Option<Card> fails { std.Malformed, std.json.Bad } {
+    let t = std.json.decode<Stored>(data)?
+    if id <= 0 || t.id != id.to_u64() { fail std.Malformed { at: 0 } }
+    if t.stage == "Done" { return .None }
+    if t.stage != "Ready" && t.stage != "Review" && t.stage != "Working" && t.stage != "Blocked" {
+        fail std.Malformed { at: 0 }
+    }
+    .Some(Card {
+        id: t.id, priority: t.priority, title: t.title.clone(), project: t.project.clone(),
+        stage: if t.paused { "Paused" } else { t.stage.clone() }
+    })
+}
+
+fn project(rows: bsqlite.RowSet) -> Board fails { std.Malformed, std.json.Bad } {
+    let pinned = Vec.new<Card>()
+    let rest = Vec.new<Card>()
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_i64() else { fail std.Malformed { at: 0 } }
+        let .Some(data) = row.vals[1].as_str() else { fail std.Malformed { at: 0 } }
+        let .Some(card) = card_for(id, data)? else { continue }
+        if card.priority { pinned.push(card) } else { rest.push(card) }
+    }
+    pinned.append_move(move rest)
+    Board { tasks: pinned }
+}
+
+// Each retry starts a new reader. A rollback-mode writer may hold a
+// reservation through its transaction. Never bypass SQLite file locks.
+fn read_board(path: str) -> Board needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed, std.json.Bad } {
+    let delay: i64 = 40
+    loop {
+        let rows = snapshot(path) catch {
+            bsqlite.Error.Busy => {
+                if delay > 640 { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                delay *= 2
+                continue
+            }
+            e => fail e
+        }
+        return project(rows)?
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 1 { return 2 }
+    let board = read_board(args[0]) catch {
+        bsqlite.Error.Busy => return 75,
+        _ => return 1
+    }
+    std.sys.Stdio.write_out(std.json.encode(board)) catch { _ => return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        run()
+    }
+}
+
+test "Peek only exposes the public card fields, including for old rows" {
+    let raw = r#"{"id":1,"title":"Check","project":"Sample","priority":true,"stage":"Ready","brief":"private"}"#
+    let result = card_for(1, raw)?
+    assert result is .Some(c) && c.stage == "Ready"
+    assert !std.json.encode(result).contains("private")
+    let done = r#"{"id":2,"title":"OK","project":"Sample","priority":false,"stage":"Done"}"#
+    assert card_for(2, done)? is .None
+}

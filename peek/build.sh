@@ -17,7 +17,7 @@ Workspace { members: [
     "pkg/ui/web", "pkg/preview",
 ] }
 WORKSPACE
-# The read-only surface accepts a snapshot in the host's UTF-8 edit channel.
+# Reuse the UTF-8 edit channel for snapshot and filter events.
 # Share the official plane readers and allocator without copying them into Relay.
 cp "$here/package.blood" "$stage/pkg/preview/"
 cp "$here/view.blood" "$stage/pkg/preview/"
@@ -28,8 +28,22 @@ grep -q 'snapshot(mut s.model, data)' "$stage/pkg/preview/frame.blood"
     cd "$stage"
     export BLOOD_STD_STORE=0
     blood --db db load .
+    blood --db db test preview
     blood --db db build preview --release --cdylib --target wasm32-unknown-unknown -o surface.wasm
 )
-cp -f "$stage/surface.wasm" "$src"/pkg/ui/web/js/{abi,trap,window,render}.js "$out/"
-cp "$src/LICENSE" "$out/BLOOD-LICENSE.txt"
+cp -f "$stage/surface.wasm" "$src"/pkg/ui/web/js/{abi,trap,render}.js "$out/"
+# Add one read-only plane to the pinned ui.web host. Use its allocator,
+# trap guard and close path, decoding the borrowed result before drawing.
+sed '/^    input: makePlane(1, null),$/a\
+    projection: makePlane(1, e.read_surface_projection),
+/^    get dead()/a\
+    projection() { return guard(() => {\
+      const n = e.read_surface_projection(handle, headerPtr, 0)\
+      return viewBytes(planes.projection, pull(planes.projection, n))\
+    }) },
+' "$src/pkg/ui/web/js/window.js" > "$stage/window.js"
+grep -q 'projection: makePlane' "$stage/window.js"
+grep -q 'projection()' "$stage/window.js"
+cp -f "$stage/window.js" "$out/"
+cp -f "$src/LICENSE" "$out/BLOOD-LICENSE.txt"
 cp -f "$here"/{index.html,peek.js,peek.css} "$out/"

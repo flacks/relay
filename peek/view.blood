@@ -3,33 +3,126 @@ namespace preview
 @derive(Copy)
 enum Msg { Idle }
 
+// Titles stay with the native, selectable links. The surface needs only
+// enough metadata to return a projection of the current snapshot.
+@derive(std.Json)
+struct Task {
+    project: str
+    stage: str
+    priority: bool = false
+}
+
+@derive(std.Json)
+struct Action {
+    op: str
+    value: str = ""
+    tasks: Vec<Task> = []
+}
+
+@derive(std.Json)
+struct Project {
+    name: str
+    count: u32 = 0
+}
+
+@derive(std.Json)
+struct Projection {
+    stage: str = ""
+    project: str = ""
+    projects: Vec<Project> = []
+    rows: Vec<u64> = []
+}
+
 struct Model {
+    tasks: Vec<Task> = []
+    stage: str = ""
+    project: str = ""
+    output: str = ""
     review: u32 = 0
     working: u32 = 0
     waiting: u32 = 0
     ready: u32 = 0
 }
 
+fn stages() -> Vec<str> { ["Review", "Waiting", "Ready", "Working"] }
+
+fn project(mut s: Model) {
+    let view = Projection { stage: s.stage.clone(), project: s.project.clone() }
+    s.review = 0
+    s.waiting = 0
+    s.ready = 0
+    s.working = 0
+    // Keep a selected, now-empty project visible until the user switches.
+    if !s.project.is_empty() { view.projects.push(Project { name: s.project.clone() }) }
+    for task in s.tasks {
+        let i = 0u64
+        while i < view.projects.len() && view.projects[i].name != task.project { i += 1 }
+        if i == view.projects.len() { view.projects.push(Project { name: task.project.clone() }) }
+        view.projects[i].count += 1
+        if !s.project.is_empty() && task.project != s.project { continue }
+        if task.stage == "Review" { s.review += 1 }
+        else if task.stage == "Waiting" { s.waiting += 1 }
+        else if task.stage == "Ready" { s.ready += 1 }
+        else { s.working += 1 }
+    }
+    view.projects.sort_by { a, b => a.name.cmp(b.name) }
+    // Attention first. Board order breaks ties inside each priority group.
+    for stage in stages() {
+        if !s.stage.is_empty() && s.stage != stage { continue }
+        for pinned in [true, false] {
+            for i in 0..s.tasks.len() {
+                let task = s.tasks[i]
+                if task.stage == stage && task.priority == pinned &&
+                   (s.project.is_empty() || task.project == s.project) { view.rows.push(i) }
+            }
+        }
+    }
+    s.output = std.json.encode(view)
+}
+
 fn snapshot(mut s: Model, data: [u8]) -> bool {
     let text = std.text.from_utf8_slice(data) catch { _ => return false }
-    let stages = std.json.decode<Vec<str>>(text) catch { _ => return false }
-    let next = Model {}
-    for stage in stages {
-        if stage == "Review" { next.review += 1 }
-        else if stage == "Working" { next.working += 1 }
-        else if stage == "Blocked" || stage == "Paused" { next.waiting += 1 }
-        else if stage == "Ready" { next.ready += 1 }
-        else if stage != "Done" { return false }
-    }
-    s = next
+    let action = std.json.decode<Action>(text) catch { _ => return false }
+    let valid = stages()
+    if action.op == "snapshot" {
+        for i in 0..action.tasks.len() {
+            let stage = action.tasks[i].stage
+            if stage == "Blocked" || stage == "Paused" { action.tasks[i].stage = "Waiting" }
+            else if !valid.contains(stage) { return false }
+        }
+        s.tasks = move action.tasks
+    } else if action.op == "stage" && valid.contains(action.value) {
+        s.stage = if s.stage == action.value { "" } else { action.value.clone() }
+    } else if action.op == "project" {
+        s.project = action.value.clone()
+    } else if action.op == "reset" {
+        s.project = ""
+        s.stage = ""
+    } else { return false }
+    project(mut s)
     true
 }
 
-fn metric(mut v: ui.View<Msg>, name: str, count: u32, total: u32, color: u32) {
+// Same capacity contract as ui.web planes. An empty buffer requests the
+// UTF-8 byte count. Read before the next update or close.
+@export("read_surface_projection")
+pub fn read_surface_projection(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let n = s.model.output.len()
+    if out.len() >= n {
+        for i in 0..n { out[i] = s.model.output.byte(i) }
+    }
+    n.to_u32()
+}
+
+fn metric(mut v: ui.View<Msg>, name: str, count: u32, total: u32, color: u32, stage: str) {
     let ink = ui.Color.from_rgb(color, 1.0)
+    let selected = stage == name
     let bg = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x1b1f26, 1.0)), radius: 14.0,
-        border: .Some(ui.Color.from_rgb(0x323844, 1.0)), border_w: 1.0
+        border: .Some(if selected { ink } else { ui.Color.from_rgb(0x323844, 1.0) }),
+        border_w: if selected { 2.0 } else { 1.0 }
     })
     let title = v.style(ui.Style {
         color: .Some(ink), font: ui.Font { size_pt: 15.0, face: 2, explicit_face: true }
@@ -61,17 +154,17 @@ pub fn draw(s: Model, mut v: ui.View<Msg>) {
     let stack = ui.Box { gap: 12.0 }
     v.col("counts", stack, |mut v| {
         v.row("first", stack, |mut v| {
-            metric(mut v, "Review", s.review, total, 0xff956f)
-            metric(mut v, "Working", s.working, total, 0x8be0bb)
+            metric(mut v, "Review", s.review, total, 0xff956f, s.stage)
+            metric(mut v, "Waiting", s.waiting, total, 0xf5c76c, s.stage)
             if !narrow {
-                metric(mut v, "Waiting", s.waiting, total, 0xf5c76c)
-                metric(mut v, "Ready", s.ready, total, 0xc7bcff)
+                metric(mut v, "Ready", s.ready, total, 0xc7bcff, s.stage)
+                metric(mut v, "Working", s.working, total, 0x8be0bb, s.stage)
             }
         })
         if narrow {
             v.row("next", stack, |mut v| {
-                metric(mut v, "Waiting", s.waiting, total, 0xf5c76c)
-                metric(mut v, "Ready", s.ready, total, 0xc7bcff)
+                metric(mut v, "Ready", s.ready, total, 0xc7bcff, s.stage)
+                metric(mut v, "Working", s.working, total, 0x8be0bb, s.stage)
             })
         }
     })
@@ -79,4 +172,25 @@ pub fn draw(s: Model, mut v: ui.View<Msg>) {
 
 pub fn on(mut _s: Model, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     cmds
+}
+
+test "stage counts stay project-wide and rows respect pins and filters" {
+    let s = Model {
+        project: "A", stage: "Review", tasks: [
+            Task { project: "A", stage: "Ready" },
+            Task { project: "A", stage: "Review" },
+            Task { project: "B", stage: "Review" },
+            Task { project: "A", stage: "Review", priority: true }
+        ]
+    }
+    project(mut s)
+    let view = std.json.decode<Projection>(s.output) catch { _ => Projection {} }
+    assert s.review == 2 && s.ready == 1
+    assert view.projects.len() == 2 && view.projects[0].count == 3
+    assert view.rows.len() == 2 && view.rows[0] == 3 && view.rows[1] == 1
+    s.tasks = []
+    project(mut s)
+    let empty = std.json.decode<Projection>(s.output) catch { _ => Projection {} }
+    assert empty.projects.len() == 1 && empty.projects[0].name == "A"
+    assert empty.rows.is_empty() && s.review == 0 && s.ready == 0
 }

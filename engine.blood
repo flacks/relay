@@ -86,7 +86,7 @@ fn block(job: Task, message: str) -> Decision {
 // A pause retains the pending edit and never grants a new batch of calls.
 fn pause(job: Task, message: str) -> Decision {
     Decision { task: Task { stage: "Blocked", paused: true, ..job.clone() },
-        kind: "paused", text: message.clone() }
+        kind: "paused", text: message.clone(), alert: "Intervention required" }
 }
 
 // This pause never grants access. The host checks run-local reads and binds
@@ -110,8 +110,9 @@ fn request_scope(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
         }
         names.push(path.clone())
     }
-    Decision{task:Task{stage:"Blocked",paused:true,..job.clone()},kind:"scope-request",
-        effect:"scope-request",text:reason.clone(),step:Step{action:"request_scope",paths:names,summary:reason}}
+    Decision { kind: "scope-request", effect: "scope-request",
+        step: Step { action: "request_scope", paths: names, summary: reason.clone() },
+        ..pause(job, reason) }
 }
 
 // Matching and checks share one opt-in repair per batch. Leave room for
@@ -287,7 +288,7 @@ fn act(input: Input) -> Decision {
         return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls${session_note(input)}", task: job, effect: "generate" }
     }
     if op == "stop" && running {
-        return pause(job, "Stopped. Late responses will be ignored.")
+        return Decision { alert: "", ..pause(job, "Stopped. Late responses will be ignored.") }
     }
     if op == "interrupted" && running {
         return pause(job, if text.is_empty() {"Run interrupted. Check saved progress."}else{text.clone()})

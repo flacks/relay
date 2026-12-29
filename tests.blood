@@ -357,6 +357,7 @@ test "a batch uses one confirmed budget and reserves the last call for finish or
         assert last.turn==size
         let paused=answer(last,edit,files)
         assert paused.kind=="paused" && paused.task.paused && paused.task.stage=="Blocked"
+        assert paused.alert=="Intervention required"
         assert paused.result.is_empty() && paused.changes.is_empty() && paused.effect.is_empty()
         assert !answer(last,r#"{"action":"read","path":"absent"}"#,files).task.paused
         assert answer(last,r#"{"action":"finish","summary":"Ready"}"#,files).effect=="check"
@@ -367,9 +368,12 @@ test "a batch uses one confirmed budget and reserves the last call for finish or
 test "resuming preserves the task copy, pending patch and operator note and requires new confirmation" {
     let running=Task{stage:"Working",worker:"openai",project:"Relay code",turn:5,
         edit:true,repair:true,retryPaths:["a","b"],budget:12,progress:"Two files read",brief:"Keep units"}
-    let stopped=act(Input{op:"stop",task:running.clone()}).task
+    let manual=act(Input{op:"stop",task:running.clone()})
+    assert manual.alert.is_empty()
+    let stopped=manual.task
     assert stopped.paused && stopped.stage=="Blocked"
-    assert act(Input{op:"interrupted",task:running}).task.paused
+    let interrupted=act(Input{op:"interrupted",task:running})
+    assert interrupted.task.paused && interrupted.alert=="Intervention required"
     let resume=Input{op:"resume",task:stopped.clone(),rev:1,budget:24,confirm:true,edit:true}
     assert !act(Input{op:"start",..resume.clone()}).error.is_empty()
     assert !act(Input{confirm:false,..resume.clone()}).error.is_empty()
@@ -396,6 +400,7 @@ test "workers can pause with a bounded summary and cannot resume themselves" {
     for i in 0..100 {summary.push("🍒")}
     let step=Step{action:"pause",summary:summary.clone()}
     let paused=answer(job,std.json.encode(step),[])
+    assert paused.alert=="Intervention required"
     assert paused.task.paused && paused.text==summary && paused.kind=="paused"
     for bad in [Step{action:"pause",summary:" "},Step{action:"pause",summary:"$summary!"},
         Step{action:"ask",summary:"Help"},Step{action:"resume"}] {
@@ -475,7 +480,8 @@ test "requests need a reason and distinct read-only repository paths" {
     for i in 0..100 {why.push("🌙")}
     let step=Step{action:"request_scope",paths:["a"],summary:why.clone()}
     let text=std.json.encode(step)
-    assert answer(job,text,files).effect=="scope-request"
+    let proposal=answer(job,text,files)
+    assert proposal.effect=="scope-request" && proposal.alert=="Intervention required"
     for bad in [Task{repository:"",..job.clone()},Task{scope:"subq-routing",..job.clone()},
         Task{pendingScope:"pending",..job.clone()},Task{retryPaths:["b"],..job.clone()}] {
         assert answer(bad,text,files).kind=="blocked"

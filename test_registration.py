@@ -256,6 +256,52 @@ class SelectedFiles(unittest.TestCase):
         self.add = host.cli(["add", self.project, "Review selected files"])
         self.key = self.add["scope"]
 
+    def test_matrix_recovery_uses_run_origin(self):
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET="local.sock"))
+        for live in (False, True):
+            card = host.change(self.add)
+            with (
+                patch.object(host.adapters, "live", return_value=live),
+                host.transaction(True) as c,
+            ):
+                host.apply(c, card, "start", confirm=True)
+            with patch.object(host.adapters, "live", return_value=not live):
+                host.init()
+            preview = inspect(card)["previews"][0]
+            self.assertEqual(preview["delivery"], "queued" if live else None)
+            self.assertEqual(
+                json.loads(preview["data"])["Reason"], "Intervention required"
+            )
+
+    def test_matrix_resumes_only_committed_alerts_after_restart(self):
+        path = str(host.DB.parent / "notify.sock")
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET=""))
+        self.assertEqual(host.read("/api/settings")["matrixProjects"], [])
+        os.environ["RELAY_MATRIX_SOCKET"] = path
+        self.assertIn(self.project, host.read("/api/settings")["matrixProjects"])
+        card = host.change(self.add)
+        with patch.object(host.adapters, "live", return_value=True):
+            with host.transaction(True) as c:
+                started = host.apply(c, card, "start", confirm=True)["task"]
+            with host.transaction(True) as c:
+                host.apply(c, started, "failed", text="Private failure")
+                c.rollback()
+            self.assertIsNone(host.next_alert())
+            with host.transaction(True) as c:
+                host.apply(c, started, "passed", text="Private results")
+        host.init()
+        with (
+            patch.object(host.adapters, "send_matrix", return_value=True) as send,
+            patch.object(host.ALERTS, "wait", side_effect=[None, StopIteration]),
+            self.assertRaises(StopIteration),
+        ):
+            host.deliver_alerts()
+        send.assert_called_once_with(
+            path,
+            {"ID": "relay-3", "Project": self.project, "Reason": "Review requested"},
+        )
+        self.assertEqual(inspect(card)["previews"][0]["delivery"], "sent")
+
     def execute(self, t, edits=()):
         tid = t["id"]
         with patch.object(host.threading, "Thread"):
@@ -329,6 +375,11 @@ class SelectedFiles(unittest.TestCase):
             )
         view = self.run_steps(task, steps, edit)
         paused = view["task"]
+        alert = json.loads(view["previews"][0]["data"])
+        self.assertRegex(alert.pop("ID"), r"^relay-[1-9][0-9]*$")
+        self.assertEqual(
+            alert, {"Project": self.project, "Reason": "Intervention required"}
+        )
         preview = view["scopeRequest"]
         self.assertEqual(view["scope"]["id"], self.key)
         self.assertNotIn("src/grid.ts", view["files"])

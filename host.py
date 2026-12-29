@@ -54,6 +54,7 @@ EDIT_ROUTES = {
     "/api/library/" + action for action in ("history", "version", "preview", "commit")
 }
 PROJECT_BUNDLES = {}
+ALERTS = threading.Event()
 
 
 def load_projects(directory):
@@ -724,6 +725,15 @@ def init(seed=False, recover=True):
             "CREATE TABLE IF NOT EXISTS previews(id INTEGER PRIMARY KEY, task INTEGER, channel TEXT, data TEXT)"
         )
         c.execute(
+            "CREATE TABLE IF NOT EXISTS matrix_runs(task INTEGER PRIMARY KEY REFERENCES tasks(id))"
+        )
+        c.execute("""CREATE TABLE IF NOT EXISTS matrix_outbox(
+            preview INTEGER PRIMARY KEY REFERENCES previews(id),
+            attempts INTEGER NOT NULL DEFAULT 0, due INTEGER DEFAULT 0)""")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS pending_alerts ON matrix_outbox(due) WHERE due IS NOT NULL"
+        )
+        c.execute(
             "CREATE TABLE IF NOT EXISTS git_reviews(run INTEGER PRIMARY KEY, result TEXT NOT NULL)"
         )
         c.execute(
@@ -845,13 +855,70 @@ def apply(c, t, op, *, inspected=(), **kw):
             "INSERT INTO previews(task,channel,data) VALUES(?,'memory-mcp',?)",
             (tid, dump(req)),
         )
+    # Capture the route at start. Recovery can run under different settings
+    # and must never promote an interrupted simulation to a live alert.
+    if d["kind"] == "started":
+        if t["project"] in matrix_projects() and adapters.live(t["worker"]):
+            c.execute("INSERT INTO matrix_runs VALUES(?)", (tid,))
+    elif op == "stop":
+        c.execute("DELETE FROM matrix_runs WHERE task=?", (tid,))
     if d["alert"]:
         a = matrix_preview(t["project"], d["alert"], f"relay-{seq}")
-        c.execute(
+        preview = c.execute(
             "INSERT INTO previews(task,channel,data) VALUES(?,'Matrix',?)",
             (tid, dump(a)),
-        )
+        ).lastrowid
+        eligible = c.execute("DELETE FROM matrix_runs WHERE task=?", (tid,)).rowcount
+        if eligible and t["project"] in matrix_projects():
+            c.execute("INSERT INTO matrix_outbox(preview) VALUES(?)", (preview,))
+            ALERTS.set()
     return d
+
+
+def matrix_projects():
+    if not os.getenv("RELAY_MATRIX_SOCKET"):
+        return []
+    return [*git_project.PINNED, *PROJECT_BUNDLES]
+
+
+def next_alert():
+    """One sender, one durable ticket per opted-in preview. Return seconds to wait."""
+    # A wake-up can arrive before apply commits. Wait for that transaction,
+    # then release the database before touching the sender.
+    with transaction(True) as c:
+        row = c.execute("""SELECT preview,attempts,due-unixepoch() AS delay,data
+            FROM matrix_outbox JOIN previews ON id=preview
+            WHERE due IS NOT NULL AND channel='Matrix' ORDER BY due,preview LIMIT 1""").fetchone()
+    if row is None:
+        return None
+    if row["delay"] > 0:
+        return row["delay"]
+    sent = False
+    try:
+        alert = json.loads(row["data"])
+        if alert["Project"] in matrix_projects():
+            sent = adapters.send_matrix(os.environ["RELAY_MATRIX_SOCKET"], alert)
+    except (OSError, KeyError, TypeError, ValueError):
+        # An unconfirmed result may already have reached the room. Reuse the
+        # exact transaction ID after a timeout, crash or lost acknowledgment.
+        pass
+    retry = None if sent else min(900, 15 << min(6, row["attempts"]))
+    with transaction(True) as c:
+        c.execute(
+            "UPDATE matrix_outbox SET attempts=attempts+1,due=unixepoch()+? WHERE preview=?",
+            (retry, row["preview"]),
+        )
+    return 0
+
+
+def deliver_alerts():
+    while True:
+        ALERTS.clear()
+        try:
+            delay = next_alert()
+        except sqlite3.OperationalError:
+            delay = 5
+        ALERTS.wait(delay)
 
 
 def find_guides(tid, rev, query=""):
@@ -2029,6 +2096,7 @@ def read(path, before=2**63 - 1):
                 "providers": providers,
                 "peek": (PEEK / "surface.wasm").is_file(),
                 "projects": list(PROJECTS) + list(pinned),
+                "matrixProjects": matrix_projects(),
                 "docs": pinned.get(git_project.DOCS),
                 "code": pinned.get(git_project.CODE),
                 "scopes": scopes,
@@ -2082,7 +2150,11 @@ def read(path, before=2**63 - 1):
                 "previews": [
                     dict(r)
                     for r in c.execute(
-                        "SELECT channel,data FROM previews WHERE task=? ORDER BY id DESC LIMIT 5",
+                        """SELECT channel,data,CASE
+                            WHEN preview IS NULL THEN NULL WHEN due IS NULL THEN 'sent'
+                            WHEN attempts=0 THEN 'queued' ELSE 'retrying' END AS delivery
+                            FROM previews LEFT JOIN matrix_outbox ON preview=id
+                            WHERE task=? ORDER BY id DESC LIMIT 5""",
                         (tid,),
                     )
                 ],
@@ -2421,5 +2493,7 @@ if __name__ == "__main__":
         LIBRARY = library.load(Path(library_path))
     server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
     init(seed=True)
+    if matrix_projects():
+        threading.Thread(target=deliver_alerts, daemon=True).start()
     related.start(transaction, engine)
     server.serve_forever()

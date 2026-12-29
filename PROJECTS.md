@@ -211,3 +211,17 @@ RELAY_PROJECTS_DIR="$bundles" python3 host.py
 The exporter reads committed files only and refuses to overwrite an existing bundle. Review the contents before installation. The host trusts the operator to supply the correct revision. Keep credentials and private data out of the files. At startup the host loads files named `relay-project-*` from the selected directory, falling back to the systemd credentials directory. Use distinct project names.
 
 To update a pin, stage a new export separately, replace the installed file when workers are idle and restart the host. Existing tasks keep the original source and any attached plan. A follow-up keeps its parent’s source and starts without a plan. Changing the selected paths preserves earlier reviews and disables new runs on old selections. Create a fresh task to use the new files.
+
+## Matrix alerts
+
+Open **Delivery** on a task to see which alerts are local previews, queued, waiting for another attempt or accepted by Matrix. A sent alert means the sender confirmed it with the homeserver. Check your device separately for decryption and push notifications.
+
+Matrix delivery is off by default. To enable it, set `RELAY_MATRIX_SOCKET` on the board process to a private Unix stream socket served by your own paired sender. Live workers on pinned code, documentation and registered projects can request review, testing or intervention. Demo projects, simulated providers and memory requests stay local. Existing previews are never sent retroactively. A worker pause, extra file request, interruption or exhausted budget sends “Intervention required”. Choosing **Stop** is silent.
+
+Each connection carries one newline-terminated JSON object like this one.
+
+```json
+{"ID":"relay-18","Project":"Relay docs","Reason":"Review requested"}
+```
+
+The sender should restrict access to the board process, validate projects and reasons, verify the room and trusted devices, and encrypt only the project and reason. Keep account credentials separate from the board. Use the ID as a stable transaction identifier across retries. Reply with `{"OK":true}` and a newline only after the server accepts the event. Unconfirmed attempts retry with increasing delays up to 15 minutes, including after a restart.

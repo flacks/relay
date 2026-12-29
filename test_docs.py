@@ -1,6 +1,8 @@
 """Review only the two Markdown files from an exact, offline source export."""
 
 import json
+import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -68,6 +70,74 @@ class Documentation(unittest.TestCase):
         self.enterContext(patch.object(host, "DB", Path(tmp) / "db"))
         self.enterContext(patch.object(host, "SOURCE", snapshot()))
         host.init()
+
+    def test_matrix_retries_the_same_event_without_locking_the_board(self):
+        path = str(host.DB.parent / "notify.sock")
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET=path))
+        self.enterContext(patch.object(host.adapters, "live", return_value=True))
+        result = review(add())
+        preview = result["previews"][0]
+        self.assertEqual(preview["delivery"], "queued")
+        ticket = "relay-" + str(result["events"][-1]["seq"])
+        expected = {
+            "ID": ticket,
+            "Project": "Relay docs",
+            "Reason": "Testing requested",
+        }
+        self.assertEqual(json.loads(preview["data"]), expected)
+        server = self.enterContext(socket.socket(socket.AF_UNIX))
+        server.bind(path)
+        server.listen()
+        server.settimeout(5)
+        for reply in [b"", b'{"OK":1}\n', b'{"OK":true}', b'{"OK":true}\n']:
+            send = threading.Thread(target=host.next_alert)
+            send.start()
+            conn, _ = server.accept()
+            with conn, conn.makefile("rb") as stream:
+                conn.settimeout(5)
+                line = stream.readline(512)
+                self.assertTrue(line.endswith(b"\n"))
+                self.assertEqual(json.loads(line), expected)
+                with host.transaction(True) as c:
+                    self.assertEqual(host.task(c, 1), result["task"])
+                conn.sendall(reply)
+            send.join(5)
+            self.assertFalse(send.is_alive())
+            host.init()
+            if reply != b'{"OK":true}\n':
+                self.assertEqual(
+                    host.read("/api/task/1")["previews"][0]["delivery"], "retrying"
+                )
+                self.assertGreater(host.next_alert(), 0)
+                with host.transaction(True) as c:
+                    c.execute("UPDATE matrix_outbox SET due=0")
+        latest = host.read("/api/task/1")
+        self.assertEqual(latest["previews"][0]["delivery"], "sent")
+        self.assertEqual(latest["task"], result["task"])
+        self.assertEqual(latest["events"], result["events"])
+        self.assertIsNone(host.next_alert())
+
+    def test_matrix_only_queues_new_live_real_project_alerts(self):
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET=""))
+        with patch.object(host.adapters, "live", return_value=True):
+            self.assertIsNone(review(add())["previews"][0]["delivery"])
+        os.environ["RELAY_MATRIX_SOCKET"] = str(host.DB.parent / "offline")
+        with patch.object(host.adapters, "live", return_value=False):
+            self.assertIsNone(review(add())["previews"][0]["delivery"])
+        host.init()
+        self.assertIsNone(host.next_alert())
+        self.assertFalse(set(host.PROJECTS) & set(host.matrix_projects()))
+        self.assertIn("Relay code", host.matrix_projects())
+        with patch.object(host.adapters, "live", return_value=True):
+            with host.transaction(True) as c:
+                demo = host.new(c, "Canopy", "Demo")
+                started = host.apply(c, demo, "start", confirm=True)["task"]
+                host.apply(c, started, "failed", text="Not an alert")
+            self.assertIsNone(host.next_alert())
+            actual = review(add(), "missing.md")
+        self.assertEqual(actual["previews"][0]["delivery"], "queued")
+        self.assertEqual(host.next_alert(), 0)
+        self.assertGreater(host.next_alert(), 0)
 
     def test_registration(self):
         stale = host.cli(["add", git_project.DOCS, "Stale"])

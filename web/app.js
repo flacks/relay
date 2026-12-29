@@ -1214,12 +1214,28 @@ function panel(t) {
     );
   if (tab === "Context")
     return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p>${item.session?.turns ? "<p>Continuing the Codex session also uses earlier messages, including code, excerpts and tool output outside this preview.</p>" : ""}<pre>${esc(item.context)}</pre>`;
-  return (
-    `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
-    item.previews
-      .map((p) => `<h3>${esc(p.channel)}</h3><pre>${esc(p.data)}</pre>`)
-      .join("")
-  );
+  return deliveryPanel(t);
+}
+
+function deliveryPanel(t) {
+  const live =
+    cfg.matrixProjects?.includes(t.project) &&
+    Providers.expectedLive(cfg.providers, t);
+  const policy = live
+    ? "Only the project and reason go to Matrix when a worker needs you."
+    : "New alerts for this assignment stay on the board.";
+  const rows = item.previews.map(({ channel, data, delivery }) => {
+    if (channel !== "Matrix")
+      return `<section class="event"><strong>${esc(channel)} · Preview only</strong><pre>${esc(data)}</pre></section>`;
+    const alert = JSON.parse(data);
+    const [kind, label] = {
+      queued: ["report", "Queued"],
+      retrying: ["blocked", "Retry pending"],
+      sent: ["checks", "Sent to Matrix"],
+    }[delivery] || ["", "Preview only"];
+    return `<section class="event ${kind}"><strong>${label}</strong><div class="prose">${esc(alert.Project)} · ${esc(alert.Reason)}</div></section>`;
+  });
+  return `<h3>Matrix alerts</h3><p>${policy}</p><h3>Recent activity</h3>${rows.join("") || "<p>No alerts or memory previews yet.</p>"}`;
 }
 
 const turnCount = (s) => `${Number(s.turns)} turn${s.turns === 1 ? "" : "s"}`;
@@ -1364,6 +1380,12 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
   if (tick !== seq) return;
   tasks = board;
   const sourceChanged = cfg.source !== settings.source;
+  const deliveryChanged =
+    JSON.stringify(cfg.matrixProjects) !==
+      JSON.stringify(settings.matrixProjects) ||
+    (current() &&
+      Providers.expectedLive(cfg.providers, current()) !==
+        Providers.expectedLive(settings.providers, current()));
   const previousRequest = current()?.pendingScope;
   cfg = settings;
   if (linked) {
@@ -1396,6 +1418,8 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
     if (
       soft &&
       !sourceChanged &&
+      !deliveryChanged &&
+      JSON.stringify(next?.previews) === JSON.stringify(item?.previews) &&
       next?.task.id === current()?.id &&
       next?.task.rev === current()?.rev &&
       next?.scopeRequest?.version === item?.scopeRequest?.version &&

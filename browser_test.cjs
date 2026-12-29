@@ -619,7 +619,27 @@ const assert = require("node:assert/strict");
       const chosen = settings.providers.models.find(
         (row) => row.model === card.task.model && row.worker === "openai",
       );
+      await p.reload();
+      await button("Delivery").click();
+      const panel = p.locator("article");
+      assert.match(
+        await panel.innerText(),
+        /New alerts for this assignment stay on the board/,
+      );
+      assert.match(await panel.innerText(), /Preview only/);
+      // Exercise delivery refresh without changing the task or contacting a sender.
       chosen.live = true;
+      settings.matrixProjects = [card.task.project];
+      const alert = card.previews.find((row) => row.channel === "Matrix");
+      alert.delivery = "retrying";
+      await p.evaluate(() => refresh(current().id, { soft: true }));
+      assert.match(await panel.innerText(), /Retry pending/);
+      assert.match(await panel.innerText(), /Only the project and reason/);
+      alert.delivery = "sent";
+      await p.evaluate(() => refresh(current().id, { soft: true }));
+      assert.match(await panel.innerText(), /Sent to Matrix/);
+      assert.doesNotMatch(await panel.innerText(), /Retry pending/);
+      await button("Activity").click();
       card.task.stage = "Ready";
       await p.reload();
       await button("Start worker").click();

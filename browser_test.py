@@ -15,7 +15,7 @@ from test_git_review import replay
 from test_retrieval import action, view
 
 os.environ["RELAY_STRATA"] = "mock"
-for key in ("RELAY_CODEX_SOCKET", "RELAY_SUBQ_URL"):
+for key in ("RELAY_CODEX_SOCKET", "RELAY_SUBQ_URL", "RELAY_MATRIX_SOCKET"):
     os.environ.pop(key, None)
 with tempfile.TemporaryDirectory() as tmp:
     host.DB = Path(tmp) / "state.sqlite3"

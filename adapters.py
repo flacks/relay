@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import socket
 import threading
 import time
 import urllib.request
@@ -198,6 +200,31 @@ def completion(worker, data):
 
 def matrix_preview(project, reason, ticket):
     return {"ID": ticket, "Project": project, "Reason": reason}
+
+
+def send_matrix(path, alert):
+    """A separate, paired sender owns room access and encryption."""
+    if (
+        set(alert) != {"ID", "Project", "Reason"}
+        or not re.fullmatch(r"relay-[1-9][0-9]{0,19}", alert["ID"])
+        or alert["Reason"]
+        not in ("Review requested", "Testing requested", "Intervention required")
+    ):
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        deadline = time.monotonic() + 75
+        conn.settimeout(75)
+        conn.connect(path)
+        conn.settimeout(max(0, deadline - time.monotonic()))
+        conn.sendall(json.dumps(alert).encode() + b"\n")
+        reply = b""
+        while len(reply) < 64 and not reply.endswith(b"\n"):
+            conn.settimeout(max(0, deadline - time.monotonic()))
+            chunk = conn.recv(64 - len(reply))
+            if not chunk:
+                return False
+            reply += chunk
+        return bool(re.fullmatch(rb'\{[ \t]*"OK"[ \t]*:[ \t]*true[ \t]*\}\n', reply))
 
 
 def memory_preview(project, skill, key):

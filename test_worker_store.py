@@ -16,7 +16,6 @@ import host
 CONTENT = "Private sample · l'été 🪶"
 
 
-@unittest.skipUnless(host.WORKER, "Build the native worker first")
 class WorkerStore(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

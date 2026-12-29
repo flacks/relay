@@ -225,9 +225,8 @@ def worker_start(c, t):
     return seq
 
 
-def matches(c, tid, phrase, limit, first=0):
-    # Return citations and full events for the UI. The model receives only
-    # an excerpt around each match, including hits late in a long event.
+def matches(c, tid, phrase, limit):
+    # The board shows full events. Only relay-worker selects model excerpts.
     phrase = phrase.strip()
     if not 2 <= len(phrase) <= 100:
         raise ValueError("Use 2–100 characters.")
@@ -236,10 +235,10 @@ def matches(c, tid, phrase, limit, first=0):
         for r in c.execute(
             """
         SELECT seq,kind,text,at,instr(lower(text),lower(?)) AS idx
-        FROM events WHERE task=? AND seq>=? AND kind NOT IN ('recall','skill','suggestion','reference')
+        FROM events WHERE task=? AND kind NOT IN ('recall','skill','suggestion','reference')
         AND instr(lower(text),lower(?))>0 ORDER BY seq DESC LIMIT ?
     """,
-            (phrase, tid, first, phrase, limit),
+            (phrase, tid, phrase, limit),
         )
     ]
 
@@ -712,7 +711,17 @@ def new(
     return record
 
 
+def require_worker():
+    if WORKER is None or not WORKER.is_file() or not os.access(WORKER, os.X_OK):
+        raise ValueError(
+            "Build relay-worker with native/build.sh before running the board."
+        )
+    return WORKER
+
+
 def init(seed=False, recover=True):
+    if recover:
+        require_worker()
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with transaction(True) as c:
         c.execute(
@@ -783,18 +792,6 @@ def init(seed=False, recover=True):
             )
             new(c, "Canopy", "Check card sizing on mobile", assignment=adapters.LOCAL)
         if not recover:
-            return
-        if WORKER is None:
-            # Source checkout without the native SQLite package.
-            for row in c.execute("SELECT data FROM tasks").fetchall():
-                t = decode_task(row[0])
-                if t["stage"] == "Working":
-                    apply(
-                        c,
-                        t,
-                        "interrupted",
-                        text="Service restarted. Check the last saved step before resuming.",
-                    )
             return
     # Release the schema transaction first. Recovery pauses all incomplete
     # runs in one native commit before the host accepts requests.
@@ -1270,50 +1267,30 @@ def schedule(data, current):
         "live": adapters.live(current["worker"]),
         **{k: data[k] for k in ("confirm", "budget", "edit", "repair") if k in data},
     }
-    if WORKER:
-        request = {"task": current, "rev": current["rev"], "op": data["op"], **options}
-        receipt = secrets.token_hex(16)
-        try:
-            with WORKER_LOCK:
-                d = invoke(
-                    [WORKER, DB, "launch"],
-                    {
-                        "request": request,
-                        "notify": current["project"] in matrix_projects(),
-                        "receipt": receipt,
-                    },
-                )
-            if type(d["runId"]) is not int or d["runId"] <= 0 or d["task"]["id"] != tid:
-                raise ValueError("Invalid launch reply.")
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-            with transaction(True) as c:
-                row = c.execute(
-                    "SELECT run FROM worker_launches WHERE task=? AND receipt=?",
-                    (tid, receipt),
-                ).fetchone()
-                if not row:
-                    raise
-                return pause_launch(c, tid, row[0])
-    else:
-        with transaction(True) as c:
-            if task(c, tid) != current:
-                raise ValueError("Task changed. Refresh and try again.")
-            info = session_info(c, tid) or {}
-            d = apply(
-                c,
-                current,
-                data["op"],
-                **options,
-                sessionMode=info.get("mode", ""),
-                sessionModel=info.get("model", ""),
+    worker = require_worker()
+    request = {"task": current, "rev": current["rev"], "op": data["op"], **options}
+    receipt = secrets.token_hex(16)
+    try:
+        with WORKER_LOCK:
+            d = invoke(
+                [worker, DB, "launch"],
+                {
+                    "request": request,
+                    "notify": current["project"] in matrix_projects(),
+                    "receipt": receipt,
+                },
             )
-            if d["launch"] == "save":
-                c.execute(
-                    "INSERT INTO codex_sessions(task,model) VALUES(?,?)",
-                    (tid, current["model"]),
-                )
-            elif d["launch"] == "temporary":
-                c.execute("DELETE FROM codex_sessions WHERE task=?", (tid,))
+        if type(d["runId"]) is not int or d["runId"] <= 0 or d["task"]["id"] != tid:
+            raise ValueError("Invalid launch reply.")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        with transaction(True) as c:
+            row = c.execute(
+                "SELECT run FROM worker_launches WHERE task=? AND receipt=?",
+                (tid, receipt),
+            ).fetchone()
+            if not row:
+                raise
+            return pause_launch(c, tid, row[0])
     run_id = d["runId"]
     try:
         threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
@@ -1604,9 +1581,6 @@ def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
             "snapshots": tool_inputs(c, t, files, opened, visible),
             "events": recent_tools(c, tid),
         }
-    if WORKER is None:
-        # Standalone source checkout without the optional native build.
-        return "host", engine(**request)
     try:
         # Only one rollback-journal writer can acquire the board at a time.
         # Queue these short turns without holding a host connection. Provider
@@ -1675,6 +1649,7 @@ def work(tid, run_id, opened=None):
                     return
                 if current["rev"] != t["rev"]:
                     continue  # Guidance arrived before dispatch. Rebuild for free.
+            require_worker()
             checkpoint = {}
             if head:
                 if t["worker"] != "openai" or request["model"] != head["model"]:
@@ -1736,45 +1711,9 @@ def work(tid, run_id, opened=None):
                     if ok:
                         suggest(c, t, step["lesson"])
                     return
-                if effect == "recall":
-                    hits = matches(c, tid, step["path"], 4, worker_start(c, t))
-                    excerpts = []
-                    for hit in hits:
-                        pos = max(0, hit["idx"] - 100)
-                        excerpts.append(
-                            f"[#{hit['seq']} {hit['kind']}] {hit['text'][pos : pos + 210]}"
-                        )
-                    text = "\n".join(excerpts)
-                    apply(c, t, "observed", text=text or "No matching event.")
-                    continue
-                if effect == "history":
-                    result = commit_summary(t)
-                elif effect in ("read", "inspect"):
-                    grant(d, opened, visible, inspected)
-                    continue
-                elif effect == "edit":
-                    # Only source checkouts without relay-worker reach here.
-                    stored = c.execute(
-                        "SELECT files FROM tasks WHERE id=?", (tid,)
-                    ).fetchone()[0]
-                    if list(json.loads(stored).items()) != list(files.items()):
-                        raise ValueError("Worker files changed.")
-                    changes = {row["path"]: row["text"] for row in d["changes"]}
-                    if (
-                        not changes
-                        or len(changes) != len(d["changes"])
-                        or not changes.keys() <= files.keys() & opened
-                    ):
-                        raise ValueError("Invalid edit target.")
-                    c.execute(
-                        "UPDATE tasks SET files=? WHERE id=?",
-                        (dump(files | changes), tid),
-                    )
-                    grant(d, opened, visible, inspected)
-                    continue
-                else:
+                if effect != "history":
                     return
-                apply(c, t, "observed", text=result)
+                apply(c, t, "observed", text=commit_summary(t))
         if verify_checkout(t, run_id, files, step["lesson"]):
             work(tid, run_id, opened)
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure

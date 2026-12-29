@@ -48,6 +48,38 @@ class Relay(unittest.TestCase):
             self.do("start", i, edit=edit, confirm=confirm)
             th.call_args.kwargs["target"](*th.call_args.kwargs["args"])
 
+    def test_missing_worker_blocks_startup_before_database_changes(self):
+        target = host.DB.parent / "new" / "import.sqlite3"
+        with patch.object(host, "WORKER", None), patch.object(host, "DB", target):
+            with self.assertRaisesRegex(ValueError, "relay-worker"):
+                host.init(seed=True)
+            self.assertFalse(target.parent.exists())
+            # The offline transcript importer never takes over board recovery.
+            host.init(recover=False)
+            self.assertEqual(host.read("/api/board"), [])
+
+    def test_missing_worker_cannot_launch_or_change_ready_task(self):
+        before = self.view()
+        with (
+            patch.object(host, "WORKER", host.DB.parent / "absent-worker"),
+            patch.object(host.threading, "Thread") as thread,
+            self.assertRaisesRegex(ValueError, "relay-worker"),
+        ):
+            self.do("start")
+        thread.assert_not_called()
+        self.assertEqual(self.view(), before)
+
+    def test_worker_removed_after_launch_stops_before_inference(self):
+        with patch.object(host.threading, "Thread") as thread:
+            self.do("start")
+        with (
+            patch.object(host, "WORKER", None),
+            patch.object(host, "completion") as infer,
+        ):
+            thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
+        infer.assert_not_called()
+        self.assertEqual(self.view()["task"]["stage"], "Blocked")
+
     def test_large_transcript_and_fork(self):
         # More than 320,000 words. Omitted payloads must never reach the task log.
         def row(role, text):
@@ -143,7 +175,7 @@ class Relay(unittest.TestCase):
             self.run_worker()
         ops = [call.kwargs.get("op") for call in engine.call_args_list]
         self.assertEqual(turn.call_count, 2)
-        self.assertEqual(ops.count("worker"), 0 if host.WORKER else 2)
+        self.assertNotIn("worker", ops)
         self.assertNotIn("observed", ops)
         v = self.view()
         t = v["task"]

@@ -79,8 +79,10 @@ records, invalid inputs and the output field list. It never opens a real board.
 
 Omit the second output path to build just Peek. The host detects tools next to
 `host.py` or under `build/` at startup.
-Rebuild both with each engine change. A development
-checkout without a worker binary uses the original host transaction.
+Rebuild both with each engine change. The board requires `relay-worker`
+for startup recovery, task launches and tool writes. If the binary is
+missing, startup stops before opening the database. The offline transcript
+importer skips recovery and can still run separately.
 
 ## Codex client
 

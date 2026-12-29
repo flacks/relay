@@ -582,23 +582,26 @@ const assert = require("node:assert/strict");
     assert.equal(clockStart.expectedLive, false);
     assert.equal(clockStart.session, undefined);
     assert.equal(clockStart.expectedScope, undefined);
-    await p.waitForFunction(async () =>
-      (await (await fetch("/api/board")).json()).some(
-        (t) => t.title === "Investigate narrow clock" && t.stage === "Review",
-      ),
-    );
-    // Advertise a live assignment in this tab only. Capture every action
-    // before opening the chooser so no provider or task ever receives it.
+    // Freeze the exact completed response. Wait for both the
+    // review and its Matrix preview before mocking browser requests.
     {
-      const [settings, card] = await p.evaluate(
-        (id) =>
-          Promise.all(
-            ["settings", "task/" + id].map(async (path) =>
-              (await fetch("/api/" + path)).json(),
-            ),
-          ),
+      const completed = await p.waitForFunction(
+        async (id) => {
+          const data = await (await fetch("/api/task/" + id)).json();
+          return data.task.stage === "Review" &&
+            data.previews.some((row) => row.channel === "Matrix")
+            ? data
+            : null;
+        },
         clockStart.id,
+        { polling: 150, timeout: 15000 },
       );
+      const card = await completed.jsonValue();
+      await completed.dispose();
+      const settings = await p.evaluate(async () =>
+        (await fetch("/api/settings")).json(),
+      );
+      // Simulate a live assignment in this tab only. Intercept all actions.
       const taskUrl = "**/api/task/" + card.task.id;
       const showCard = (call) => call.fulfill({ json: card });
       const showSettings = (call) => call.fulfill({ json: settings });

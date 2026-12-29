@@ -2203,8 +2203,19 @@ article h2 {
   grid-template-columns: 1fr auto;
   align-items: center;
 }
-.call-limit select {
+.call-limit select,
+.session-choice select {
   min-height: 40px;
+}
+.session-choice {
+  grid-template-columns: minmax(0, 1fr);
+}
+.session-choice select {
+  text-overflow: ellipsis;
+}
+.session-state {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
 }
 .run-hint {
   color: var(--soft);
@@ -2216,6 +2227,7 @@ article h2 {
 }
 @media (max-width: 420px) {
   .provider-picker select,
+  .session-choice select,
   .ask-controls button {
     min-height: 44px;
   }

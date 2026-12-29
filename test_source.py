@@ -92,11 +92,13 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(set(latest)), 89)
+        self.assertEqual(len(set(latest)), 91)
         for path in [
             "web/source.js",
             "source_ask.py",
             "codex_rpc.py",
+            "test_codex_rpc.py",
+            "test_sessions.py",
             "library_git.py",
             "web/providers.js",
             "peek/view.blood",

@@ -574,17 +574,114 @@ const assert = require("node:assert/strict");
     await button("Start worker").click();
     assert.match(await route.innerText(), /No external call/);
     assert.ok(await usage.isVisible());
+    assert.equal(await p.locator('[name="session"]').count(), 0);
     const startRequest = p.waitForRequest("**/api/action");
     await button("Start").click();
     const clockStart = (await startRequest).postDataJSON();
     assert.equal(clockStart.budget, 6);
     assert.equal(clockStart.expectedLive, false);
+    assert.equal(clockStart.session, undefined);
     assert.equal(clockStart.expectedScope, undefined);
     await p.waitForFunction(async () =>
       (await (await fetch("/api/board")).json()).some(
         (t) => t.title === "Investigate narrow clock" && t.stage === "Review",
       ),
     );
+    // Advertise a live assignment in this tab only. Capture every action
+    // before opening the chooser so no provider or task ever receives it.
+    {
+      const [settings, card] = await p.evaluate(
+        (id) =>
+          Promise.all(
+            ["settings", "task/" + id].map(async (path) =>
+              (await fetch("/api/" + path)).json(),
+            ),
+          ),
+        clockStart.id,
+      );
+      const taskUrl = "**/api/task/" + card.task.id;
+      const showCard = (call) => call.fulfill({ json: card });
+      const showSettings = (call) => call.fulfill({ json: settings });
+      const stub = (call) => call.fulfill({ json: card.task });
+      await p.route("**/api/action", stub);
+      await p.route(taskUrl, showCard);
+      await p.route("**/api/settings", showSettings);
+      const send = async (verb) => {
+        const request = p.waitForRequest("**/api/action");
+        await button(verb).click();
+        await p.locator("#dialog").waitFor({ state: "hidden" });
+        return (await request).postDataJSON();
+      };
+      const chosen = settings.providers.models.find(
+        (row) => row.model === card.task.model && row.worker === "openai",
+      );
+      chosen.live = true;
+      card.task.stage = "Ready";
+      await p.reload();
+      await button("Start worker").click();
+      const keep = p.getByRole("checkbox", { name: "Keep a Codex session" });
+      assert.ok(!(await keep.isChecked()));
+      assert.equal((await send("Start")).session, undefined);
+      await button("Start worker").click();
+      await keep.check();
+      const saved = await send("Start");
+      assert.equal(saved.session, "save");
+      assert.equal(saved.expectedLive, true);
+
+      card.session = { mode: "saved", turns: 3, model: chosen.model };
+      await p.reload();
+      await button("Context").click();
+      assert.match(
+        await p.locator("article").innerText(),
+        /outside this preview/,
+      );
+      assert.match(await p.locator(".facts").innerText(), /3 turns saved/);
+      await button("Fork").click();
+      const inherit = p.getByRole("checkbox", { name: /Fork Codex history/ });
+      assert.ok(!(await inherit.isChecked()));
+      await inherit.check();
+      await p.locator("#fields textarea").fill("Use the pinned history");
+      const fork = await send("Create fork");
+      assert.equal(fork.inheritSession, true);
+      assert.equal(fork.session, undefined);
+      assert.equal(fork.confirm, false);
+
+      Object.assign(card.task, { stage: "Blocked", paused: true, edit: false });
+      await p.reload();
+      await button("Resume worker").click();
+      const session = p.locator('#fields select[name="session"]');
+      assert.equal(await session.inputValue(), "continue");
+      assert.match(
+        await p.locator("#session-hint").innerText(),
+        /OpenAI.*tool output/,
+      );
+      assert.equal((await send("Resume")).session, "continue");
+      card.session.mode = "fork";
+      await p.reload();
+      await button("Resume worker").click();
+      assert.match(await session.locator("option:checked").innerText(), /Fork/);
+      await viewport(320);
+      await session.selectOption("temporary");
+      assert.equal((await send("Resume")).session, "temporary");
+
+      chosen.live = false;
+      await p.reload();
+      await button("Resume worker").click();
+      assert.equal(await session.count(), 0);
+      const detach = p.getByRole("checkbox", {
+        name: "Detach the Codex session",
+      });
+      assert.ok(
+        await detach.evaluate((el) => el.required && !el.validity.valid),
+      );
+      await detach.check();
+      assert.equal((await send("Resume")).session, "temporary");
+      await p.unroute("**/api/settings", showSettings);
+      await p.unroute(taskUrl, showCard);
+      await p.unroute("**/api/action", stub);
+      await viewport(390);
+      console.log("Codex save, continuation, fork consent and detach passed");
+    }
     await p.reload();
     await p
       .locator(".intro h2")

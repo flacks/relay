@@ -86,7 +86,14 @@ VIEWER_FILES = [
     "web/source.js",
 ]
 ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
-PROVIDER_FILES = ["LICENSE", "codex_rpc.py", "test_providers.py", "web/providers.js"]
+PROVIDER_FILES = [
+    "LICENSE",
+    "codex_rpc.py",
+    "test_codex_rpc.py",
+    "test_sessions.py",
+    "test_providers.py",
+    "web/providers.js",
+]
 PEEK_FILES = [
     "native/README.md",
     "native/build.sh",

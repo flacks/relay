@@ -24,6 +24,10 @@ struct Input {
     edit: bool = false
     repair: bool = false
     budget: u64 = 6
+    session: str = ""
+    sessionMode: str = ""
+    sessionModel: str = ""
+    live: bool = false
     pauseNote: str = ""
     events: Vec<Event> = []
     skills: Vec<str> = []
@@ -173,6 +177,26 @@ fn plan_tool(job: Task, step: Step, files: Vec<Snapshot>) -> Decision {
     tool(job, step, files)
 }
 
+// Only the storage adapter sees Codex identifiers. An existing link needs
+// explicit confirmation, including when switching models or providers.
+fn valid_session(input: Input) -> bool {
+    let linked = !input.sessionMode.is_empty()
+    if input.session.is_empty() { return !linked }
+    if input.session == "temporary" { return true }
+    if input.task.worker != "openai" || !input.live || !input.confirm { return false }
+    if input.session == "save" { return !linked }
+    input.session == "continue" && (input.sessionMode == "saved" || input.sessionMode == "fork") &&
+        input.sessionModel == input.task.model
+}
+
+fn session_note(input: Input) -> str {
+    if input.session == "save" { return " · New Codex session" }
+    if input.sessionMode.is_empty() { return "" }
+    if input.session == "temporary" { return " · Detached Codex session" }
+    if input.sessionMode == "fork" { return " · Fork from saved turn" }
+    " · Continue Codex session"
+}
+
 // Host events arrive on a private path. Browser requests cannot impersonate
 // a tool, manufacture a test result or supply a trusted project checkout.
 fn act(input: Input) -> Decision {
@@ -238,6 +262,9 @@ fn act(input: Input) -> Decision {
     }
     if (op == "start" && job.stage == "Ready") || resuming {
         if job.worker != "strata" && !input.confirm { return invalid("Confirm the provider destination.") }
+        if !valid_session(input) {
+            return invalid("Confirm the saved Codex session with its original model, or choose a temporary run.")
+        }
         if input.budget!=6 && input.budget!=12 && input.budget!=24 {
             return invalid("Choose a budget of 6, 12 or 24 calls.")
         }
@@ -257,7 +284,7 @@ fn act(input: Input) -> Decision {
         let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
         job.repair = input.repair && input.edit && (local_repair || pinned_code(job))
         let prefix = if resuming { "Resumed · " } else { "" }
-        return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls", task: job, effect: "generate" }
+        return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls${session_note(input)}", task: job, effect: "generate" }
     }
     if op == "stop" && running {
         return pause(job, "Stopped. Late responses will be ignored.")

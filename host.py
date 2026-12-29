@@ -729,6 +729,15 @@ def init(seed=False, recover=True):
         c.execute(
             "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
         )
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS codex_sessions(
+                task INTEGER PRIMARY KEY REFERENCES tasks(id),
+                model TEXT NOT NULL, thread TEXT, turn TEXT,
+                turns INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'starting',
+                CHECK ((mode='starting' AND turns=0 AND thread IS NULL AND turn IS NULL)
+                    OR (mode IN ('saved','fork') AND turns>0 AND thread IS NOT NULL AND turn IS NOT NULL))
+            )""")
         project_plan.init(c)
         reviews.init(c)
         guides.init(c)
@@ -759,6 +768,24 @@ def init(seed=False, recover=True):
                     "interrupted",
                     text="Service restarted. Check the last saved step before resuming.",
                 )
+
+
+def session_head(c, tid):
+    return c.execute("SELECT * FROM codex_sessions WHERE task=?", (tid,)).fetchone()
+
+
+def session_info(c, tid):
+    head = session_head(c, tid)
+    if head:
+        return {key: head[key] for key in ("model", "mode", "turns")}
+
+
+def abandon_turn(c, tid, *, stopped):
+    # The provider may have persisted a reply we cannot accept. Keep the
+    # last confirmed cutoff, but never append to an uncertain thread head.
+    c.execute("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", (tid,))
+    if stopped:
+        c.execute("DELETE FROM codex_sessions WHERE task=? AND turns=0", (tid,))
 
 
 def tool_progress(c, tid):
@@ -798,6 +825,8 @@ def apply(c, t, op, *, inspected=(), **kw):
             return apply(c, t, "failed", text=str(exc))
         d["task"]["pendingScope"] = preview["version"]
         c.execute("INSERT INTO scope_requests VALUES(?,?)", (tid, dump(preview)))
+    if op in ("stop", "interrupted", "failed"):
+        abandon_turn(c, tid, stopped=True)
     if op == "observed":
         d["task"]["progress"] = tool_progress(c, tid)
     elif d["kind"] == "paused" and not d["task"]["progress"]:
@@ -919,6 +948,14 @@ def change(data):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
     dispatch = op in ("start", "resume")
+    if "session" in data and (
+        not dispatch or data["session"] not in ("save", "continue", "temporary")
+    ):
+        raise ValueError("Select a session option at launch.")
+    if "inheritSession" in data and (
+        op != "fork" or type(data["inheritSession"]) is not bool
+    ):
+        raise ValueError("Only a new fork can inherit a Codex session.")
     if "budget" in data and (
         not dispatch
         or type(data["budget"]) is not int
@@ -1060,7 +1097,25 @@ def change(data):
             reviews.change(c, t, data)
             return apply(c, t, op, text=str(data["source"]))["task"]
         if op == "fork":
-            return new(c, t["project"], data["text"], tid)
+            child = new(c, t["project"], data["text"], tid)
+            if data.get("inheritSession"):
+                # Freeze the cutoff now. Only an explicit launch creates the child in Codex.
+                head = session_head(c, tid)
+                if (
+                    not head
+                    or head["mode"] != "saved"
+                    or t["worker"] != "openai"
+                    or t["model"] != head["model"]
+                ):
+                    raise ValueError(
+                        "Choose a task with a confirmed Codex turn and its original model."
+                    )
+                c.execute(
+                    """INSERT INTO codex_sessions(task,model,thread,turn,turns,mode)
+                          SELECT ?,model,thread,turn,turns,'fork' FROM codex_sessions WHERE task=?""",
+                    (child["id"], tid),
+                )
+            return child
         if op == "learn":
             text = data["text"].strip()
             if not 1 <= len(text.encode()) <= 1200:
@@ -1070,6 +1125,14 @@ def change(data):
         if op not in PUBLIC:
             raise ValueError("Unknown action.")
         extra = {}
+        if dispatch:
+            info = session_info(c, tid) or {}
+            extra = {
+                "session": data.get("session", ""),
+                "sessionMode": info.get("mode", ""),
+                "sessionModel": info.get("model", ""),
+                "live": adapters.live(t["worker"]),
+            }
         if op == "accept" and t.get("commit"):
             run = last_start(c, tid)
             git_project.confirm(DB.parent, t, run, receipt(c, run), data.get("oid"))
@@ -1096,6 +1159,12 @@ def change(data):
             },
         )
         run_id = last_start(c, tid) if dispatch else 0
+        if dispatch and data.get("session") == "save":
+            c.execute(
+                "INSERT INTO codex_sessions(task,model) VALUES(?,?)", (tid, t["model"])
+            )
+        elif dispatch and data.get("session") == "temporary":
+            c.execute("DELETE FROM codex_sessions WHERE task=?", (tid,))
     if op == "accept" and related.enabled():
         related.WAKE.set()
     if run_id:
@@ -1390,6 +1459,16 @@ def update_files(c, tid, files, opened, changes, *, ranged=False):
     return "\n".join(diffs)
 
 
+def saved_reply(tid, run_id, request, head):
+    def check_active(_target):
+        # Recheck after opening the provider, outside any long-held DB lock.
+        with transaction() as c:
+            if task(c, tid)["stage"] != "Working" or last_start(c, tid) != run_id:
+                raise ValueError("Run stopped.")
+
+    return adapters.saved_completion(request, head, check_active)
+
+
 def work(tid, run_id, opened=None):
     if opened is None:
         opened = set()
@@ -1408,7 +1487,13 @@ def work(tid, run_id, opened=None):
                 if git_project.is_pinned(t) and not ranged:
                     opened.update(files)
                 request = engine(op="request", **params)
-            raw = completion(t["worker"], request)
+                head = session_head(c, tid)
+            if head:
+                if t["worker"] != "openai" or request["model"] != head["model"]:
+                    raise ValueError("Saved session model mismatch.")
+                raw, thread, turn = saved_reply(tid, run_id, request, head)
+            else:
+                raw = completion(t["worker"], request)
             if raw.startswith("~~~json"):
                 raw = raw[7:].removesuffix("~~~").strip()
             if raw.startswith(chr(96) * 3):
@@ -1418,6 +1503,8 @@ def work(tid, run_id, opened=None):
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 if t["rev"] != params["task"]["rev"]:
+                    if head:
+                        abandon_turn(c, tid, stopped=False)
                     apply(
                         c,
                         t,
@@ -1425,6 +1512,14 @@ def work(tid, run_id, opened=None):
                         text="Direction changed. Discarded the previous response.",
                     )
                     continue
+                if head:
+                    # Commit the boundary together with the Relay action. A late
+                    # answer must never move the checkpoint of a different run.
+                    c.execute(
+                        """UPDATE codex_sessions SET mode='saved',thread=?,turn=?,
+                              turns=turns+1 WHERE task=?""",
+                        (thread, turn, tid),
+                    )
                 d = apply(
                     c,
                     t,
@@ -1613,9 +1708,30 @@ def cli(args):
             model=args[4],
             **mode,
         )
+    if op == "fork":
+        if len(args) == 5 and args[4] == "--inherit-session":
+            return {
+                "op": op,
+                "id": int(args[1]),
+                "rev": int(args[2]),
+                "text": args[3],
+                "inheritSession": True,
+            }
+        if len(args) != 4:
+            raise ValueError("Use fork ID REV TITLE [--inherit-session].")
     if op in ("start", "resume"):
         flags = args[3:]
         options = {}
+        if "--session" in flags:
+            i = flags.index("--session")
+            if i + 1 >= len(flags) or flags[i + 1] not in (
+                "save",
+                "continue",
+                "temporary",
+            ):
+                raise ValueError("Use --session save, continue or temporary.")
+            options["session"] = flags[i + 1]
+            del flags[i : i + 2]
         if "--budget" in flags:
             i = flags.index("--budget")
             if i + 1 >= len(flags) or flags[i + 1] not in ("6", "12", "24"):
@@ -1628,7 +1744,7 @@ def cli(args):
             options["edit"] = "--edit" in flags
         if len(args) < 3 or len(set(flags)) != len(flags) or set(flags) - allowed:
             raise ValueError(
-                "Use ID REV [--budget 6|12|24] [--confirm-cloud] [--repository]. Only edit resumes take --edit."
+                "Use ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
             )
         with transaction() as c:
             current = task(c, int(args[1]))
@@ -1945,6 +2061,7 @@ def read(path, before=2**63 - 1):
                 )
             return {
                 "task": t,
+                "session": session_info(c, tid),
                 "scope": scope,
                 "scopeRequest": pending_scope(c, t),
                 "guides": guides.for_display(c, t),

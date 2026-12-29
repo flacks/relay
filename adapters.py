@@ -143,6 +143,23 @@ def selection(data):
     return {"worker": worker, "model": model, "effort": effort, "speed": speed}
 
 
+def saved_completion(data, head, on_open):
+    path = os.getenv("RELAY_CODEX_SOCKET")
+    if not path:
+        raise codex_rpc.Unavailable()
+    with codex_rpc.connect(path) as client:
+        return client.saved_turn(
+            data["model"],
+            data["effort"],
+            data["speed"],
+            data["input"],
+            thread_id=head["thread"],
+            last_turn=head["turn"],
+            fork=head["mode"] == "fork",
+            on_open=on_open,
+        )
+
+
 def completion(worker, data):
     selected = selection({**data, "worker": worker})
     if not live(worker):

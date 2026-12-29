@@ -513,3 +513,20 @@ test "scope decisions require the pending task and a new explicit start" {
         assert act(Input{op:"start",task:next.clone(),rev:10,confirm:true}).effect=="generate"
     }
 }
+
+test "saving and reusing Codex history requires opt-in on the intended model" {
+    let task = Task { worker:"openai", model:"model-a" }
+    let save = Input { task, op:"start", confirm:true, live:true, session:"save" }
+    assert act(save).text.contains("New Codex session")
+    assert !act(Input { live:false, ..save.clone() }).error.is_empty()
+    assert !act(Input { confirm:false, ..save.clone() }).error.is_empty()
+    assert !act(Input { task:Task{}, ..save.clone() }).error.is_empty()
+    let saved = Input { sessionMode:"saved", sessionModel:"model-a", session:"continue", ..save.clone() }
+    assert act(saved).text.contains("Continue Codex session")
+    assert act(Input { sessionMode:"fork", ..saved.clone() }).text.contains("Fork from saved turn")
+    assert !act(Input { sessionModel:"model-b", ..saved.clone() }).error.is_empty()
+    assert !act(Input { session:"", ..saved.clone() }).error.is_empty()
+    assert !act(Input { session:"save", ..saved.clone() }).error.is_empty()
+    assert !act(Input { session:"other", ..saved.clone() }).error.is_empty()
+    assert act(Input { task:Task{}, session:"temporary", ..saved.clone() }).text.contains("Detached")
+}

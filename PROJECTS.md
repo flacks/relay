@@ -18,6 +18,27 @@ Expand **Summary** in the plan to see counts by status, open work and recent app
 ./relay add "SubQ Proxy" "Validate Responses flags" --plan 1
 ```
 
+## Saved Codex sessions
+
+On a live OpenAI task, select **Keep a Codex session** when starting or resuming. This stores the conversation under the dedicated Codex login. Each task shows its saved turn count. **Context** previews the next Relay prompt. Codex can also use earlier inputs and responses, including code, skill excerpts and tool results no longer in that preview. Keep checkpoints for important decisions because long conversations can be compacted.
+
+- **Continue** reuses the confirmed conversation on the same model. A new run still needs its own call budget, edit permission and file reads.
+- **Fork Codex history** pins the latest confirmed turn when you create the follow-up. The child stays Ready. Its first confirmed start creates an independent Codex thread through that turn, even if the parent has advanced. A plain fork keeps the usual Relay files and activity without linking a Codex thread.
+- **Detach session** runs with Relay context alone and removes the task link. It leaves the saved conversation in Codex. Detach before switching the run to another model or provider, or use a plain fork to keep the original link.
+- If Stop, a restart or new guidance supersedes a reply, Relay ignores that reply. The next call branches at the last confirmed turn. With no confirmed turn, there is no history to recover.
+
+Use a dedicated app-server login with local shell, web search and plugins disabled. Keep its state private and separate from the board. Only the board server stores the thread and turn references. The clients cannot supply an arbitrary thread ID. JSONL import remains a separate transcript-only operation.
+
+Use the latest revision from `./relay show ID` for every command. Choose **one** of these actions at the appropriate stage.
+
+```text
+./relay start ID REV --confirm-cloud --session save
+./relay resume ID REV --confirm-cloud --session continue
+./relay fork ID REV TITLE --inherit-session
+./relay start CHILD_ID REV --confirm-cloud --session continue
+./relay start ID REV --confirm-cloud --session temporary
+```
+
 ## Pick up a project
 
 In the project plan, expand **Project handoff**. Relay assembles a short summary from the board when you open it. It shows progress for the current milestone or the most recently closed one. It brings together operator checkpoints, blocked work, failed checks, accepted outcomes and prioritized tasks. **Findings** marks an accepted report with failing checks. A review marked **Accepted** may still need integration. Follow a source link for the full history.

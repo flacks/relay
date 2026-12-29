@@ -1213,7 +1213,7 @@ function panel(t) {
         .join("")
     );
   if (tab === "Context")
-    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p><pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p>${item.session?.turns ? "<p>Continuing the Codex session also uses earlier messages, including code, excerpts and tool output outside this preview.</p>" : ""}<pre>${esc(item.context)}</pre>`;
   return (
     `<h3>Private previews</h3><p>Matrix receives only the project and reason when delivery is connected. All alerts and memory requests here are simulated.</p>` +
     item.previews
@@ -1222,6 +1222,17 @@ function panel(t) {
   );
 }
 
+const turnCount = (s) => `${Number(s.turns)} turn${s.turns === 1 ? "" : "s"}`;
+function sessionFact(s) {
+  if (!s) return "";
+  const state =
+    s.mode === "starting"
+      ? "Saving first turn"
+      : s.mode === "fork"
+        ? `Fork pending · ${turnCount(s)}`
+        : `${turnCount(s)} saved`;
+  return `<span class="session-state" title="${esc(s.model)}">Codex · ${state}</span>`;
+}
 function detail() {
   if (mode === "Learning") {
     learning();
@@ -1263,7 +1274,7 @@ function detail() {
     `<div class="bar">${back()}<span class="meta"><span class="crumb">${project(t.project)}</span><span>/</span>${ref(t)}</span>
  <div class="controls">${btn("priority", ico("star") + (t.priority ? "Pinned" : "Pin"), t.priority ? "active" : "")}${t.stage !== "Working" && !t.pendingScope ? btn("fork", ico("fork") + "Fork") : ""}</div></div>
  <div class="intro"><h2>${esc(t.title)}</h2>
- <div class="facts"><span class="tag ${stage}"><i></i>${t.pendingScope ? "Scope review" : stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span><span>${esc(Providers.summary(cfg.providers, t))}</span></div>
+ <div class="facts"><span class="tag ${stage}"><i></i>${t.pendingScope ? "Scope review" : stage}</span><span title="${esc(t.model)}">${ico("bolt")}${esc(Providers.name(t))} · ${Providers.route(cfg.providers, t)}</span>${sessionFact(item.session)}<span>${esc(Providers.summary(cfg.providers, t))}</span></div>
  <div class="tabs">${taskTabs(t)
    .map((n) => btn("tab", n, n === tab ? "active" : "", n))
    .join("")}</div></div>
@@ -1389,6 +1400,7 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
       next?.task.rev === current()?.rev &&
       next?.scopeRequest?.version === item?.scopeRequest?.version &&
       next?.events.at(-1)?.seq === item?.events.at(-1)?.seq &&
+      JSON.stringify(next?.session) === JSON.stringify(item?.session) &&
       JSON.stringify(next?.guides) === JSON.stringify(item?.guides) &&
       next?.context === item?.context
     ) {
@@ -1681,6 +1693,31 @@ function savedProgress(t) {
     <div class="prose">${esc(t.progress)}</div>
   </section>`;
 }
+const sameCodexModel = (t, s) => t?.worker === "openai" && t.model === s.model;
+function forkSession(t, s) {
+  if (s?.mode !== "saved" || !sameCodexModel(t, s)) return "";
+  return `<label class="check"><input type="checkbox" name="inheritSession" aria-describedby="fork-hint">Fork Codex history · ${turnCount(s)}</label>
+    <div class="run-hint" id="fork-hint">Pin the latest saved turn. Codex copies the conversation only when you start the new task with this history.</div>`;
+}
+function runSession(t, catalog, s) {
+  const live = t.worker === "openai" && Providers.expectedLive(catalog, t);
+  if (!s)
+    return live
+      ? `<label class="check"><input type="checkbox" name="session" value="save" aria-describedby="session-hint">Keep a Codex session</label>
+        <div class="run-hint" id="session-hint">Save prompts and replies, including code and tool output, in Relay’s Codex account for later runs and forks.</div>`
+      : "";
+  const detach =
+    "Detaching uses only Relay’s task context and leaves the original in Codex.";
+  if (!live || !sameCodexModel(t, s))
+    return `<label class="check"><input type="checkbox" name="session" value="temporary" required aria-describedby="session-hint">Detach the Codex session</label>
+      <div class="run-hint" id="session-hint">Continuing requires a live ${esc(s.model)} assignment. ${detach}</div>`;
+  return `<label class="session-choice">Codex session
+    <select name="session" aria-describedby="session-hint">
+      <option value="continue">${s.mode === "fork" ? "Fork" : "Continue"} · ${turnCount(s)}</option>
+      <option value="temporary">Detach session</option>
+    </select></label>
+    <div class="run-hint" id="session-hint">OpenAI can reuse earlier prompts, code, excerpts and tool output. ${detach}</div>`;
+}
 function runForm(t, catalog, resume) {
   const canRepair =
     item.scope ||
@@ -1705,6 +1742,7 @@ function runForm(t, catalog, resume) {
     resume ? "Resume worker" : "Start worker",
     resume ? "Resume" : "Start",
     `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>
+    ${runSession(t, catalog, item.session)}
     ${resume && t.progress ? savedProgress(t) : ""}
     ${skillPanel(t, true)}${review}
     <label class="call-limit">Model call limit
@@ -1748,7 +1786,8 @@ function form(op) {
         : "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>") +
         (rangeScope(item?.scope)
           ? scopeNote(t.sourceRev, item.scope)
-          : repositoryAccess(item?.scope)),
+          : repositoryAccess(item?.scope)) +
+        forkSession(t, item?.session),
       "Follow-up task",
     ],
     assign: [
@@ -1828,6 +1867,8 @@ function form(op) {
       expectedScope,
       expectedRepository,
       expectedLive: launching ? Providers.expectedLive(catalog, t) : undefined,
+      session: launching ? values.session : undefined,
+      inheritSession: op === "fork" && values.inheritSession ? true : undefined,
       oid: op === "accept" ? t?.commit : undefined,
     });
     mode = reply.stage === "Done" ? "Completed" : "Board";

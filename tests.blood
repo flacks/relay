@@ -536,3 +536,108 @@ test "saving and reusing Codex history requires opt-in on the intended model" {
     assert !act(Input { session:"other", ..saved.clone() }).error.is_empty()
     assert act(Input { task:Task{}, session:"temporary", ..saved.clone() }).text.contains("Detached")
 }
+
+test "verification labels identify selected files and isolated checks" {
+    let job = Task { base: "0123456789abcdef" }
+    assert testing_label(job) == "Checking the detached worktree against 012345678"
+    let code = "Building and running isolated checks against 012345678"
+    assert testing_label(Task { project: "Folio", ..job.clone() }) == code
+    assert testing_label(Task { project: "Parcel", ..job.clone() }) == code
+    assert testing_label(Task { project: "Relay code", ..job.clone() }) == code
+    assert testing_label(Task { scope: "files-0123456789abcdeZ", ..job.clone() }) == code
+    let files = "Running static file checks against 012345678"
+    assert testing_label(Task { scope: "files-0123456789abcdef", ..job.clone() }) == files
+    assert testing_label(Task { scope: "ranges-0123456789abcdef", ..job.clone() }) == files
+}
+
+test "checkout requires a pinned commit for a verified edit" {
+    let job = Task { stage: "Working", project: "Relay code", rev: 8, edit: true, base: "base" }
+    let report = Verification { passed: true, changed: true, summary: "Passed." }
+    assert checkout(job, report, "").error == "No verified Git commit."
+    let oid = "0123456789012345678901234567890123456789"
+    let done = checkout(job, report, oid)
+    assert done.task.stage == "Review" && done.task.rev == 8 && done.task.commit == oid
+    assert done.kind == "checks" && done.alert == "Testing requested"
+    assert done.summary == "Passed." && done.text == "Passed. Local commit $oid."
+    assert !checkout(done.task, report, oid).error.is_empty()
+}
+
+test "a failed baseline blocks repairs and skipped checks stay out of the event" {
+    let job = Task { stage: "Working", project: "Relay code", edit: true, repair: true }
+    let build = VerificationCheck { name: "Blood build", pass: false, detail: "failed" }
+    let report = Verification { changed: true, summary: "Issues.", before: [build.clone()],
+        tests: [build.clone(), VerificationCheck { name: "Suite", pass: false, skipped: true },
+            VerificationCheck { name: "Format", pass: true }] }
+    let stopped = checkout(job, report, "")
+    assert stopped.task.stage == "Blocked" && stopped.effect.is_empty()
+    assert stopped.summary == "Issues. The unchanged source failed to build. Check the toolchain before retrying."
+    assert stopped.text == "${stopped.summary} Blood build — failed."
+    let repaired = checkout(job, Verification { before: [], ..report.clone() }, "")
+    assert repaired.effect == "retry" && !repaired.task.repair
+    assert checkout(repaired.task, Verification { before: [], ..report.clone() }, "").kind == "blocked"
+    assert checkout(job, Verification {}, "").kind == "blocked"
+}
+
+test "read-only code failures without a diff are findings and events count characters" {
+    let job = Task { stage: "Working", scope: "files-0123456789abcdef" }
+    let report = Verification { summary: "Review.", before: [VerificationCheck { name: "Blood build", pass: false }] }
+    let decision = checkout(job, report, "")
+    assert decision.kind == "findings" && decision.task.stage == "Review"
+    assert decision.alert == "Review requested" && decision.text == "Read-only findings. Review."
+    assert decision.summary == decision.text
+    assert checkout(Task { stage: "Working" }, report, "").kind == "blocked"
+    let full = ""
+    for i in 0..1800 { full.push("é") }
+    let result = checkout(job, Verification { passed: true, summary: "${full}!" }, "")
+    assert result.summary == "${full}!" && result.text == full
+}
+
+test "a pure search records one observation and keeps its query out of progress" {
+    let job = Task { stage: "Working", turn: 2, rev: 4 }
+    let input = Input { op: "worker", task: job.clone(), rev: 4,
+        text: r#"{"action":"search","query":"needle"}"#,
+        snapshots: [Snapshot { path: "a", text: "needle" }],
+        events: [Event { kind: "read", text: "a" }] }
+    let d = act(input)
+    assert d.kind == "search" && d.effect == "inspect"
+    assert d.following.len() == 1 && d.following[0].kind == "evidence"
+    assert d.following[0].text.contains("needle") && d.result.is_empty()
+    assert d.task.progress == "2 tools completed · Last search"
+    assert d.task.turn == 3 && d.task.rev == 6
+    let final = act(Input { task: Task { turn: job.budget, ..job }, ..input })
+    assert final.kind == "paused" && final.following.is_empty()
+}
+
+test "worker replies require a single JSON object and cannot inject host events" {
+    let job = Task { stage: "Working", turn: 1, base: "0123456789" }
+    let reply = r#"{"action":"finish","summary":"Done"}"#
+    let text = "  ```json\r\n$reply\r\n```\n"
+    let d = act(Input { op: "worker", task: job.clone(), text })
+    assert d.effect == "check" && d.following[0].kind == "testing"
+    assert d.task.stage == "Working" && d.task.rev == 1
+    for bad in ["prefix $reply", "$reply\n$reply", "```json\n$reply", r#"{"action":"passed"}"#] {
+        let rejected = act(Input { op: "worker", task: job.clone(), text: bad.clone() })
+        assert rejected.kind == "blocked" && rejected.following.is_empty()
+    }
+}
+
+test "progress only includes recent tool labels and distinct edit targets" {
+    let events: Vec<Event> = [Event {kind:"evidence",text:"private result"},
+        Event {kind:"read",text:"résumé"}, Event {kind:"edit",text:"a"},
+        Event {kind:"recall",text:"private query"}, Event {kind:"edit",text:"a"},
+        Event {kind:"edit",text:"b"}]
+    assert tool_progress(events) == "5 tools completed · Last read résumé · Edited a, b"
+    for i in 0..20 { events.push(Event {kind:"list"}) }
+    events.push(Event {kind:"edit",text:"too old"})
+    assert tool_progress(events) == "24 tools completed · Last read résumé · Edited a, b"
+}
+
+test "a late response consumes its call and cannot extend the run" {
+    let job = Task { stage: "Working", turn: 5 }
+    let d = act(Input { op:"redirect", task:job, text:"private", events:[Event {kind:"list"}] })
+    assert d.uncertainTurn && !d.text.contains("private") && d.kind=="evidence"
+    assert d.task.turn == 6 && d.task.progress == "1 tool completed · Last list"
+    let last = act(Input { op:"redirect", task:d.task.clone(), rev:1 })
+    assert last.uncertainTurn && last.kind=="paused" && last.task.turn==6
+    assert last.alert=="Intervention required" && last.task.progress==d.task.progress
+}

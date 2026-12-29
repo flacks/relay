@@ -800,31 +800,22 @@ def abandon_turn(c, tid, *, stopped):
         c.execute("DELETE FROM codex_sessions WHERE task=? AND turns=0", (tid,))
 
 
-def tool_progress(c, tid):
-    # Called after a successful tool, inside the transaction that saves
-    # the changed files and evidence. Never summarize a raw result or query.
+def recent_tools(c, tid):
     rows = c.execute(
-        """SELECT kind,substr(text,1,96) AS target FROM events
+        """SELECT kind, CASE WHEN kind IN ('read','edit') THEN substr(text,1,96)
+                              ELSE '' END AS text FROM events
            WHERE task=? AND seq>? AND kind IN ('list','read','search','recall','history','edit')
            ORDER BY seq DESC LIMIT 24""",
         (tid, last_start(c, tid)),
-    ).fetchall()
-    if not rows:
-        return "No completed tools yet."
-    count = len(rows)
-    last = rows[0]["kind"]
-    parts = [f"{count} tool{'s' if count != 1 else ''} completed", f"Last {last}"]
-    if last == "read":
-        parts[-1] += " " + rows[0]["target"]
-    edits = list(dict.fromkeys(r["target"] for r in rows if r["kind"] == "edit"))
-    if edits:
-        parts.append("Edited " + ", ".join(edits)[:160])
-    return " · ".join(parts)
+    )
+    return [dict(row) for row in rows]
 
 
 def apply(c, t, op, *, inspected=(), **kw):
-    d = engine(op=op, task=t, rev=t["rev"], **kw)
     tid = t["id"]
+    if op in ("worker", "observed", "redirect"):
+        kw["events"] = recent_tools(c, tid)
+    d = engine(op=op, task=t, rev=t["rev"], **kw)
     if d["effect"] == "scope-request":
         step = d["step"]
         try:
@@ -837,14 +828,12 @@ def apply(c, t, op, *, inspected=(), **kw):
             return apply(c, t, "failed", text=str(exc))
         d["task"]["pendingScope"] = preview["version"]
         c.execute("INSERT INTO scope_requests VALUES(?,?)", (tid, dump(preview)))
-    if op in ("stop", "interrupted", "failed"):
-        abandon_turn(c, tid, stopped=True)
-    if op == "observed":
-        d["task"]["progress"] = tool_progress(c, tid)
-    elif d["kind"] == "paused" and not d["task"]["progress"]:
-        d["task"]["progress"] = "No completed tools yet."
+    if d["uncertainTurn"]:
+        abandon_turn(c, tid, stopped=d["task"]["stage"] != "Working")
     c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
     seq = event(c, tid, d["kind"], d["text"])
+    for extra in d["following"]:
+        event(c, tid, extra["kind"], extra["text"])
     if op == "revise":
         c.execute("DELETE FROM guide_feedback WHERE task=?", (tid,))
     if d["kind"] == "guide":
@@ -1304,39 +1293,20 @@ def verify_checkout(t, run_id, files, lesson):
             return
         if result["passed"] and t["edit"]:
             git_project.pin(DB.parent, t, run_id, result)
-        # Without a working baseline a build failure may be a host problem.
-        # Keep both reports and leave any follow-up to the operator.
-        failed_base = git_project.is_code(t) and any(
-            check["name"] == "Blood build" and not check["pass"]
-            for check in result["before"]
+        decision = apply(
+            c,
+            t,
+            "checkout",
+            oid=result["commit"],
+            verification={
+                "passed": result["passed"],
+                "changed": bool(result["diff"]),
+                "summary": result["summary"],
+                "before": result["before"],
+                "tests": result["tests"],
+            },
         )
-        if failed_base and t["edit"] and not result["passed"]:
-            result["summary"] += (
-                " The unchanged source failed to build. Check the toolchain before retrying."
-            )
-        summary = result["summary"]
-        if result["commit"]:
-            summary += " Local commit " + result["commit"] + "."
-        for check_result in result["tests"]:
-            if not check_result["pass"] and not check_result.get("skipped"):
-                summary += (
-                    " " + check_result["name"] + " — " + check_result["detail"] + "."
-                )
-        outcome = (
-            "passed"
-            if result["passed"]
-            else ("check_failed" if result["diff"] and not failed_base else "failed")
-        )
-        if (
-            git_project.is_code(t)
-            and not t["edit"]
-            and not result["passed"]
-            and not result["diff"]
-        ):
-            outcome = "findings"
-            summary = "Read-only findings. " + summary
-            result["summary"] = "Read-only findings. " + result["summary"]
-        decision = apply(c, t, outcome, text=summary[:1800], oid=result["commit"])
+        result["summary"] = decision["summary"]
         if decision["effect"] == "retry":
             return True
         c.execute(
@@ -1585,23 +1555,12 @@ def work(tid, run_id, opened=None):
                 raw, thread, turn = saved_reply(tid, run_id, request, head)
             else:
                 raw = completion(t["worker"], request)
-            if raw.startswith("~~~json"):
-                raw = raw[7:].removesuffix("~~~").strip()
-            if raw.startswith(chr(96) * 3):
-                raw = raw.split("\n", 1)[-1].removesuffix(chr(96) * 3).strip()
             with transaction(True) as c:
                 t = task(c, tid)
                 if t["stage"] != "Working" or last_start(c, tid) != run_id:
                     return
                 if t["rev"] != params["task"]["rev"]:
-                    if head:
-                        abandon_turn(c, tid, stopped=False)
-                    apply(
-                        c,
-                        t,
-                        "observed" if t["turn"] < t.get("budget", 6) else "interrupted",
-                        text="Direction changed. Discarded the previous response.",
-                    )
+                    apply(c, t, "redirect")
                     continue
                 if head:
                     # Commit the boundary together with the Relay action. A late
@@ -1614,7 +1573,7 @@ def work(tid, run_id, opened=None):
                 d = apply(
                     c,
                     t,
-                    "answer",
+                    "worker",
                     text=raw,
                     snapshots=tool_inputs(c, t, files, opened, visible),
                     inspected=inspected,
@@ -1624,15 +1583,6 @@ def work(tid, run_id, opened=None):
                     continue  # Blood already charged the next call. No edits applied.
                 if effect == "check":
                     if t["base"]:
-                        if git_project.selected(t.get("scope")):
-                            status = "Running static file checks"
-                        elif t[
-                            "project"
-                        ] in git_project.READ_ONLY or git_project.is_code(t):
-                            status = "Building and running isolated checks"
-                        else:
-                            status = "Checking the detached worktree"
-                        event(c, tid, "testing", status + " against " + t["base"][:9])
                         break
                     if t["project"] == "Relay":
                         apply(
@@ -1668,10 +1618,10 @@ def work(tid, run_id, opened=None):
                         name = step["path"]
                         visible.setdefault(name, set()).update(d["visible"])
                         opened.add(name)
-                    result = d["result"]
+                    continue
                 elif effect == "read":
                     opened.add(step["path"])
-                    result = d["result"]
+                    continue
                 elif effect in ("replace", "patch"):
                     changes = (
                         d["changes"]

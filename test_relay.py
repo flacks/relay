@@ -130,6 +130,44 @@ class Relay(unittest.TestCase):
         self.assertNotIn("stale report", str(self.view()["events"]))
         self.assertIn("fresh report", str(self.view()["events"]))
 
+    def test_fenced_read_records_evidence_in_one_worker_decision(self):
+        replies = [
+            f"```json\n{json.dumps(self.read_clock)}\n```",
+            '~~~json\n{"action":"finish","summary":"Checked widths."}\n~~~',
+        ]
+        with (
+            patch.object(host, "completion", side_effect=replies),
+            patch.object(host, "engine", wraps=host.engine) as engine,
+        ):
+            self.run_worker()
+        ops = [call.kwargs.get("op") for call in engine.call_args_list]
+        self.assertEqual(ops.count("worker"), 2)
+        self.assertNotIn("observed", ops)
+        v = self.view()
+        t = v["task"]
+        self.assertEqual((t["stage"], t["rev"], t["turn"]), ("Review", 5, 2))
+        self.assertEqual(t["progress"], "1 tool completed · Last read theme.css")
+        self.assertEqual(
+            [e["kind"] for e in v["events"][-5:]],
+            ["started", "read", "evidence", "report", "checks"],
+        )
+        self.assertIn("480px", v["events"][-3]["text"])
+
+    def test_failed_evidence_write_rolls_back_read_and_progress(self):
+        with host.transaction(True) as c:
+            c.execute(
+                """CREATE TRIGGER reject_evidence BEFORE INSERT ON events
+                   WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT, 'test'); END"""
+            )
+        with patch.object(host, "completion", return_value=json.dumps(self.read_clock)):
+            self.run_worker()
+        v = self.view()
+        t = v["task"]
+        self.assertEqual((t["stage"], t["rev"], t["turn"]), ("Blocked", 2, 1))
+        self.assertEqual(t["progress"], "")
+        self.assertEqual([e["kind"] for e in v["events"][-2:]], ["started", "blocked"])
+        self.assertIn("IntegrityError", v["events"][-1]["text"])
+
     def test_review_and_learning(self):
         with patch.object(
             host,
@@ -347,7 +385,15 @@ class Relay(unittest.TestCase):
             self.assertEqual(self.view()["task"]["stage"], "Blocked")
 
     def test_boundaries(self):
-        for op in ("passed", "failed", "answer", "observed"):
+        for op in (
+            "passed",
+            "failed",
+            "answer",
+            "observed",
+            "worker",
+            "redirect",
+            "checkout",
+        ):
             with self.assertRaises(ValueError):
                 self.do(op)
         self.do("priority")

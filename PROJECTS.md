@@ -97,7 +97,7 @@ Each change requires the skill's current numeric `id` and `rev`. Read the new re
 
 In **Start worker**, choose 6, 12 or 24 model calls. Six is the default every time. A call can request one tool, submit a patch, ask for help, pause with a short note or finish. A larger allowance can cost more. The last call is reserved for finishing or pausing. Relay leaves a valid tool request on that last call unapplied and pauses the task.
 
-**Stop worker** pauses the run. Late replies are ignored. After a service restart, any interrupted task waits for confirmation. Check **Activity** for the last completed step. Task files, progress and evidence are saved together. The automatic progress summary is separate from your own checkpoint. Add a **Guide** to steer the next run.
+**Stop worker** pauses the run. Late replies are ignored. After a service restart, any interrupted task waits for confirmation. Check **Activity** for the last completed step. Task files, progress and evidence are saved together. After a resume, the previous progress line stays visible until the next observation. The line counts up to 24 completed tools in the current run and shows the last tool and recent edit targets. Queries and results stay in **Activity**. Your own checkpoint stays separate. Add a **Guide** to steer the next run.
 
 Choose **Resume worker** to confirm a new allowance for the same model, task copy and edit mode. Targeted edits need fresh reads. A resume does not replay an unfinished request or grant approval. For a different model or edit mode, choose **Return to Ready** and review the next start. A validation error or a question from the worker also requires your direction before restarting.
 

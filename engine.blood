@@ -8,6 +8,25 @@ struct Event {
 }
 
 @derive(std.Json)
+struct VerificationCheck {
+    name: str
+    pass: bool
+    detail: str = ""
+    skipped: bool = false
+}
+
+// The host runs the suite and keeps the diff. Only the facts needed to
+// classify the result cross the policy boundary.
+@derive(std.Json)
+struct Verification {
+    passed: bool = false
+    changed: bool = false
+    summary: str = ""
+    before: Vec<VerificationCheck> = []
+    tests: Vec<VerificationCheck> = []
+}
+
+@derive(std.Json)
 struct Input {
     op: str = ""
     rev: u64 = 0
@@ -30,6 +49,7 @@ struct Input {
     live: bool = false
     pauseNote: str = ""
     events: Vec<Event> = []
+    verification: Verification = Verification {}
     skills: Vec<str> = []
     files: Vec<str> = []
     snapshots: Vec<Snapshot> = []
@@ -67,9 +87,12 @@ struct Decision {
     kind: str = ""
     text: str = ""
     result: str = ""
+    summary: str = ""
+    following: Vec<Event> = []
     effect: str = ""
     alert: str = ""
     correction: bool = false
+    uncertainTurn: bool = false
     step: Step = Step {}
     changes: Vec<Snapshot> = []
     opened: Vec<str> = []
@@ -85,7 +108,8 @@ fn block(job: Task, message: str) -> Decision {
 
 // A pause retains the pending edit and never grants a new batch of calls.
 fn pause(job: Task, message: str) -> Decision {
-    Decision { task: Task { stage: "Blocked", paused: true, ..job.clone() },
+    let progress = if job.progress.is_empty() { "No completed tools yet." } else { job.progress.clone() }
+    Decision { task: Task { stage: "Blocked", paused: true, progress, ..job.clone() },
         kind: "paused", text: message.clone(), alert: "Intervention required" }
 }
 
@@ -131,6 +155,162 @@ fn retry_once(job:Task, reason:str, paths:Vec<str>) -> Decision {
         "$reason Resubmit together with unique text: $targets."
     }
     Decision{task:next,kind:"repair",effect:"retry",text:message}
+}
+
+// The progress and verification limits count Unicode scalar values, unlike
+// prompt budgets, which count UTF-8 bytes.
+fn first_chars(text: str, n: u64) -> str {
+    if text.len() <= n { return text.clone() }
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == n { break }
+        out.push(std.text.from_scalar(c))
+        count += 1
+    }
+    out
+}
+
+// Accept one JSON object, optionally wrapped in a Markdown code fence.
+// Never search through prose or a second response for a usable action.
+fn worker_json(raw: str) -> str {
+    let body = raw.trim()
+    let fence = if body.starts_with("~~~") { "~~~" } else { "```" }
+    if !body.starts_with(fence) || !body.ends_with(fence) || body.len() < 6 {
+        return body.clone()
+    }
+    let inner = body[3..body.len()-3].trim()
+    if inner.starts_with("json") { return inner[4..inner.len()].trim().clone() }
+    inner.clone()
+}
+
+// Only tool labels since the latest start, newest first. No query, result,
+// instruction or file contents enter the progress line.
+fn tool_progress(rows: Vec<Event>) -> str {
+    let edits = Vec.new<str>()
+    let last = ""
+    let count: u64 = 0
+    for row in rows {
+        let kind = row.kind
+        if kind!="list" && kind!="search" && kind!="recall" && kind!="history" && kind!="read" && kind!="edit" { continue }
+        if count == 0 {
+            last = kind.clone()
+            if kind == "read" { last.push(" ${first_chars(row.text,96)}") }
+        }
+        if kind == "edit" {
+            let path = first_chars(row.text,96)
+            if !edits.contains(path) { edits.push(path) }
+        }
+        count += 1
+        if count == 24 { break }
+    }
+    if count == 0 { return "No completed tools yet." }
+    let noun = if count == 1 { "tool" } else { "tools" }
+    let summary = "$count $noun completed · Last $last"
+    if !edits.is_empty() {
+        let names = first_chars(std.text.join(edits,", "),160)
+        summary.push(" · Edited $names")
+    }
+    summary
+}
+
+fn observed(job: Task, rows: Vec<Event>) -> Task {
+    Task { turn: job.turn+1, progress: tool_progress(rows), ..job.clone() }
+}
+
+// A pure read already has its evidence. Return both events in order and
+// advance the same two revisions as a tool followed by a host observation.
+// Only the host can confirm edits, external results or a checkout.
+fn worker_turn(job: Task, input: Input) -> Decision {
+    let d = answer(job, worker_json(input.text), input.snapshots)
+    if d.effect == "read" || d.effect == "inspect" {
+        let rows: Vec<Event> = [Event { kind: d.kind.clone(), text: d.text.clone() }]
+        for row in input.events { rows.push(row.clone()) }
+        d.task = observed(d.task,rows)
+        d.task.rev += 1
+        d.following.push(Event { kind: "evidence", text: d.result.clone() })
+        d.result = ""
+    }
+    if d.effect == "check" && !job.base.is_empty() {
+        d.following.push(Event { kind: "testing", text: testing_label(job) })
+    }
+    d
+}
+
+priv fn selected_scope(scope: str) -> bool {
+    if !(scope.len() == 22 && scope.starts_with("files-")) &&
+        !(scope.len() == 23 && scope.starts_with("ranges-")) { return false }
+    let start = scope.len() - 16
+    for i in start..scope.len() {
+        let b = scope.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+fn testing_label(job: Task) -> str {
+    let status = if selected_scope(job.scope) {
+        "Running static file checks"
+    } else if job.project == "Folio" || job.project == "Parcel" || pinned_code(job) {
+        "Building and running isolated checks"
+    } else {
+        "Checking the detached worktree"
+    }
+    "$status against ${first_chars(job.base, 9)}"
+}
+
+fn check_result(job: Task, outcome: str, text: str, oid: str) -> Decision {
+    if job.stage != "Working" { return invalid("Action unavailable at this stage.") }
+    if outcome == "check_failed" { return retry_once(job, text, []) }
+    if outcome == "failed" { return Decision { uncertainTurn: true, ..block(job, text) } }
+    if outcome == "findings" && !job.edit && pinned_code(job) {
+        return Decision { alert: "Review requested", task: Task { stage: "Review", ..job.clone() },
+            kind: "findings", text: text.clone() }
+    }
+    if outcome == "passed" {
+        let reviewed = Task { stage: "Review", ..job.clone() }
+        if !job.base.is_empty() && job.edit {
+            if oid.len() != 40 { return invalid("No verified Git commit.") }
+            reviewed.commit = oid.clone()
+        }
+        return Decision { alert: if job.edit { "Testing requested" } else { "Review requested" },
+            task: reviewed, kind: "checks", text: text.clone() }
+    }
+    invalid("Action unavailable at this stage.")
+}
+
+fn checkout(job: Task, report: Verification, oid: str) -> Decision {
+    let code = pinned_code(job)
+    let failed_base = false
+    for check in report.before {
+        if code && check.name == "Blood build" && !check.pass { failed_base = true }
+    }
+    // A broken baseline can indicate a host problem. Don't spend a repair
+    // attempt on it, but preserve both reports for human review.
+    let summary = report.summary.clone()
+    if failed_base && job.edit && !report.passed {
+        summary.push(" The unchanged source failed to build. Check the toolchain before retrying.")
+    }
+    let outcome = if report.passed {
+        "passed"
+    } else if code && !job.edit && !report.changed {
+        summary = "Read-only findings. $summary"
+        "findings"
+    } else if report.changed && !failed_base {
+        "check_failed"
+    } else {
+        "failed"
+    }
+    // The review displays the full summary separately from the bounded event.
+    let event = summary.clone()
+    if !oid.is_empty() { event.push(" Local commit $oid.") }
+    for check in report.tests {
+        if !check.pass && !check.skipped {
+            event.push(" ${check.name} — ${check.detail}.")
+        }
+    }
+    let decision = check_result(job, outcome, first_chars(event, 1800).trim(), oid)
+    Decision { summary, ..decision }
 }
 
 fn answer(job: Task, raw: str, files: Vec<Snapshot>) -> Decision {
@@ -288,32 +468,26 @@ fn act(input: Input) -> Decision {
         return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls${session_note(input)}", task: job, effect: "generate" }
     }
     if op == "stop" && running {
-        return Decision { alert: "", ..pause(job, "Stopped. Late responses will be ignored.") }
+        return Decision { alert: "", uncertainTurn: true, ..pause(job, "Stopped. Late responses will be ignored.") }
     }
     if op == "interrupted" && running {
-        return pause(job, if text.is_empty() {"Run interrupted. Check saved progress."}else{text.clone()})
+        let reason = if text.is_empty() {"Run interrupted. Check saved progress."}else{text.clone()}
+        return Decision { uncertainTurn: true, ..pause(job, reason) }
     }
     if op == "answer" && running { return answer(job, input.text, input.snapshots) }
+    if op == "worker" && running { return worker_turn(job,input) }
+    if op == "redirect" && running {
+        let reason = "Direction changed. Discarded the previous response."
+        if job.turn >= job.budget { return Decision { uncertainTurn: true, ..pause(job,reason) } }
+        return Decision { task: observed(job,input.events), kind: "evidence", text: reason,
+            uncertainTurn: true, effect: "generate" }
+    }
     if op == "observed" && running && job.turn < job.budget {
-        job.turn += 1
-        return Decision { task: job, kind: "evidence", text: input.text.clone(), effect: "generate" }
+        return Decision { task: observed(job,input.events), kind: "evidence", text: input.text.clone(), effect: "generate" }
     }
-    if op == "check_failed" && running {
-        return retry_once(job,text,[])
-    }
-    if op == "failed" && running { return block(job, text) }
-    if op=="findings" && running && !job.edit && pinned_code(job) {
-        job.stage = "Review"
-        return Decision { alert: "Review requested", task: job, kind: "findings", text }
-    }
-    if op == "passed" && running {
-        if !job.base.is_empty() && job.edit {
-            if input.oid.len()!=40 {return invalid("No verified Git commit.")}
-            job.commit=input.oid.clone()
-        }
-        job.stage = "Review"
-        return Decision { alert: if job.edit { "Testing requested" } else { "Review requested" },
-            task: job, kind: "checks", text }
+    if op == "checkout" && running { return checkout(job,input.verification,input.oid) }
+    if running && (op=="check_failed" || op=="failed" || op=="findings" || op=="passed") {
+        return check_result(job,op,text,input.oid)
     }
     if op == "revise" && (job.stage == "Review" || job.stage == "Blocked") {
         if text.is_empty() || text.len()>3000 { return invalid("Describe the next step in up to 3,000 bytes.") }

@@ -1323,12 +1323,32 @@ function bookmark() {
 }
 function openLink() {
   const match = /^#task\/([1-9]\d*)\/([a-z]+)$/.exec(location.hash);
-  refresh(match ? Number(match[1]) : 0, false, match?.[2] || "").catch((e) =>
+  refresh(match ? Number(match[1]) : 0, { linked: match?.[2] }).catch((e) =>
     say(e.message),
   );
 }
-async function refresh(id, soft = false, linked = "") {
+// A selection can take several requests. Keep the old controls out of
+// reach until the selected task is ready, and let navigation outrank polls.
+let loading = 0;
+async function refresh(id, options = {}) {
+  if (options.soft && loading) return;
   const tick = ++seq;
+  if (options.soft) return renderBoard(tick, id, options);
+  const panel = $("#detail");
+  loading = tick;
+  panel.inert = true;
+  panel.setAttribute("aria-busy", "true");
+  try {
+    await renderBoard(tick, id, options);
+  } finally {
+    if (loading === tick) {
+      panel.inert = false;
+      panel.removeAttribute("aria-busy");
+      loading = 0;
+    }
+  }
+}
+async function renderBoard(tick, id, { soft, linked, reveal }) {
   const [board, settings] = await Promise.all([api("board"), api("settings")]);
   if (tick !== seq) return;
   tasks = board;
@@ -1343,7 +1363,7 @@ async function refresh(id, soft = false, linked = "") {
     tab =
       (target && taskTabs(target).find((v) => v.toLowerCase() === linked)) ||
       "Activity";
-    document.body.classList.toggle("reading", !!target);
+    reveal = !!target;
     if (!target) {
       id = 0;
       say("That task isn't on this board.");
@@ -1388,6 +1408,7 @@ async function refresh(id, soft = false, linked = "") {
     );
   const pos = focus ? document.activeElement.selectionStart : 0;
   const opened = soft ? openEvents() : new Set();
+  if (reveal !== undefined) document.body.classList.toggle("reading", reveal);
   list();
   detail();
   bookmark();
@@ -1813,8 +1834,7 @@ function form(op) {
     filter = "";
     tab = "Activity";
     $("#search").value = "";
-    document.body.classList.add("reading");
-    await refresh(reply.id);
+    await refresh(reply.id, { reveal: true });
   };
   $("#dialog").showModal();
 }
@@ -1869,8 +1889,9 @@ document.addEventListener("click", async (e) => {
       $("#search").value = "";
       tab = "Activity";
       document.body.classList.remove("reading");
-      await refresh(action === "learning" ? +id : 0);
-      if (action === "learning") document.body.classList.add("reading");
+      await refresh(action === "learning" ? +id : 0, {
+        reveal: action === "learning",
+      });
     } else if (action === "compare") {
       const rule = $("#rule");
       document.body.classList.add("reading");
@@ -1895,8 +1916,7 @@ document.addEventListener("click", async (e) => {
         filter = "";
       }
       tab = "Activity";
-      document.body.classList.add("reading");
-      await refresh(+id);
+      await refresh(+id, { reveal: true });
     } else if (action === "plan") {
       editPlan(projectPlan(filter));
     } else if (action === "step") {
@@ -1967,7 +1987,7 @@ document.addEventListener("click", async (e) => {
         });
       } finally {
         for (const b of controls) b.disabled = false;
-        if (button.isConnected) await refresh(t.id, true);
+        if (button.isConnected) await refresh(t.id, { soft: true });
       }
     } else if (action === "find-reviews") {
       findReviews(t, button);
@@ -2090,5 +2110,7 @@ setInterval(() => {
     mode !== "Learning" &&
     !window.getSelection()?.toString()
   )
-    refresh(current()?.id, true).catch(() => say("Reconnecting to Relay…"));
+    refresh(current()?.id, { soft: true }).catch(() =>
+      say("Reconnecting to Relay…"),
+    );
 }, 4000);

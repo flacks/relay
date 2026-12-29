@@ -595,10 +595,41 @@ const assert = require("node:assert/strict");
       .filter({ hasText: "Simulated response" })
       .waitFor();
     await button("Back").click();
-    await p.locator(".row").filter({ hasText: "Archived discussion" }).click();
+    const archiveRow = p
+      .locator(".row")
+      .filter({ hasText: "Archived discussion" });
+    const archiveId = Number(await archiveRow.getAttribute("data-id"));
+    const request = "**/api/task/" + archiveId;
+    const gate = Promise.withResolvers();
+    await p.route(
+      request,
+      async (route) => {
+        await gate.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    const loading = p.waitForRequest(request);
+    await archiveRow.click();
+    await loading;
+    try {
+      assert.equal(await p.locator("#detail").isVisible(), false);
+      assert.equal(
+        await p.locator("#detail").getAttribute("aria-busy"),
+        "true",
+      );
+      assert.equal(
+        await p.locator("#detail").evaluate((panel) => panel.inert),
+        true,
+      );
+    } finally {
+      gate.resolve();
+    }
     await button("Search history").click();
     await p.locator("#fields input").fill("DECISION");
+    const searching = p.waitForRequest("**/api/history");
     await button("Search").click();
+    assert.equal((await searching).postDataJSON().id, archiveId);
     await p.locator("#hits mark").waitFor();
     assert.equal(await p.locator("#hits mark").innerText(), "decision");
     await button("Cancel").click();

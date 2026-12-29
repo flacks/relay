@@ -43,7 +43,17 @@ fn begin_write(path: str, task: u64) -> bsqlite.Database needs { std.sys.Fs, std
 }
 
 fn stored_task(data: str) -> Task fails { bsqlite.Error } {
-    let current = std.json.decode<Task>(data) catch { _ => fail bsqlite.Error.Mismatch }
+    let current = std.json.decode<Task>(data) catch {
+        _ => {
+            // Some early OpenAI cards stored an explicit null effort.
+            let row = std.json.decode<std.Map<str, std.json.Value>>(data) catch { _ => fail bsqlite.Error.Mismatch }
+            let .Some(worker) = row.get_cloned("worker") else { fail bsqlite.Error.Mismatch }
+            let .Some(effort) = row.get_cloned("effort") else { fail bsqlite.Error.Mismatch }
+            if worker.as_str() != .Some("openai") || !effort.is_null() { fail bsqlite.Error.Mismatch }
+            row.insert("effort", .Str { value: "medium" })
+            std.json.decode<Task>(std.json.encode(row)) catch { _ => fail bsqlite.Error.Mismatch }
+        }
+    }
     // Match the host's defaults for older task records.
     if current.worker == "openai" && current.effort.is_empty() { current.effort = "medium" }
     current

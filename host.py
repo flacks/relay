@@ -110,19 +110,8 @@ def load_source(path):
     return data
 
 
-PUBLIC = {
-    "memory",
-    "note",
-    "checkpoint",
-    "priority",
-    "assign",
-    "start",
-    "resume",
-    "stop",
-    "accept",
-    "guide",
-    "revise",
-}
+BOARD_ACTIONS = {"note", "checkpoint", "priority", "assign", "revise", "stop", "guide"}
+PUBLIC = {"memory", "accept"}
 
 
 def dump(x):
@@ -186,66 +175,15 @@ def event(c, tid, kind, text):
     ).lastrowid
 
 
-def activity_text(t, event):
-    # Older static reviews used the generic build label. Preserve the stored log.
-    if event["kind"] == "testing" and git_project.selected(t.get("scope")):
-        event["text"] = event["text"].replace(
-            "Building and running isolated checks against ",
-            "Running static file checks against ",
-            1,
-        )
-    return event
+def task_read(action, **fields):
+    try:
+        return invoke([require_worker(), DB, action], fields)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        raise BoardUnavailable from None
 
 
-def log(c, t, before):
-    rows = c.execute(
-        "SELECT * FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT 61",
-        (t["id"], before),
-    ).fetchall()
-    events = [activity_text(t, dict(e)) for e in reversed(rows[:60])]
-    if any(e["kind"] == "suggestion" for e in events):
-        link = c.execute(
-            """SELECT s.suggestion, k.lesson FROM lesson_sources s
-                        JOIN lesson_keys k ON k.id=s.rule AND k.current=1
-                        WHERE s.task=?""",
-            (t["id"],),
-        ).fetchone()
-        if link:
-            for e in events:
-                if e["seq"] == link["suggestion"]:
-                    e["skill"] = link["lesson"]
-    return events, len(rows) > 60
-
-
-def worker_start(c, t):
-    # Activity stays searchable by the operator across forks. A worker on a
-    # pinned fork gets the inherited files and its own instructions only.
-    if not t["parent"] or not git_project.is_pinned(t):
-        return 0
-    seq = c.execute(
-        "SELECT max(seq) FROM events WHERE task=? AND kind='fork'", (t["id"],)
-    ).fetchone()[0]
-    if seq is None:
-        raise ValueError("Fork boundary missing.")
-    return seq
-
-
-def matches(c, tid, phrase, limit):
-    # The board shows full events. Only relay-worker selects model excerpts.
-    phrase = phrase.strip()
-    if not 2 <= len(phrase) <= 100:
-        raise ValueError("Use 2–100 characters.")
-    return [
-        dict(r)
-        for r in c.execute(
-            """
-        SELECT seq,kind,text,at,instr(lower(text),lower(?)) AS idx
-        FROM events WHERE task=? AND kind NOT IN ('recall','skill','suggestion','reference')
-        AND instr(lower(text),lower(?))>0 ORDER BY seq DESC LIMIT ?
-    """,
-            (phrase, tid, phrase, limit),
-        )
-    ]
+def matches(tid, phrase):
+    return task_read("search", id=tid, phrase=phrase)["items"]
 
 
 def import_transcript(project, title, raw):
@@ -349,11 +287,15 @@ def saved_repository(c, task):
     row = c.execute(
         "SELECT files FROM repository_snapshots WHERE version=?", (version,)
     ).fetchone()
-    if row:
-        files = json.loads(row[0])
+    return check_repository(task, row[0] if row else "")
+
+
+def check_repository(task, raw):
+    if raw:
+        files = json.loads(raw)
         if (
             repository_version(task["project"], task["sourceRev"], task["scope"], files)
-            == version
+            == task["repository"]
         ):
             return files
     raise ValueError("The saved repository snapshot is unavailable.")
@@ -519,9 +461,14 @@ def pending_scope(c, t):
     row = c.execute(
         "SELECT data FROM scope_requests WHERE task=?", (t["id"],)
     ).fetchone()
-    if not row:
+    return check_scope(t, json.loads(row[0]) if row else None)
+
+
+def check_scope(t, preview):
+    if not t.get("pendingScope"):
+        return None
+    if preview is None:
         raise ValueError("Missing scope request.")
-    preview = json.loads(row[0])
     if preview["version"] != t["pendingScope"]:
         raise ValueError("Scope request changed.")
     return preview
@@ -805,13 +752,11 @@ def init(seed=False, recover=True):
 
 
 def session_head(c, tid):
-    return c.execute("SELECT * FROM codex_sessions WHERE task=?", (tid,)).fetchone()
-
-
-def session_info(c, tid):
-    head = session_head(c, tid)
-    if head:
-        return {key: head[key] for key in ("model", "mode", "turns")}
+    row = c.execute(
+        "SELECT task,model,thread,turn,turns,mode FROM codex_sessions WHERE task=?",
+        (tid,),
+    ).fetchone()
+    return dict(row) if row else None
 
 
 def abandon_turn(c, tid, *, stopped):
@@ -860,10 +805,6 @@ def record(c, t, op, d, inspected=()):
     seq = event(c, tid, d["kind"], d["text"])
     for extra in d["following"]:
         event(c, tid, extra["kind"], extra["text"])
-    if op == "revise":
-        c.execute("DELETE FROM guide_feedback WHERE task=?", (tid,))
-    if d["kind"] == "guide":
-        learning.direction(c, t, d, seq)
     if d["kind"] == "accepted":
         learning.accept(c, engine, t, last_start(c, tid), seq, related.enabled())
     if op == "memory" and d["task"]["recall"]:
@@ -880,8 +821,6 @@ def record(c, t, op, d, inspected=()):
         d["runId"] = seq
         if t["project"] in matrix_projects() and adapters.live(t["worker"]):
             c.execute("INSERT INTO matrix_runs VALUES(?)", (tid,))
-    elif op == "stop":
-        c.execute("DELETE FROM matrix_runs WHERE task=?", (tid,))
     if d["alert"]:
         a = matrix_preview(t["project"], d["alert"], f"relay-{seq}")
         preview = c.execute(
@@ -1114,6 +1053,11 @@ def change(data):
         refresh_library()
     if op == "assign":
         data = {**data, **adapters.selection(data)}
+    if op in BOARD_ACTIONS:
+        fields = ("op", "id", "rev", "text", "worker", "model", "effort", "speed")
+        request = {key: data[key] for key in fields if key in data}
+        with WORKER_LOCK:
+            return invoke([require_worker(), DB, "action"], request)["task"]
     if dispatch:
         with transaction() as check_db:
             current = task(check_db, data["id"])
@@ -1239,23 +1183,7 @@ def change(data):
             run = last_start(c, tid)
             git_project.confirm(DB.parent, t, run, receipt(c, run), data.get("oid"))
             extra = {"oid": data["oid"]}
-        d = apply(
-            c,
-            t,
-            op,
-            **extra,
-            **{
-                k: data[k]
-                for k in [
-                    "worker",
-                    "model",
-                    "effort",
-                    "speed",
-                    "text",
-                ]
-                if k in data
-            },
-        )
+        d = apply(c, t, op, **extra)
     if op == "accept" and related.enabled():
         related.WAKE.set()
     return d["task"]
@@ -1379,75 +1307,37 @@ def verify_checkout(t, run_id, files, lesson):
             suggest(c, t, lesson, run_id, result["tests"])
 
 
-def packet(c, t):
-    files = json.loads(
-        c.execute("SELECT files FROM tasks WHERE id=?", (t["id"],)).fetchone()[0]
-    )
-    skills = [
-        s[0]
-        for s in c.execute(
-            "SELECT text FROM lessons WHERE project=? AND state='Enabled' ORDER BY id DESC LIMIT 3",
-            (t["project"],),
-        )
-    ]
-    # UI paging and worker history are independent. Never pipe an entire
-    # multi-megabyte thread through the engine just to display the last page.
-    first = worker_start(c, t)
-    base = "SELECT seq,kind,substr(text,1,3000) AS text FROM events WHERE task=? AND seq>=? AND kind NOT IN ('suggestion','skill','reference')"
-
-    def recent(extra, params, limit):
-        return c.execute(
-            base + extra + " ORDER BY seq DESC LIMIT ?",
-            (t["id"], first, *params, limit),
-        )
-
-    pool = {r["seq"]: dict(r) for r in recent("", [], 12)}
-    # A tool and its result occupy two rows. Give the prompt builder the
-    # current run's evidence before it spends the byte budget. Never extend
-    # this window into an earlier run or inherited fork activity.
-    budget = t.get("budget", 6)
-    if t["stage"] == "Working" and budget in (12, 24):
-        run = last_start(c, t["id"])
-        for r in recent(" AND seq>=?", [run], 2 * budget + 4):
-            pool[r["seq"]] = dict(r)
-    for r in recent(" AND kind='guide'", [], 1):
-        pool[r["seq"]] = dict(r)
-    for word in dict.fromkeys(re.findall(r"[a-z0-9_-]{4,}", t["title"].lower())):
-        for r in recent(" AND instr(lower(text),?)>0", [word], 12):
-            pool[r["seq"]] = dict(r)
-    for r in recent(" AND kind IN ('scope-approved','scope-denied')", [], 1):
-        pool[r["seq"]] = dict(r)
-    # On a fresh resume, retain the pause note even after a long discussion.
-    # Keep it on the task side of the fork boundary and out of the board list.
-    pause_note = ""
-    if t.get("paused") or (
-        t["stage"] == "Working" and t["turn"] == 1 and t.get("progress")
+def check_files(t, files):
+    if git_project.is_pinned(t) and (
+        (t.get("repository") and not fits_repository(files, t["scope"]))
+        or not valid_edit(t["project"], files, t.get("scope", ""))
     ):
-        for row in recent(" AND kind='paused'", [], 1):
-            pause_note = row["text"]
-            pool.pop(row["seq"], None)
-    history = [activity_text(t, pool[i]) for i in sorted(pool)]
+        raise ValueError("Saved task files no longer match the project.")
+
+
+def packet(rows):
+    # Shared by task preview and launch. The native snapshot has already
+    # closed before consulting project policy or a memory adapter.
+    t = decode_task(rows["data"])
+    files = json.loads(rows["files"])
+    check_files(t, files)
     memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
     pinned = t["project"] == "Relay"
     source = {}
     if git_project.is_pinned(t):
-        if (
-            t.get("repository") and not fits_repository(files, t["scope"])
-        ) or not valid_edit(t["project"], files, t.get("scope", "")):
-            raise ValueError("Saved task files no longer match the project.")
         if not git_project.ranged(t.get("scope")):
             source["snapshots"] = snapshots(t, files, set(files))
         if git_project.is_code(t):
-            source["references"] = [row["text"] for row in reviews.attached(c, t["id"])]
-            saved = reviews.handoff(c, t["id"])
+            source["references"] = [row["text"] for row in rows["references"]]
+            saved = rows["handoff"]
             if saved:
                 source["references"].append(saved["text"])
-        plan = project_plan.snapshot(c, t["id"])
+        plan = rows["plan"]
         if plan:
             source["projectBrief"] = plan["brief"]
             source["milestone"] = plan["title"]
     if pinned:
-        info = investigation(c, t["id"])
+        info = rows["investigation"]
         focus = info.get("focus")
         source = {
             "focus": f"{focus['path']}:{focus['line']}" if focus else "",
@@ -1465,20 +1355,12 @@ def packet(c, t):
     readonly = git_project.READ_ONLY.get(t["project"], {})
     return files, {
         **source,
-        "pauseNote": pause_note,
         "task": t,
         "files": list(files) + list(readonly),
         "readonly": list(files if pinned else readonly),
-        "events": history,
-        "skills": skills,
-        "guides": [g["text"] for g in guides.attached(c, t["id"])],
+        "guides": [g["text"] for g in rows["guides"]],
         "memory": memories,
     }
-
-
-def investigation(c, tid):
-    data = c.execute("SELECT data FROM investigations WHERE task=?", (tid,)).fetchone()
-    return json.loads(data[0]) if data else None
 
 
 def tool_inputs(c, t, files):
@@ -1519,7 +1401,10 @@ def inspect_task(args):
     action, tid = args[0], int(args[1])
     with transaction() as c:
         t = task(c, tid)
-        files, _ = packet(c, t)
+        files = json.loads(
+            c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+        )
+        check_files(t, files)
         inputs = tool_inputs(c, t, files)
     if action == "history":
         return commit_summary(t)
@@ -1581,14 +1466,12 @@ class Run:
     def __init__(self, tid, run_id):
         self.tid, self.run = tid, run_id
 
-    def prepare(self):
-        with transaction() as c:
-            self.task = task(c, self.tid)
-            if self.task["stage"] != "Working" or last_start(c, self.tid) != self.run:
-                return {"stopped": True}
-            self.files, params = packet(c, self.task)
-            self.head = session_head(c, self.tid)
-        head = self.head
+    def prepare(self, frame):
+        self.files, params = packet(frame["packet"])
+        self.task = params["task"]
+        if self.task["id"] != self.tid or self.task["stage"] != "Working":
+            raise ValueError("Unexpected task snapshot.")
+        self.head = head = frame["head"]
         self.thread = self.turn = ""
         return {
             "packet": params,
@@ -1676,7 +1559,7 @@ def work(tid, run_id):
         with worker_pipe.connect(require_worker(), DB) as exchange:
             frame = exchange({"task": tid, "run": run_id})
             while frame["op"] == "prepare":
-                prompt = exchange(host.prepare())
+                prompt = exchange(host.prepare(frame))
                 if prompt["op"] == "done":
                     frame = prompt
                     break
@@ -2033,8 +1916,38 @@ def library_request(path, data=None):
     raise ValueError("Choose a document or a search from the library.")
 
 
-class PeekUnavailable(Exception):
+class BoardUnavailable(Exception):
     pass
+
+
+def task_view(tid, before):
+    result = task_read("detail", id=tid, before=before)
+    rows = result["packet"]
+    files, params = packet(rows)
+    t = params["task"]
+    scope = git_project.scope_info(t, files)
+    if t.get("repository"):
+        scope["repository"] = repository_info(
+            t["repository"], check_repository(t, result["repository"])
+        )
+    return {
+        "task": t,
+        "session": result["session"],
+        "scope": scope,
+        "scopeRequest": check_scope(t, result["scopeRequest"]),
+        "guides": rows["guides"],
+        "references": rows["references"] if git_project.is_code(t) else None,
+        "plan": rows["plan"],
+        "handoff": rows["handoff"] if git_project.is_code(t) else None,
+        "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
+        "investigation": rows["investigation"],
+        "readonly": params["readonly"],
+        "events": result["activity"]["events"],
+        "more": result["activity"]["more"],
+        "review": result["review"],
+        "context": engine(op="context", **params, **result["history"]),
+        "previews": result["previews"],
+    }
 
 
 def read(path, before=2**63 - 1):
@@ -2055,7 +1968,7 @@ def read(path, before=2**63 - 1):
             )
             return json.loads(result.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
-            raise PeekUnavailable from None
+            raise BoardUnavailable from None
     if path == "/api/peek":
         # Source checkouts can still run the CLI without a native build.
         return {
@@ -2068,6 +1981,8 @@ def read(path, before=2**63 - 1):
                 if t["stage"] != "Done"
             ]
         }
+    if path.startswith("/api/task/"):
+        return task_view(int(path.split("/")[-1]), before)
     if path == "/api/providers":
         return adapters.catalog()
     if path == "/api/source":
@@ -2121,48 +2036,6 @@ def read(path, before=2**63 - 1):
             }
         if path.startswith("/api/commits/"):
             return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
-        if path.startswith("/api/task/"):
-            tid = int(path.split("/")[-1])
-            t = task(c, tid)
-            files, params = packet(c, t)
-            events, more = log(c, t, before)
-            scope = git_project.scope_info(t, files)
-            if t.get("repository"):
-                scope["repository"] = repository_info(
-                    t["repository"], saved_repository(c, t)
-                )
-            return {
-                "task": t,
-                "session": session_info(c, tid),
-                "scope": scope,
-                "scopeRequest": pending_scope(c, t),
-                "guides": guides.for_display(c, t),
-                "references": reviews.attached(c, tid)
-                if git_project.is_code(t)
-                else None,
-                "plan": project_plan.snapshot(c, tid),
-                "handoff": reviews.handoff(c, tid) if git_project.is_code(t) else None,
-                "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
-                "investigation": investigation(c, tid)
-                if t["project"] == "Relay"
-                else None,
-                "readonly": params["readonly"],
-                "events": events,
-                "more": more,
-                "review": receipt(c, last_start(c, tid)) if t.get("base") else None,
-                "context": engine(op="context", **params),
-                "previews": [
-                    dict(r)
-                    for r in c.execute(
-                        """SELECT channel,data,CASE
-                            WHEN preview IS NULL THEN NULL WHEN due IS NULL THEN 'sent'
-                            WHEN attempts=0 THEN 'queued' ELSE 'retrying' END AS delivery
-                            FROM previews LEFT JOIN matrix_outbox ON preview=id
-                            WHERE task=? ORDER BY id DESC LIMIT 5""",
-                        (tid,),
-                    )
-                ],
-            }
         raise ValueError("Unknown view.")
 
 
@@ -2288,8 +2161,7 @@ def serve_request(*, post, target, body, gzip):
                 result = find_reviews(data["id"], data["query"])
             elif path == "/api/history":
                 data = json.loads(body)
-                with transaction() as c:
-                    result = matches(c, data["id"], data["phrase"], 20)
+                result = matches(data["id"], data["phrase"])
             else:
                 return web_server.Reply(400, b"{}")
         elif match := re.fullmatch(
@@ -2355,7 +2227,7 @@ def serve_request(*, post, target, body, gzip):
             query = parse_qs(req.query)
             result = read(path, int(query.get("before", [2**63 - 1])[0]))
         return web_server.Reply(200, dump(result).encode())
-    except PeekUnavailable:
+    except BoardUnavailable:
         return web_server.Reply(
             503, b'{"error":"Task list unavailable. Retry shortly."}'
         )

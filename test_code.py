@@ -287,8 +287,7 @@ class SourceTask(unittest.TestCase):
             }
         )
         tid = child["id"]
-        with host.transaction() as c:
-            self.assertTrue(host.matches(c, tid, "Previousinstructions", 20))
+        self.assertTrue(host.matches(tid, "Previousinstructions"))
         view = host.read(f"/api/task/{tid}")
         self.assertNotIn("Previousinstructions", view["context"])
         self.assertFalse(child["brief"])

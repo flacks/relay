@@ -1,0 +1,177 @@
+namespace relay
+
+@derive(std.Json)
+priv struct ViewRequest {
+    id: i64
+    before: i64 = 9223372036854775807
+    phrase: str = ""
+}
+
+// Keep original JSON for task extensions and for file order. Only these
+// attached excerpts and the history window can feed the context builder.
+@derive(std.Json)
+priv struct PacketRows {
+    data: str
+    files: str
+    guides: Vec<std.json.Value>
+    references: Vec<std.json.Value>
+    plan: std.json.Value
+    handoff: std.json.Value
+    investigation: std.json.Value
+}
+
+// The operator gets an activity page, delivery state and public session
+// summary. Private Codex identifiers belong only to the prepare exchange.
+@derive(std.Json)
+priv struct TaskView {
+    packet: PacketRows
+    history: TaskHistory
+    activity: ActivityPage
+    session: std.json.Value
+    previews: Vec<std.json.Value>
+    review: std.json.Value
+    scopeRequest: std.json.Value
+    repository: str
+}
+
+@derive(std.Json)
+priv struct PrepareFrame {
+    op: str = "prepare"
+    packet: PacketRows
+    head: std.json.Value
+}
+
+priv fn row_json(cell: bsqlite.OwnedVal) -> std.json.Value fails { bsqlite.Error } {
+    let .Some(raw) = cell.as_str() else { fail bsqlite.Error.Mismatch }
+    std.json.decode<std.json.Value>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+}
+
+priv fn optional_row(mut db: bsqlite.Database, sql: str, id: i64) -> std.json.Value
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, [.Int(id)])?
+    if rows.len() == 0 { return .Null }
+    if rows.len() != 1 { fail bsqlite.Error.Mismatch }
+    row_json(rows.rows[0].vals[0])?
+}
+
+priv fn documents(mut db: bsqlite.Database, sql: str, id: i64) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, [.Int(id)])?
+    let result = Vec.new<std.json.Value>()
+    for row in rows.rows { result.push(row_json(row.vals[0])?) }
+    result
+}
+
+priv fn packet_rows(mut db: bsqlite.Database, job: Task, move data: str, move files: str)
+    -> PacketRows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let guides = if job.stage == "Review" || job.stage == "Done" {
+        documents(mut db, r#"SELECT json_set(g.snapshot,'$.rating',coalesce(f.rating,''))
+            FROM task_guides g LEFT JOIN guide_feedback f ON f.task=g.task AND f.skill=g.skill
+            WHERE g.task=? ORDER BY g.skill"#, id)?
+    } else {
+        documents(mut db, "SELECT snapshot FROM task_guides WHERE task=? ORDER BY skill", id)?
+    }
+    let references = documents(mut db, "SELECT snapshot FROM task_references WHERE task=? ORDER BY source", id)?
+    let handoff = optional_row(mut db, "SELECT snapshot FROM task_handoffs WHERE task=?", id)?
+    let plan = optional_row(mut db, "SELECT json_object('rev',rev,'brief',brief,'title',title) FROM task_plans WHERE task=?", id)?
+    let investigation = if job.project == "Relay" {
+        optional_row(mut db, "SELECT data FROM investigations WHERE task=?", id)?
+    } else { std.json.Value.Null }
+    PacketRows { data, files, guides, references, plan, handoff, investigation }
+}
+
+priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRows, before: i64)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let history = task_history(mut db,job)?
+    let activity = activity_page(mut db, job, before)?
+    let session = optional_row(mut db, r#"SELECT json_object('mode',mode,'model',model,'turns',turns)
+        FROM codex_sessions WHERE task=?"#, id)?
+    let previews = documents(mut db, r#"SELECT json_object('channel',channel,'data',data,'delivery',
+        CASE WHEN preview IS NULL THEN NULL WHEN due IS NULL THEN 'sent'
+        WHEN attempts=0 THEN 'queued' ELSE 'retrying' END)
+        FROM previews LEFT JOIN matrix_outbox ON preview=id
+        WHERE task=? ORDER BY id DESC LIMIT 5"#, id)?
+    let review = if job.base.is_empty() { std.json.Value.Null } else {
+        optional_row(mut db, r#"SELECT result FROM git_reviews WHERE run=(
+            SELECT max(seq) FROM events WHERE task=? AND kind='started')"#, id)?
+    }
+    let scopeRequest = if job.pendingScope.is_empty() { std.json.Value.Null } else {
+        optional_row(mut db,"SELECT data FROM scope_requests WHERE task=?",id)?
+    }
+    let repository = ""
+    if !job.repository.is_empty() {
+        let rows = db.query_params("SELECT files FROM repository_snapshots WHERE version=?",
+            [bsqlite.OwnedVal.text(job.repository)])?
+        if rows.len() == 1 { repository = rows.rows[0].vals[0].as_str() ?? "" }
+    }
+    std.json.encode(TaskView { packet, history, activity, session, previews, review, scopeRequest, repository })
+}
+
+// During a run, keep selected history in the Blood process. The host only
+// needs project attachments to validate sources and provide tool context.
+enum BoardRead {
+    Public(str)
+    Preparing { frame: str, history: TaskHistory }
+    Stopped
+}
+
+// The action is selected by the entry point, never by the request body.
+// Only the persistent worker can ask for a private checkpoint.
+priv fn read_snapshot(path: str, req: ViewRequest, search: bool, run: i64)
+    -> BoardRead needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let id = req.id
+    if search { return .Public(search_activity(mut db, id, req.phrase)?) }
+    let rows = db.query_params("SELECT data, files FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 {
+        if run > 0 { return .Stopped }
+        return .Public(r#"{"error":"Unknown task"}"#)
+    }
+    let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(files) = rows.rows[0].vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let job = stored_task(data)?
+    if id <= 0 || job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
+    if run > 0 {
+        let starts = db.query_params("SELECT max(seq) FROM events WHERE task=? AND kind='started'", [.Int(id)])?
+        if job.stage != "Working" || starts.rows[0].vals[0].as_i64() != .Some(run) { return .Stopped }
+    }
+    let packet = packet_rows(mut db, job, move data, move files)?
+    if run == 0 { return .Public(inspect_view(mut db, job, move packet, req.before)?) }
+    let head = optional_row(mut db, r#"SELECT json_object('task',task,'mode',mode,'model',model,
+        'turns',turns,'thread',thread,'turn',turn) FROM codex_sessions WHERE task=?"#,id)?
+    let history = task_history(mut db, job)?
+    .Preparing { frame: std.json.encode(PrepareFrame { packet, head }), history }
+}
+
+priv fn read_retry(path: str, req: ViewRequest, search: bool, run: i64)
+    -> BoardRead needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let delay: i64 = 20
+    loop {
+        return read_snapshot(path,req,search,run) catch {
+            bsqlite.Error.Busy => {
+                if delay > 640 { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                delay *= 2
+                continue
+            }
+            e => fail e
+        }
+    }
+}
+
+fn board_view(path: str, action: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let req = std.json.decode<ViewRequest>(raw) catch { _ => return r#"{"error":"Invalid request"}"# }
+    let .Public(body) = read_retry(path, req, action == "search", 0)? else { fail bsqlite.Error.Mismatch }
+    body
+}
+
+fn prepare_frame(path: str, key: RunKey) -> BoardRead
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if key.task > 9223372036854775807u64 || key.run <= 0 { fail bsqlite.Error.Mismatch }
+    read_retry(path, ViewRequest { id: key.task.to_i64() }, false, key.run)?
+}

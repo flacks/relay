@@ -7,7 +7,6 @@ struct RunKey { task: u64, run: i64 }
 
 @derive(std.Json)
 struct Preparation {
-    stopped: bool = false
     packet: Input = Input {}
     head: Checkpoint = Checkpoint {}
 }
@@ -108,9 +107,12 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { b
     let next: u64 = 0
     let rev: u64 = 0
     loop {
-        send_frame(r#"{"op":"prepare"}"#)?
+        let .Preparing { frame: pending, history } = prepare_frame(path,key)? else { break }
+        send_frame(pending)?
         let prep = std.json.decode<Preparation>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
-        if prep.stopped { break }
+        prep.packet.events = history.events
+        prep.packet.pauseNote = history.pauseNote
+        prep.packet.skills = history.skills
         let job = prep.packet.task
         if job.id != key.task || job.stage != "Working" || job.rev <= rev ||
             job.turn == 0 || job.turn > job.budget || (next != 0 && job.turn != next) ||

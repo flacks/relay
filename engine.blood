@@ -365,7 +365,7 @@ fn worker_turn(job: Task, input: Input) -> Decision {
     d
 }
 
-priv fn selected_scope(scope: str) -> bool {
+fn selected_scope(scope: str) -> bool {
     if !(scope.len() == 22 && scope.starts_with("files-")) &&
         !(scope.len() == 23 && scope.starts_with("ranges-")) { return false }
     let start = scope.len() - 16

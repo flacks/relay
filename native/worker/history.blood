@@ -1,0 +1,120 @@
+namespace relay
+
+@derive(std.Json)
+struct TaskHistory { events: Vec<Event>, pauseNote: str, skills: Vec<str> }
+
+// Match [a-z0-9_-]{4,} after lowercasing. Full lowercase expands dotted
+// capital I to i plus a combining dot, which ends an ASCII word.
+priv fn title_words(title: str) -> Vec<str> {
+    let lower = std.text.lower(title.replace("İ", "i "))
+    lower.push(" ")
+    let words = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 { continue }
+        if i - start >= 4 {
+            let word = lower[start..i].clone()
+            if !words.contains(word) { words.push(word) }
+        }
+        start = i + 1
+    }
+    words
+}
+
+priv fn history_mark(mut db: bsqlite.Database, id: i64, kind: str) -> Option<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT seq FROM events WHERE task=? AND kind=? ORDER BY seq DESC LIMIT 1",
+        [.Int(id), bsqlite.OwnedVal.text(kind)])?
+    if rows.len() == 0 { return .None }
+    rows.rows[0].vals[0].as_i64()
+}
+
+priv enum HistoryWindow { Recent, Run { start: i64, count: i64 }, Guide, Word(str), Scope, Pause }
+
+// All windows share the fork boundary. Search the full stored text, but
+// return at most 3,000 characters per row to the prompt builder.
+priv fn history_rows(mut db: bsqlite.Database, id: i64, first: i64, window: HistoryWindow)
+    -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = r#"SELECT seq,kind,substr(text,1,3000) FROM events
+        WHERE task=? AND seq>=? AND kind NOT IN ('suggestion','skill','reference')"#
+    let params: Vec<bsqlite.OwnedVal> = [.Int(id), .Int(first)]
+    let limit: i64 = 1
+    match window {
+        .Recent => limit = 12,
+        .Run { start, count } => {
+            sql.push(" AND seq>=?")
+            params.push(.Int(start))
+            limit = count
+        },
+        .Guide => sql.push(" AND kind='guide'"),
+        .Word(word) => {
+            sql.push(" AND instr(lower(text),?)>0")
+            params.push(bsqlite.OwnedVal.text(word))
+            limit = 12
+        },
+        .Scope => sql.push(" AND kind IN ('scope-approved','scope-denied')"),
+        .Pause => sql.push(" AND kind='paused'"),
+    }
+    sql.push(" ORDER BY seq DESC LIMIT ?")
+    params.push(.Int(limit))
+    db.query_params(sql, params.view_of())?
+}
+
+fn task_history(mut db: bsqlite.Database, job: Task) -> TaskHistory
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let first: i64 = 0
+    if job.parent > 0 && (job.project == "Relay docs" || pinned_code(job)) {
+        let .Some(seq) = history_mark(mut db, id, "fork")? else { fail bsqlite.Error.Mismatch }
+        first = seq
+    }
+    let windows: Vec<HistoryWindow> = [.Recent, .Guide, .Scope]
+    if job.stage == "Working" && (job.budget == 12 || job.budget == 24) {
+        if history_mark(mut db, id, "started")? is .Some(start) {
+            windows.push(.Run { start, count: 2 * job.budget.to_i64() + 4 })
+        }
+    }
+    for word in title_words(job.title) { windows.push(.Word(word.clone())) }
+    // Collect the pause last so it can be removed from all overlapping windows.
+    if job.paused || (job.stage == "Working" && job.turn == 1 && !job.progress.is_empty()) {
+        windows.push(.Pause)
+    }
+    let pool = std.Map.new<u64, Event>()
+    let pauseNote = ""
+    for window in windows {
+        let rows = history_rows(mut db, id, first, window)?
+        for row in rows.rows {
+            let .Some(seq) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(kind) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+            let .Some(raw) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+            if window is .Pause {
+                pauseNote = raw
+                let _ = pool.remove(seq.to_u64())
+            } else if !pool.contains(seq.to_u64()) {
+                let text = activity_text(job, kind, raw)
+                pool.insert(seq.to_u64(), Event { seq: seq.to_u64(), kind, text })
+            }
+        }
+    }
+    let order = pool.keys()
+    order.sort()
+    let events = Vec.new<Event>()
+    for seq in order {
+        let .Some(event) = pool.remove(seq) else { fail bsqlite.Error.Mismatch }
+        events.push(event)
+    }
+    let skills = Vec.new<str>()
+    let lessons = db.query_params("SELECT text FROM lessons WHERE project=? AND state='Enabled' ORDER BY id DESC LIMIT 3",
+        [bsqlite.OwnedVal.text(job.project)])?
+    for row in lessons.rows {
+        let .Some(text) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        skills.push(text)
+    }
+    TaskHistory { events, pauseNote, skills }
+}
+
+test "title terms match distinct lowercase ASCII runs" {
+    let words = title_words("Café ID_2 42-DAY 42-day øversion/☀ Keep abcİmore")
+    assert words == ["id_2", "42-day", "version", "keep", "abci", "more"]
+}

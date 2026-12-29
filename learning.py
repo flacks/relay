@@ -99,19 +99,6 @@ def suggestion(c, tid, project, text, key, reuse):
     return rule
 
 
-def direction(c, task, decision, seq):
-    tid = task["id"]
-    # A newer direction replaces the previous one, even if it is ineligible.
-    c.execute(
-        "DELETE FROM review_corrections WHERE task=? AND accepted IS NULL", (tid,)
-    )
-    if decision["correction"]:
-        c.execute(
-            "INSERT INTO review_corrections(task,guide,project) VALUES(?,?,?)",
-            (tid, seq, task["project"]),
-        )
-
-
 def accept(c, engine, task, run, seq, compare=False):
     tid, project = task["id"], task["project"]
     c.execute(

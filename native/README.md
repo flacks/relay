@@ -47,6 +47,26 @@ to 640 ms (1.24 seconds total).
 Discard stdout on any failure. Preserve the last complete board until a
 subsequent request succeeds.
 
+## Task details and actions
+
+`relay-worker PATH detail` reads a task and its attachments, one activity
+page, the worker context window, notification previews and review state
+in one read transaction. Browser responses show the model, mode and turn
+count for a saved session. The private worker exchange also carries the
+thread and turn identifiers needed to continue it.
+
+Paging uses the oldest displayed event number as an exclusive cutoff.
+`relay-worker PATH search` finds the 20 latest matching events across
+the operator's task history. A worker on a pinned fork only sees events
+from its own fork boundary onward. During a run, the selected history
+stays inside the worker until it builds the model request.
+
+`relay-worker PATH action` handles notes, checkpoints, pinning, assignment,
+guidance, revision requests and stopping. Each action checks the revision
+under the write lock and saves the resulting task, event and related
+changes together. A stale request leaves the database unchanged. If the
+response is lost, reopen the task before deciding whether to retry.
+
 ## Worker transactions
 
 The host sends private requests to `relay-worker PATH` over standard input.
@@ -96,12 +116,12 @@ checks, review decisions and notification delivery.
 ## Build and verify
 
 Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
-source tree. Both tests use disposable databases.
+source tree. Tests use disposable databases.
 
 ```sh
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions
 ```
 
 The build checks the Blood package and runs its projection test. The separate

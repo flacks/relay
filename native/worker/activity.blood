@@ -1,0 +1,99 @@
+namespace relay
+
+@derive(std.Json)
+struct ActivityEvent {
+    seq: i64
+    task: i64
+    kind: str
+    text: str
+    at: i64
+    @std.Json(omit_empty: true)
+    skill: Option<i64> = .None
+}
+
+@derive(std.Json)
+struct ActivityPage { events: Vec<ActivityEvent>, more: bool }
+
+// Correct the first legacy label for display. Search still sees the original log.
+fn activity_text(job: Task, kind: str, text: str) -> str {
+    if kind != "testing" || !selected_scope(job.scope) { return text.clone() }
+    let old = "Building and running isolated checks against "
+    let start = text.find(old) catch { NotFound {} => return text.clone() }
+    "${text[0..start]}Running static file checks against ${text[start+old.len()..text.len()]}"
+}
+
+fn activity_page(mut db: bsqlite.Database, job: Task, before: i64) -> ActivityPage
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let rows = db.query_params(
+        "SELECT seq,kind,text,at FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT 61",
+        [.Int(id), .Int(before)])?
+    let count = std.num.min(rows.len(), 60)
+    let events = Vec.new<ActivityEvent>()
+    let suggestions = false
+    for i in 0..count {
+        let row = rows.rows[count-1-i].vals
+        let .Some(seq) = row[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(kind) = row[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(raw) = row[2].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(at) = row[3].as_i64() else { fail bsqlite.Error.Mismatch }
+        if kind == "suggestion" { suggestions = true }
+        let text = activity_text(job, kind, raw)
+        events.push(ActivityEvent { seq, task: id, kind, text, at })
+    }
+    if suggestions {
+        let links = db.query_params(r#"SELECT s.suggestion,k.lesson FROM lesson_sources s
+            JOIN lesson_keys k ON k.id=s.rule AND k.current=1 WHERE s.task=?"#, [.Int(id)])?
+        if links.len() > 0 {
+            let link = links.rows[0].vals
+            for i in 0..count {
+                if link[0].as_i64() == .Some(events[i].seq) { events[i].skill = link[1].as_i64() }
+            }
+        }
+    }
+    ActivityPage { events, more: rows.len() > count }
+}
+
+@derive(std.Json)
+priv struct ActivityHit { seq: i64, kind: str, text: str, at: i64, idx: i64 }
+
+@derive(std.Json)
+priv struct ActivitySearch { items: Vec<ActivityHit> }
+
+// Operator search spans forks and returns whole events with a one-based
+// character offset. Model recall has its own narrower boundary and excerpts.
+fn search_activity(mut db: bsqlite.Database, id: i64, phrase: str) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let query = guide_trim(phrase)
+    let length = query.char_count()
+    if length < 2 || length > 100 { return r#"{"error":"Use 2–100 characters."}"# }
+    let rows = db.query_params(r#"SELECT seq,kind,text,at,instr(lower(text),lower(?1))
+        FROM events WHERE task=?2 AND kind NOT IN ('recall','skill','suggestion','reference')
+        AND instr(lower(text),lower(?1))>0 ORDER BY seq DESC LIMIT 20"#,
+        [bsqlite.OwnedVal.text(query), .Int(id)])?
+    let items = Vec.new<ActivityHit>()
+    for row in rows.rows {
+        let .Some(seq) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(kind) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(text) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(at) = row.vals[3].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(idx) = row.vals[4].as_i64() else { fail bsqlite.Error.Mismatch }
+        items.push(ActivityHit { seq, kind, text, at, idx })
+    }
+    std.json.encode(ActivitySearch { items })
+}
+
+test "activity updates only the first legacy testing label in a selected file scope" {
+    let job = Task { scope: "ranges-0123456789abcdef" }
+    let old = "Building and running isolated checks against abc"
+    assert activity_text(job, "testing", "Δ $old / $old") == "Δ Running static file checks against abc / $old"
+    assert activity_text(job, "note", old) == old
+    assert activity_text(Task { scope: "context" }, "testing", old) == old
+}
+
+test "activity omits absent skill links" {
+    let event = ActivityEvent { seq: 3, task: 2, kind: "suggestion", text: "review", at: 9 }
+    assert !std.json.encode(event).contains("skill")
+    event.skill = .Some(27)
+    assert std.json.encode(event).contains(r#""skill":27"#)
+}

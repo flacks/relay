@@ -225,8 +225,14 @@ class WorkerStore(unittest.TestCase):
         self.assertEqual(self.snapshot(), (before[0], before[1], None))
 
     def test_steering_invalidates_reply(self):
-        with host.transaction(True) as c:
-            host.apply(c, host.task(c, 1), "guide", text="Review layout first")
+        host.change(
+            {
+                "op": "guide",
+                "id": 1,
+                "rev": self.request["task"]["rev"],
+                "text": "Review layout first",
+            }
+        )
         before = self.snapshot()
         self.submit("stale")
         self.assertEqual(self.snapshot(), before)
@@ -350,7 +356,7 @@ class WorkerStore(unittest.TestCase):
             for kind in ("reference", "recall", "suggestion", "skill"):
                 host.event(c, 1, kind, phrase + " private")
             host.event(c, 2, "note", phrase + " another task")
-            matches = host.matches(c, 1, phrase, 4)
+        matches = host.matches(1, phrase)[:4]
         expected = "\n".join(
             f"[#{r['seq']} note] {r['text'][r['idx'] - 100 : r['idx'] + 110]}"
             for r in matches

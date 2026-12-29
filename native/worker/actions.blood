@@ -1,0 +1,90 @@
+namespace relay
+
+// The host validates model availability. Task data, effects and session
+// state always come from the locked database and the task engine.
+@derive(std.Json)
+priv struct BoardAction {
+    op: str
+    id: i64
+    rev: i64
+    text: str = ""
+    worker: str = ""
+    model: str = ""
+    effort: str = ""
+    speed: str = "standard"
+}
+
+@derive(std.Json)
+priv struct BoardResult {
+    error: str = ""
+    task: Task = Task {}
+}
+
+priv fn action_error(message: str) -> str {
+    std.json.encode(BoardResult { error: message.clone() })
+}
+
+priv fn save_direction(mut db: bsqlite.Database, id: i64, d: Decision, revising: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let guide = db.last_insert_rowid()
+    if revising {
+        let _ = db.exec_params("DELETE FROM guide_feedback WHERE task=?", [.Int(id)])?
+    }
+    // Even a retry that cannot become a rule supersedes a pending correction.
+    let _ = db.exec_params("DELETE FROM review_corrections WHERE task=? AND accepted IS NULL", [.Int(id)])?
+    if d.correction {
+        let n = db.exec_params("INSERT INTO review_corrections(task,guide,project) VALUES(?,?,?)",
+            [.Int(id), .Int(guide), bsqlite.OwnedVal.text(d.task.project)])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+    }
+}
+
+fn board_action(path: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let a = std.json.decode<BoardAction>(raw) catch { _ => return action_error("Invalid request") }
+    let kind = match a.op {
+        "note" => "note",
+        "priority" => "priority",
+        "checkpoint" => "checkpoint",
+        "assign" => "assigned",
+        "guide" => "guide",
+        "revise" => "guide",
+        "stop" => "paused",
+        _ => return action_error("Unknown action.")
+    }
+    let id = a.id
+    if id <= 0 { return action_error("Unknown task") }
+    let db = begin_write(path,id.to_u64())?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() != 1 { return action_error("Unknown task") }
+    let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let job = stored_task(data)?
+    if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
+    if a.rev < 0 || job.rev != a.rev.to_u64() {
+        return action_error("Task changed. Refresh and try again.")
+    }
+
+    let d = act(Input { op: a.op.clone(), task: job.clone(), rev: job.rev, text: a.text.clone(),
+        worker: a.worker.clone(), model: a.model.clone(), effort: a.effort.clone(), speed: a.speed.clone() })
+    if !d.error.is_empty() { return action_error(d.error) }
+    if d.kind != kind || d.task.id != job.id || d.task.rev != job.rev + 1 ||
+        !d.alert.is_empty() || !d.launch.is_empty() || !d.effect.is_empty() ||
+        !d.following.is_empty() || d.uncertainTurn != (a.op == "stop") {
+        fail bsqlite.Error.Mismatch
+    }
+    let saved = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(d.task)), .Int(id)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,d.kind,d.text)?
+    if d.kind == "guide" {
+        save_direction(mut db,id,d,a.op == "revise")?
+    } else if a.op == "stop" {
+        // Preserve only the last confirmed turn. A late reply cannot be resumed.
+        let _ = db.exec_params("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", [.Int(id)])?
+        let _ = db.exec_params("DELETE FROM codex_sessions WHERE task=? AND turns=0", [.Int(id)])?
+        let _ = db.exec_params("DELETE FROM matrix_runs WHERE task=?", [.Int(id)])?
+    }
+    let _ = db.exec("COMMIT")?
+    std.json.encode(BoardResult { task: d.task })
+}

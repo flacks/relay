@@ -1,0 +1,74 @@
+namespace web
+
+@derive(std.Json)
+struct Call {
+    post: bool
+    target: str
+    body: str
+    gzip: bool
+}
+
+@derive(std.Json)
+struct Reply {
+    status: u16
+    length: u64
+    mime: str
+    filename: str
+    etag: str
+    zipped: bool
+}
+
+struct Disconnected {}
+
+// Read exact lengths, including for binary WASM and compressed assets.
+// Nothing can bleed into the next request on this pipe.
+fn receive(size: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Disconnected } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < size {
+        let n = std.sys.Stdio.read_in_max(mut buf, size - buf.len()) catch { _ => fail Disconnected {} }
+        if n == 0 { fail Disconnected {} }
+    }
+    buf
+}
+
+fn protect(move res: http.Response, mime: str, asset: bool, wasm: bool) -> http.Response {
+    let cache = if asset { "private, no-cache" } else { "no-store" }
+    let policy = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    let csp = if wasm { "${policy}; script-src 'self' 'wasm-unsafe-eval'" } else { policy.clone() }
+    let content = if mime == "application/wasm" { mime.clone() } else { "${mime}; charset=utf-8" }
+    res.with_content_type(content)
+        .with_header("Cache-Control", cache)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", csp)
+}
+
+fn reject(status: u16) -> http.Response {
+    protect(http.Response.text(status, "{}"), "application/json", false, false)
+}
+
+fn exchange(call: Call, req: http.Request) -> http.Response needs { std.sys.Stdio } fails { Disconnected } {
+    std.sys.Stdio.write_out("${std.json.encode(call)}\n") catch { _ => fail Disconnected {} }
+    let prefix = receive(8)?.into_str() catch { _ => fail Disconnected {} }
+    let size = std.num.parse_u64(prefix) ?? 0
+    if size == 0 || size > 4096 { fail Disconnected {} }
+    let raw = receive(size)?.into_str() catch { _ => fail Disconnected {} }
+    let info = std.json.decode<Reply>(raw) catch { _ => fail Disconnected {} }
+    if info.length > 67108864 { fail Disconnected {} }
+    let body = receive(info.length)?
+    let asset = !info.etag.is_empty() && !call.post && !call.target.starts_with("/api/")
+    let matched = asset && req.header("If-None-Match") == .Some(info.etag.clone())
+    let res = if matched {
+        http.Response.empty(304u16)
+    } else {
+        http.Response.bytes(info.status, body.into_vec())
+    }
+    if asset {
+        res = res.with_header("ETag", info.etag).with_header("Vary", "Accept-Encoding")
+        if info.zipped { res = res.with_header("Content-Encoding", "gzip") }
+    }
+    if !info.filename.is_empty() {
+        res = res.with_header("Content-Disposition", "attachment; filename=\"${info.filename}\"")
+    }
+    let wasm = asset && info.mime == "text/html" && call.target.starts_with("/peek/")
+    protect(move res, info.mime, asset, wasm)
+}

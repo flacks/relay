@@ -12,7 +12,6 @@ import sys
 import threading
 from contextlib import contextmanager, suppress
 from functools import lru_cache
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import batched
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -28,6 +27,7 @@ import project_plan
 import related
 import reviews
 import source_ask
+import web_server
 import worker_pipe
 from adapters import (
     PROJECTS,
@@ -61,6 +61,7 @@ EDIT_ROUTES = {
     "/api/library/" + action for action in ("history", "version", "preview", "commit")
 }
 PROJECT_BUNDLES = {}
+STARTING = threading.Event()
 ALERTS = threading.Event()
 MATRIX_LOCK = threading.Lock()
 WORKER_LOCK = threading.Lock()
@@ -2039,21 +2040,23 @@ class PeekUnavailable(Exception):
 def read(path, before=2**63 - 1):
     if path == "/api/library":
         return library_request(path)
+    if path in ("/api/peek", "/api/board") and PEEK_READER is not None:
+        # Never fall back to a different snapshot after a native read fails.
+        command = [PEEK_READER, DB.absolute()]
+        if path == "/api/board":
+            command.append("board")
+        try:
+            result = subprocess.run(
+                command,
+                env={"LANG": "C.UTF-8"},
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            return json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise PeekUnavailable from None
     if path == "/api/peek":
-        if PEEK_READER is not None:
-            # An installed native reader owns this projection. Propagate a
-            # failed read so the client retains its last successful snapshot.
-            try:
-                result = subprocess.run(
-                    [PEEK_READER, DB.absolute()],
-                    env={"LANG": "C.UTF-8"},
-                    capture_output=True,
-                    check=True,
-                    timeout=5,
-                )
-                return json.loads(result.stdout)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                raise PeekUnavailable from None
         # Source checkouts can still run the CLI without a native build.
         return {
             "tasks": [
@@ -2187,285 +2190,197 @@ def static_asset(data):
     )
 
 
-class Browser(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+def asset(path, mime, gzip):
+    body = path.read_bytes()
+    digest, compressed = static_asset(body)
+    zipped = gzip and len(compressed) < len(body)
+    return web_server.Reply(
+        200,
+        compressed if zipped else body,
+        mime,
+        etag=f'"{digest}{"-gz" if zipped else ""}"',
+        zipped=zipped,
+    )
 
-    def asset(self, path, mime):
-        body = path.read_bytes()
-        digest, compressed = static_asset(body)
-        # Conservatively serve plain bytes for unrecognized preferences.
-        encodings = self.headers.get("Accept-Encoding", "").lower().split(",")
-        zipped = len(compressed) < len(body) and any(
-            coding.strip() == "gzip" for coding in encodings
-        )
-        tag = f'"{digest}{"-gz" if zipped else ""}"'
-        match = self.headers.get("If-None-Match") == tag
-        return self.send(
-            304 if match else 200,
-            compressed if zipped else body,
-            mime,
-            etag=tag,
-            zipped=zipped,
-        )
 
-    def send(
-        self,
-        code,
-        body,
-        mime="application/json",
-        filename=None,
-        *,
-        etag=None,
-        zipped=False,
-    ):
-        self.send_response(code)
-        if etag:
-            self.send_header("Cache-Control", "private, no-cache")
-            self.send_header("ETag", etag)
-            self.send_header("Vary", "Accept-Encoding")
-            if zipped:
-                self.send_header("Content-Encoding", "gzip")
-        else:
-            self.send_header("Cache-Control", "no-store")
-        self.send_header(
-            "Content-Type",
-            mime if mime == "application/wasm" else mime + "; charset=utf-8",
-        )
-        if filename:
-            self.send_header(
-                "Content-Disposition", f'attachment; filename="{filename}"'
-            )
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-            + (
-                "; script-src 'self' 'wasm-unsafe-eval'"
-                if mime == "text/html" and self.path.startswith("/peek/")
-                else ""
-            ),
-        )
-        # A refresh may cancel the prior poll while we prepare its response.
-        with suppress(BrokenPipeError, ConnectionResetError):
-            self.end_headers()
-            if code != 304:
-                self.wfile.write(body)
+def cli_request(data):
+    if not isinstance(data, list) or not data:
+        raise ValueError("Choose a CLI command.")
+    op = data[0]
+    if op == "library":
+        return library_request("/api/cli", data)
+    if op == "guides" and len(data) in (3, 4):
+        return find_guides(int(data[1]), int(data[2]), *data[3:])
+    if op == "reviews" and len(data) in (2, 3):
+        return find_reviews(int(data[1]), data[2] if len(data) == 3 else "")
+    if op == "handoff" and len(data) == 2:
+        return handoff(project=data[1])
+    if op == "preview-handoff" and len(data) == 2:
+        return handoff(tid=int(data[1]))
+    if op == "plan" and len(data) == 2:
+        if not any(r["project"] == data[1] for r in registered_projects()):
+            raise ValueError("Choose a registered code project.")
+        with transaction() as c:
+            return project_plan.read(c, data[1])
+    if op == "milestone" and len(data) in (2, 3):
+        return milestone(data[1], int(data[2]) if len(data) == 3 else None)
+    if op == "skills" and len(data) in (1, 2):
+        with transaction() as c:
+            return learning.skills(c, data[1] if len(data) == 2 else None)
+    if data == ["related"]:
+        with transaction() as c:
+            return related.read(c)
+    if data == ["feedback"]:
+        with transaction() as c:
+            return guides.recent(c)
+    if data == ["projects"]:
+        return registered_projects()
+    if data == ["scopes"]:
+        return available_scopes()
+    if op in ("files", "read", "search", "history"):
+        output = inspect_task(data)
+        return "".join(ch for ch in output if ch.isprintable() or ch in "\n\t")
+    return change(cli(data))
 
-    def handle_api(self, post):
-        try:
-            authority = f"127.0.0.1:{self.server.server_port}"
-            origin = "http://" + authority
-            if (
-                self.headers.get("Host") != authority
-                or self.headers.get("Origin", origin) != origin
+
+def serve(port=8492):
+    return web_server.serve(native("relay-web"), port, serve_request)
+
+
+def serve_request(*, post, target, body, gzip):
+    if STARTING.is_set():
+        return web_server.Reply(503, b'{"error":"Relay is starting. Retry shortly."}')
+    try:
+        req = urlsplit(target)
+        path = req.path
+        if post:
+            # Dispatch only the literal route that the listener checked.
+            if target.partition("?")[0] != path:
+                return web_server.Reply(400, b"{}")
+            if path in MATRIX_ROUTES:
+                if target != path:
+                    return web_server.Reply(403, b"{}")
+                # Preserve the original JSON for the sender's strict parser.
+                result = matrix_request(path, body.encode())
+            elif path == "/api/action":
+                result = change(json.loads(body))
+            elif path == "/api/cli":
+                result = cli_request(json.loads(body))
+            elif path in EDIT_ROUTES or path in (
+                "/api/library/lesson",
+                "/api/library/search",
+                "/api/library/read",
             ):
-                return self.send(403, b"{}")
-            path = urlsplit(self.path).path
-            if post:
-                size = int(self.headers.get("Content-Length", "0"))
-                if (
-                    (
-                        path not in EDIT_ROUTES
-                        and path not in MATRIX_ROUTES
-                        and path
-                        not in (
-                            "/api/action",
-                            "/api/cli",
-                            "/api/history",
-                            "/api/library/lesson",
-                            "/api/lesson-guides",
-                            "/api/library/search",
-                            "/api/library/read",
-                            "/api/reviews",
-                            "/api/guides",
-                            "/api/source/ask",
-                        )
-                    )
-                    or self.headers.get("X-Relay") != "1"
-                    or not 0
-                    < size
-                    <= (library.EDIT_LIMIT if path in EDIT_ROUTES else 16384)
-                    or self.headers.get_content_type() != "application/json"
-                ):
-                    return self.send(400, b"{}")
-                if path in MATRIX_ROUTES:
-                    if self.headers.get_all("Origin") != [origin] or self.path != path:
-                        return self.send(403, b"{}")
-                    result = matrix_request(path, self.rfile.read(size))
-                    return self.send(200, dump(result).encode())
-                data = json.loads(self.rfile.read(size))
-                if path.startswith("/api/library/") or (
-                    path == "/api/cli"
-                    and isinstance(data, list)
-                    and data[:1] == ["library"]
-                ):
-                    result = library_request(path, data)
-                elif path == "/api/source/ask":
-                    result = ask_source(data)
-                elif path == "/api/lesson-guides":
-                    result = lesson_guides(data)
-                elif path == "/api/guides":
-                    if not isinstance(data, dict) or set(data) != {
-                        "id",
-                        "rev",
-                        "query",
-                    }:
-                        raise ValueError("Choose a task and search its skills.")
-                    result = find_guides(data["id"], data["rev"], data["query"])
-                elif path == "/api/cli" and len(data) in (3, 4) and data[0] == "guides":
-                    result = find_guides(int(data[1]), int(data[2]), *data[3:])
-                elif path == "/api/reviews":
-                    if set(data) != {"id", "query"}:
-                        raise ValueError("Choose a task to search its project.")
-                    result = find_reviews(data["id"], data["query"])
-                elif (
-                    path == "/api/cli" and len(data) in (2, 3) and data[0] == "reviews"
-                ):
-                    result = find_reviews(
-                        int(data[1]), data[2] if len(data) == 3 else ""
-                    )
-                elif path == "/api/history":
-                    with transaction() as c:
-                        result = matches(c, data["id"], data["phrase"], 20)
-                elif path == "/api/cli" and len(data) == 2 and data[0] == "handoff":
-                    result = handoff(project=data[1])
-                elif (
-                    path == "/api/cli"
-                    and len(data) == 2
-                    and data[0] == "preview-handoff"
-                ):
-                    result = handoff(tid=int(data[1]))
-                elif path == "/api/cli" and len(data) == 2 and data[0] == "plan":
-                    if not any(r["project"] == data[1] for r in registered_projects()):
-                        raise ValueError("Choose a registered code project.")
-                    with transaction() as c:
-                        result = project_plan.read(c, data[1])
-                elif (
-                    path == "/api/cli"
-                    and data[0] == "milestone"
-                    and len(data) in (2, 3)
-                ):
-                    result = milestone(
-                        data[1], int(data[2]) if len(data) == 3 else None
-                    )
-                elif path == "/api/cli" and len(data) in (1, 2) and data[0] == "skills":
-                    with transaction() as c:
-                        result = learning.skills(c, data[1] if len(data) == 2 else None)
-                elif path == "/api/cli" and data == ["related"]:
-                    with transaction() as c:
-                        result = related.read(c)
-                elif path == "/api/cli" and data == ["feedback"]:
-                    with transaction() as c:
-                        result = guides.recent(c)
-                elif path == "/api/cli" and data == ["projects"]:
-                    result = registered_projects()
-                elif path == "/api/cli" and data == ["scopes"]:
-                    result = available_scopes()
-                elif path == "/api/cli" and data[0] in (
-                    "files",
-                    "read",
-                    "search",
-                    "history",
-                ):
-                    output = inspect_task(data)
-                    result = "".join(
-                        ch for ch in output if ch.isprintable() or ch in "\n\t"
-                    )
-                else:
-                    result = change(cli(data) if path == "/api/cli" else data)
-            elif match := re.fullmatch(
-                r"/api/patch/([1-9][0-9]{0,17})/([a-f0-9]{40})", path
-            ):
-                patch = download(int(match[1]), match[2])
-                return self.send(
-                    200,
-                    patch.encode(),
-                    "text/x-patch",
-                    f"relay-{match[1]}-{match[2][:9]}.patch",
-                )
-            elif path == "/api/handoff":
-                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if set(query) != {"project"} or len(query["project"]) != 1:
-                    raise ValueError("Choose a project.")
-                result = handoff(project=query["project"][0])
-            elif match := re.fullmatch(r"/api/handoff/([1-9][0-9]{0,17})", path):
-                result = handoff(tid=int(match[1]))
-            elif match := re.fullmatch(r"/api/milestone/([1-9][0-9]{0,17})", path):
-                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if set(query) != {"project"} or len(query["project"]) != 1:
-                    raise ValueError("Choose one project.")
-                result = milestone(query["project"][0], int(match[1]))
-            elif (LIBRARY or LIBRARY_EDITOR) and path in (
-                "/library/",
-                "/library.css",
-                "/library.js",
-            ):
-                name, mime = {
-                    "/library/": ("library.html", "text/html"),
-                    "/library.css": ("library.css", "text/css"),
-                    "/library.js": ("library.js", "text/javascript"),
-                }[path]
-                return self.asset(ROOT / "web" / name, mime)
-            elif path.startswith("/peek/"):
-                name = path[6:] or "index.html"
-                if name not in PEEK_ASSETS or not (PEEK / name).is_file():
-                    return self.send(404, b"{}")
-                return self.asset(PEEK / name, PEEK_ASSETS[name])
-            elif path in (
-                "/",
-                "/app.js",
-                "/providers.js",
-                "/theme.js",
-                "/style.css",
-                "/mark.svg",
-            ) or (SOURCE and path in ("/source.html", "/source.js", "/source.css")):
-                name = "index.html" if path == "/" else path[1:]
-                mime = {
-                    "index.html": "text/html",
-                    "source.html": "text/html",
-                    "source.css": "text/css",
-                    "source.js": "text/javascript",
-                    "app.js": "text/javascript",
-                    "providers.js": "text/javascript",
-                    "theme.js": "text/javascript",
-                    "style.css": "text/css",
-                    "mark.svg": "image/svg+xml",
-                }[name]
-                return self.asset(ROOT / "web" / name, mime)
+                result = library_request(path, json.loads(body))
+            elif path == "/api/source/ask":
+                result = ask_source(json.loads(body))
+            elif path == "/api/lesson-guides":
+                result = lesson_guides(json.loads(body))
+            elif path == "/api/guides":
+                data = json.loads(body)
+                if not isinstance(data, dict) or set(data) != {"id", "rev", "query"}:
+                    raise ValueError("Choose a task and search its skills.")
+                result = find_guides(data["id"], data["rev"], data["query"])
+            elif path == "/api/reviews":
+                data = json.loads(body)
+                if not isinstance(data, dict) or set(data) != {"id", "query"}:
+                    raise ValueError("Choose a task to search its project.")
+                result = find_reviews(data["id"], data["query"])
+            elif path == "/api/history":
+                data = json.loads(body)
+                with transaction() as c:
+                    result = matches(c, data["id"], data["phrase"], 20)
             else:
-                query = parse_qs(urlsplit(self.path).query)
-                result = read(path, int(query.get("before", [2**63 - 1])[0]))
-            self.send(200, dump(result).encode())
-        except PeekUnavailable:
-            self.send(503, b'{"error":"Task list unavailable. Retry shortly."}')
-        except (
-            TypeError,
-            KeyError,
-            AttributeError,
-            IndexError,
-            OverflowError,
-            ValueError,
-        ) as err:
-            self.send(
-                409,
-                dump(
-                    {
-                        "error": str(err)[:140]
-                        if isinstance(err, ValueError)
-                        else "Invalid request"
-                    }
-                ).encode(),
+                return web_server.Reply(400, b"{}")
+        elif match := re.fullmatch(
+            r"/api/patch/([1-9][0-9]{0,17})/([a-f0-9]{40})", path
+        ):
+            patch = download(int(match[1]), match[2])
+            return web_server.Reply(
+                200,
+                patch.encode(),
+                "text/x-patch",
+                f"relay-{match[1]}-{match[2][:9]}.patch",
             )
-        except Exception:  # noqa: BLE001 - redact host exceptions at the HTTP boundary
-            self.send(500, b'{"error":"Operation unavailable. Refresh to check."}')
-
-    def do_GET(self):
-        self.handle_api(False)
-
-    def do_POST(self):
-        self.handle_api(True)
+        elif path == "/api/handoff":
+            query = parse_qs(req.query, keep_blank_values=True)
+            if set(query) != {"project"} or len(query["project"]) != 1:
+                raise ValueError("Choose a project.")
+            result = handoff(project=query["project"][0])
+        elif match := re.fullmatch(r"/api/handoff/([1-9][0-9]{0,17})", path):
+            result = handoff(tid=int(match[1]))
+        elif match := re.fullmatch(r"/api/milestone/([1-9][0-9]{0,17})", path):
+            query = parse_qs(req.query, keep_blank_values=True)
+            if set(query) != {"project"} or len(query["project"]) != 1:
+                raise ValueError("Choose one project.")
+            result = milestone(query["project"][0], int(match[1]))
+        elif (LIBRARY or LIBRARY_EDITOR) and path in (
+            "/library/",
+            "/library.css",
+            "/library.js",
+        ):
+            name, mime = {
+                "/library/": ("library.html", "text/html"),
+                "/library.css": ("library.css", "text/css"),
+                "/library.js": ("library.js", "text/javascript"),
+            }[path]
+            return asset(ROOT / "web" / name, mime, gzip)
+        elif path.startswith("/peek/"):
+            name = path[6:] or "index.html"
+            if name not in PEEK_ASSETS or not (PEEK / name).is_file():
+                return web_server.Reply(404, b"{}")
+            return asset(PEEK / name, PEEK_ASSETS[name], gzip)
+        elif path in (
+            "/",
+            "/app.js",
+            "/providers.js",
+            "/theme.js",
+            "/style.css",
+            "/mark.svg",
+        ) or (SOURCE and path in ("/source.html", "/source.js", "/source.css")):
+            name = "index.html" if path == "/" else path[1:]
+            mime = {
+                "index.html": "text/html",
+                "source.html": "text/html",
+                "source.css": "text/css",
+                "source.js": "text/javascript",
+                "app.js": "text/javascript",
+                "providers.js": "text/javascript",
+                "theme.js": "text/javascript",
+                "style.css": "text/css",
+                "mark.svg": "image/svg+xml",
+            }[name]
+            return asset(ROOT / "web" / name, mime, gzip)
+        else:
+            query = parse_qs(req.query)
+            result = read(path, int(query.get("before", [2**63 - 1])[0]))
+        return web_server.Reply(200, dump(result).encode())
+    except PeekUnavailable:
+        return web_server.Reply(
+            503, b'{"error":"Task list unavailable. Retry shortly."}'
+        )
+    except (
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OverflowError,
+        ValueError,
+    ) as err:
+        return web_server.Reply(
+            409,
+            dump(
+                {
+                    "error": str(err)[:140]
+                    if isinstance(err, ValueError)
+                    else "Invalid request"
+                }
+            ).encode(),
+        )
+    except Exception:  # noqa: BLE001 - redact host exceptions at the HTTP boundary
+        return web_server.Reply(
+            500, b'{"error":"Operation unavailable. Refresh to check."}'
+        )
 
 
 if __name__ == "__main__":
@@ -2498,9 +2413,12 @@ if __name__ == "__main__":
             refresh_library()
     elif library_path and Path(library_path).is_file():
         LIBRARY = library.load(Path(library_path))
-    server = ThreadingHTTPServer(("127.0.0.1", 8492), Browser)
-    init(seed=True)
-    if matrix_projects():
-        threading.Thread(target=deliver_alerts, daemon=True).start()
-    related.start(transaction, engine)
-    server.serve_forever()
+    # Bind before recovery so a second host cannot interrupt active workers.
+    STARTING.set()
+    with serve() as server:
+        init(seed=True)
+        if matrix_projects():
+            threading.Thread(target=deliver_alerts, daemon=True).start()
+        related.start(transaction, engine)
+        STARTING.clear()
+        server.wait()

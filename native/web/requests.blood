@@ -1,0 +1,73 @@
+namespace web
+
+// A missing Origin is valid for the local CLI. Duplicate or malformed
+// values must never be mistaken for an absent optional header.
+struct Invalid {}
+
+fn single(req: http.Request, name: str) -> Option<str> fails { Invalid } {
+    let rx = req.rx.view_of()
+    let span = http.header(rx, req.head, name) catch { _ => return .None }
+    let end = span.off + span.len
+    let stop = req.head.headers.off + req.head.headers.len
+    let tail = std.bytes.Span { off: end, len: stop - end }
+    let duplicate = http.header_in(rx, tail, name) ?? std.bytes.Span { off: 0, len: 0 }
+    if duplicate.off != 0 { fail Invalid {} }
+    let value = http.text(rx, span.off.to_u64(), end.to_u64()) catch { _ => fail Invalid {} }
+    .Some(value)
+}
+
+fn accepts_gzip(value: str) -> bool {
+    for coding in std.text.split(value, ",") {
+        if coding.trim().eq_ignore_ascii_case("gzip") { return true }
+    }
+    false
+}
+
+fn json_type(value: str) -> bool {
+    let parts = std.text.split(value, ";")
+    !parts.is_empty() && parts[0].trim().eq_ignore_ascii_case("application/json")
+}
+
+fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.Stdio } {
+    let host = single(req, "Host") catch { _ => return reject(403) }
+    let origin = single(req, "Origin") catch { _ => return reject(403) }
+    if host != .Some(authority.clone()) { return reject(403) }
+    if origin is .Some(s) && s != "http://${authority}" { return reject(403) }
+    let span = req.head.target
+    let target = http.text(req.rx.view_of(), span.off.to_u64(), span.off.to_u64() + span.len.to_u64()) ?? ""
+    if !target.starts_with("/") || target.starts_with("//") || target.contains("#") { return reject(400) }
+    let post = req.method() == .Post
+    if post {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if req.route_id() == http.NO_ROUTE { return reject(400) }
+        if path.starts_with("/api/matrix/") && (origin is .None || target != path) { return reject(403) }
+        let marker = single(req, "X-Relay") catch { _ => return reject(400) }
+        let mime = single(req, "Content-Type") catch { _ => return reject(400) }
+        let limit: u64 = match path {
+            "/api/library/history" | "/api/library/version" | "/api/library/preview" | "/api/library/commit" => EDIT_LIMIT,
+            _ => 16384,
+        }
+        let size = req.head.content_length
+        if marker != .Some("1") || size == 0 || size > limit || req.head.chunked || !json_type(mime ?? "") {
+            return reject(400)
+        }
+    } else if req.method() != .Get || !req.body_bytes().is_empty() {
+        return reject(405)
+    }
+    let body = std.bytes.to_str(req.body_bytes()) catch { _ => return reject(400) }
+    let gzip = !post && accepts_gzip(req.header("Accept-Encoding") ?? "")
+    exchange(Call { post, target, body, gzip }, req) catch {
+        _ => {
+            // A lost response may already have committed a change. Never retry.
+            std.sys.Stdio.write_out("disconnected\n") catch { _ => return reject(503) }
+            return reject(503)
+        }
+    }
+}
+
+test "Accept only explicit gzip and JSON media types" {
+    assert accepts_gzip("br, GZIP")
+    assert !accepts_gzip("br, gzip;q=0")
+    assert json_type("Application/Json; charset=utf-8")
+    assert !json_type("application/jsonp")
+}

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Build separate reader and worker entry points in a disposable workspace.
+# Build the reader, worker and HTTP server in a disposable workspace.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=${BLOOD_SOURCE:?Set BLOOD_SOURCE to the matching Blood source tree}
 out=${1:?Provide the desired path to relay-peek}
 worker=${2:-}
+web=${3:-}
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/pkg/peek"
@@ -21,9 +22,17 @@ if [[ -n "$worker" ]]; then
     done
     cp "$here"/worker/*.blood "$stage/pkg/relay/"
 fi
+if [[ -n "$web" ]]; then
+    cp -R "$src"/pkg/{http,html,schedule,tls} "$stage/pkg/"
+    mkdir "$stage/pkg/web"
+    cp "$here"/web/*.blood "$stage/pkg/web/"
+fi
 chmod -R u+w "$stage"
 members='"std", "pkg/verify", "pkg/bsqlite", "pkg/peek"'
 if [[ -n "$worker" ]]; then members+=', "pkg/relay"'; fi
+if [[ -n "$web" ]]; then
+    members+=', "pkg/html", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/web"'
+fi
 echo "Workspace { members: [$members] }" > "$stage/workspace.blood"
 (
     cd "$stage"
@@ -37,6 +46,12 @@ echo "Workspace { members: [$members] }" > "$stage/workspace.blood"
         blood --db db test relay
         blood --db db build relay.main --release -o relay-worker
     fi
+    if [[ -n "$web" ]]; then
+        blood --db db check web
+        blood --db db test web
+        blood --db db build web.main --release -o relay-web
+    fi
 )
 install -Dm755 "$stage/relay-peek" "$out"
 if [[ -n "$worker" ]]; then install -Dm755 "$stage/relay-worker" "$worker"; fi
+if [[ -n "$web" ]]; then install -Dm755 "$stage/relay-web" "$web"; fi

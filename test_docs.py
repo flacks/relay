@@ -239,24 +239,19 @@ class Documentation(unittest.TestCase):
 
     def test_patch_http(self):
         t = review(add())["task"]
-        server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
+        server = self.enterContext(host.serve(port=0))
         path = (
             f"http://127.0.0.1:{server.server_port}/api/patch/{t['id']}/{t['commit']}"
         )
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with self.assertRaises(urllib.error.HTTPError) as err:
-            client.open(path)
+            client.open(path, timeout=6)
         self.assertEqual(err.exception.code, 409)
         err.exception.close()
         host.change(
             {"op": "accept", "id": t["id"], "rev": t["rev"], "oid": t["commit"]}
         )
-        with client.open(path) as res:
+        with client.open(path, timeout=6) as res:
             self.assertEqual(res.headers.get_content_type(), "text/x-patch")
             self.assertTrue(
                 res.headers["Content-Disposition"].startswith("attachment;")

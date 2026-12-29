@@ -1,0 +1,68 @@
+namespace web
+
+// Two full skill documents plus metadata, matching library.EDIT_LIMIT.
+const EDIT_LIMIT: u64 = 2 * 256 * 1024 + 4096
+
+// The parent binds one loopback listener. Each worker handles a single
+// connection at a time, with private callback pipes and no HTTP upstream.
+layer Board(move authority: str): http.App needs { std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let paths = [
+            "/api/action", "/api/cli", "/api/history", "/api/lesson-guides",
+            "/api/reviews", "/api/guides", "/api/source/ask",
+            "/api/library/lesson", "/api/library/search", "/api/library/read",
+            "/api/library/history", "/api/library/version", "/api/library/preview", "/api/library/commit",
+            "/api/matrix/devices", "/api/matrix/approve"
+        ]
+        for i in 0..paths.len() { b.add(.Post, paths[i], i.to_u32())? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch(req, authority)
+    }
+}
+
+// A child should also release the inherited listener if the parent dies
+// outside a service manager. Between callbacks its input pipe must be idle.
+fn connected() -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch {
+        std.os.Errno { code } => return code == std.os.EINTR
+    }
+    n == 0
+}
+
+fn listen(fd: i32) needs { http.App, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_app()?
+    let config = http.Config {
+        max_body: EDIT_LIMIT, max_requests: 1, idle_ms: 10000,
+        linger_ms: 100, queue_at_cap: true
+    }
+    let sockets = http.SocketTransport { listener: fd }
+    let server = http.Reactor.open(config, fd, 1)?
+    defer server.close_sockets(sockets)
+    let date = http.DateCache.new()
+    std.sys.Stdio.write_out("ready\n")?
+    while connected() {
+        server.wait_capped(std.sys.Clock.now() / 1000000, 1000)?
+        server.dispatch_service_sockets(sockets, router, date.now())?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let fd = std.num.parse_i32(args[0]) ?? -1
+        let port = std.num.parse_u16(args[1]) ?? 0u16
+        if fd < 3 || port == 0 { return 2 }
+        let listener = std.os.from_raw(fd)
+        defer std.sys.Net.close(move listener) catch { _ => () }
+        if (std.sys.Net.local_port(listener) ?? 0u16) != port { return 1 }
+        std.sys.Net.set_nonblocking(listener, true) catch { _ => return 1 }
+        provide { Board("127.0.0.1:${port}") } {
+            listen(fd) catch { _ => return 1 }
+        }
+        0
+    }
+}

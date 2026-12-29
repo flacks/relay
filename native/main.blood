@@ -65,7 +65,8 @@ fn project(rows: bsqlite.RowSet) -> Board fails { std.Malformed, std.json.Bad } 
 
 // Each retry starts a new reader. A rollback-mode writer may hold a
 // reservation through its transaction. Never bypass SQLite file locks.
-fn read_board(path: str) -> Board needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed, std.json.Bad } {
+fn read_board(path: str, full: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.Malformed, std.json.Bad } {
     let delay: i64 = 40
     loop {
         let rows = snapshot(path) catch {
@@ -77,18 +78,20 @@ fn read_board(path: str) -> Board needs { std.sys.Fs, std.sys.Clock } fails { bs
             }
             e => fail e
         }
-        return project(rows)?
+        if full { return std.json.encode(full_board(rows)?) }
+        return std.json.encode(project(rows)?)
     }
 }
 
 fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
-    if args.len() != 1 { return 2 }
-    let board = read_board(args[0]) catch {
+    let full = args.len() == 2 && args[1] == "board"
+    if args.len() != 1 && !full { return 2 }
+    let board = read_board(args[0], full) catch {
         bsqlite.Error.Busy => return 75,
         _ => return 1
     }
-    std.sys.Stdio.write_out(std.json.encode(board)) catch { _ => return 1 }
+    std.sys.Stdio.write_out(board) catch { _ => return 1 }
     0
 }
 

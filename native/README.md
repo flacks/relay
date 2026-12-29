@@ -1,6 +1,24 @@
-# Native SQLite tools
+# Native board and workers
 
-## Read-only Peek
+## Loopback server
+
+`relay-web` is an internal HTTP/1.1 server. Run `python3 host.py` to bind
+one IPv4 loopback socket and start four Blood processes sharing it. Each
+handles one connection at a time. Slow source questions occupy one slot.
+Each request gets a new connection, with a 10-second request deadline.
+
+Blood checks the host, origin, allowed POST paths and body limits. Matrix
+device operations require an exact origin and path. Each server has its
+own pipe pair for validated requests and application replies. The host
+sends an eight-digit decimal header length, JSON metadata and the raw body.
+An interrupted operation is never replayed. Losing a server stops the pool
+so a service manager can restart it.
+
+Only fixed application assets get private caching and optional compression.
+Only Peek's HTML enables WebAssembly. Keep access restricted to the owner,
+including local processes. Origin checks do not authenticate a user.
+
+## Read-only board and Peek
 
 `relay-peek PATH` opens an existing Relay SQLite database through Blood’s
 read-only [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite)
@@ -8,6 +26,10 @@ API. It takes one snapshot of task IDs and metadata, closes the database and
 writes the JSON for `/api/peek` to stdout. Only open tasks appear, pinned first
 and then ordered by ID within each group. Each card contains its ID, priority,
 title, project and stage. Task titles can contain private details.
+
+`relay-peek PATH board` returns all tasks for `/api/board`, including
+completed tasks and private metadata. It preserves unknown fields and
+applies legacy defaults for model settings without modifying stored data.
 
 The caller supplies the database path locally. Keep it out of browser input.
 The reader has no commands for creating a database, running arbitrary SQL or
@@ -19,7 +41,7 @@ to 640 ms (1.24 seconds total).
 | --- | --- |
 | 0 | Complete board, possibly empty |
 | 1 | Database, schema, record or I/O error |
-| 2 | Expected one database path |
+| 2 | Expected a database path and optional board mode |
 | 75 | Database still busy |
 
 Discard stdout on any failure. Preserve the last complete board until a
@@ -77,7 +99,7 @@ Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
 source tree. Both tests use disposable databases.
 
 ```sh
-BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker
+BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
 python3 native/check.py build/relay-peek
 python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions
 ```

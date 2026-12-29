@@ -1,0 +1,7 @@
+Package {
+    name: "web"
+    src: "."
+    entry: "web.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

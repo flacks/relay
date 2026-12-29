@@ -1,0 +1,52 @@
+namespace peek
+
+// The full board returns stored metadata, including fields from other
+// versions. Decoding as Task would discard unknown keys and fill in every
+// optional field. Only the two historical model defaults belong here.
+fn decode_task(id: i64, data: str) -> std.Map<str, std.json.Value> fails { std.Malformed, std.json.Bad } {
+    let task = std.json.decode<std.Map<str, std.json.Value>>(data)?
+    let .Some(key) = task.get_view("id") else { fail std.Malformed { at: 0 } }
+    let .Some(worker) = task.get_view("worker") else { fail std.Malformed { at: 0 } }
+    if id <= 0 || key.as_i64() != .Some(id) || !worker.is_str() { fail std.Malformed { at: 0 } }
+    if worker.as_str() == .Some("openai") {
+        let effort = task.get_cloned("effort") ?? std.json.Value.Null
+        if effort.is_null() || effort.as_str() == .Some("") {
+            task.insert("effort", .Str { value: "medium" })
+        }
+    }
+    if !task.contains("speed") { task.insert("speed", .Str { value: "standard" }) }
+    task
+}
+
+fn full_board(rows: bsqlite.RowSet) -> Vec<std.Map<str, std.json.Value>> fails { std.Malformed, std.json.Bad } {
+    // Rows arrive by ID. Preserve that order within each priority group,
+    // including SQLite's last group for a missing or null priority.
+    let pinned = Vec.new<std.Map<str, std.json.Value>>()
+    let rest = Vec.new<std.Map<str, std.json.Value>>()
+    let unset = Vec.new<std.Map<str, std.json.Value>>()
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_i64() else { fail std.Malformed { at: 0 } }
+        let .Some(data) = row.vals[1].as_str() else { fail std.Malformed { at: 0 } }
+        let task = decode_task(id, data)?
+        let priority = task.get_cloned("priority") ?? std.json.Value.Null
+        match priority {
+            .Bool { value } => if value { pinned.push(task) } else { rest.push(task) },
+            .Null => unset.push(task),
+            _ => fail std.Malformed { at: 0 },
+        }
+    }
+    pinned.append_move(move rest)
+    pinned.append_move(move unset)
+    pinned
+}
+
+test "full board keeps unknown fields and defaults only legacy model settings" {
+    let raw = r#"{"id":1,"worker":"openai","effort":"","future":[null,9007199254740993]}"#
+    let t = decode_task(1, raw)?
+    assert t.len() == 5
+    assert t.get("effort")? == .Str { value: "medium" }
+    assert t.get("speed")? == .Str { value: "standard" }
+    assert std.json.encode(t.get("future")?) == "[null,9007199254740993]"
+    let local = decode_task(2, r#"{"id":2,"worker":"strata","speed":null}"#)?
+    assert !local.contains("effort") && local.get("speed")? == .Null
+}

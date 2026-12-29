@@ -10,6 +10,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,14 +74,13 @@ class Providers(unittest.TestCase):
         )
         row = host.read("/api/peek")["tasks"][0]
         self.assertEqual(set(row), {"id", "title", "project", "priority", "stage"})
+        board = host.read("/api/board")
+        with patch.object(host, "PEEK_READER", None):
+            self.assertEqual(host.read("/api/board"), board)
+            self.assertEqual(host.read("/api/peek"), {"tasks": [row]})
 
     def http(self):
-        server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
+        server = self.enterContext(host.serve(port=0))
         url = f"http://127.0.0.1:{server.server_port}"
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -98,6 +98,55 @@ class Providers(unittest.TestCase):
             )
 
         return request
+
+    def test_board_responds_while_source_question_is_pending(self):
+        request = self.http()
+        entered, release = threading.Event(), threading.Event()
+
+        def ask(data):
+            entered.set()
+            if not release.wait(8):
+                raise TimeoutError
+            return {"answer": data["question"]}
+
+        def question():
+            with request("/api/source/ask", b'{"question":"Clock?"}') as response:
+                return json.load(response)
+
+        with patch.object(host, "ask_source", ask), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(question)
+            try:
+                self.assertTrue(entered.wait(5))
+                with request("/api/board") as response:
+                    self.assertEqual(json.load(response), [self.ready])
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+            self.assertEqual(pending.result(), {"answer": "Clock?"})
+
+    def test_browser_headers_and_origin_checks(self):
+        request = self.http()
+        with request("/") as response:
+            self.assertEqual(response.headers.get_content_type(), "text/html")
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+            policy = response.headers["Content-Security-Policy"]
+            self.assertIn("default-src 'self'", policy)
+            self.assertIn("frame-ancestors 'none'", policy)
+            self.assertNotIn("wasm-unsafe-eval", policy)
+        with patch.object(host, "ask_source") as ask:
+            for headers, code in [
+                ({"Host": "other.invalid"}, 403),
+                ({"Origin": "https://other.invalid"}, 403),
+                ({"X-Relay": "0"}, 400),
+                ({"Content-Type": "text/plain"}, 400),
+            ]:
+                with self.subTest(headers=headers):
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        request("/api/source/ask", b"{}", **headers)
+                    with err.exception as response:
+                        self.assertEqual(response.code, code)
+                        self.assertEqual(response.headers["Cache-Control"], "no-store")
+            ask.assert_not_called()
 
     def test_matrix_browser_review_and_approval_wake_pending_alerts_only(self):
         request = self.http()
@@ -220,27 +269,33 @@ class Providers(unittest.TestCase):
     def test_private_projection_reader_does_not_fall_back_on_errors(self):
         get = self.http()
         path = Path("/reader")
-        payload = {"tasks": []}
         with (
             patch.object(host, "PEEK_READER", path),
             patch.object(host.subprocess, "run") as run,
         ):
-            run.return_value.stdout = json.dumps(payload).encode()
-            self.assertEqual(host.read("/api/peek"), payload)
-            self.assertEqual(run.call_args.args[0], [path, host.DB.absolute()])
-            self.assertEqual(run.call_args.kwargs["env"], {"LANG": "C.UTF-8"})
-            for error in [
-                subprocess.CalledProcessError(75, "hidden"),
-                subprocess.TimeoutExpired("hidden", 1),
-                OSError("hidden"),
+            for endpoint, args, payload in [
+                ("/api/peek", [], {"tasks": []}),
+                ("/api/board", ["board"], []),
             ]:
-                run.side_effect = error
-                with self.assertRaises(urllib.error.HTTPError) as failure:
-                    get("/api/peek", **{"Accept-Encoding": "gzip"})
-                with failure.exception as response:
-                    self.assertEqual(response.code, 503)
-                    self.assertEqual(response.headers["Cache-Control"], "no-store")
-                    self.assertNotIn(b"hidden", response.read())
+                run.side_effect = None
+                run.return_value.stdout = json.dumps(payload).encode()
+                self.assertEqual(host.read(endpoint), payload)
+                self.assertEqual(
+                    run.call_args.args[0], [path, host.DB.absolute(), *args]
+                )
+                self.assertEqual(run.call_args.kwargs["env"], {"LANG": "C.UTF-8"})
+                for error in [
+                    subprocess.CalledProcessError(75, "hidden"),
+                    subprocess.TimeoutExpired("hidden", 1),
+                    OSError("hidden"),
+                ]:
+                    run.side_effect = error
+                    with self.assertRaises(urllib.error.HTTPError) as failure:
+                        get(endpoint, **{"Accept-Encoding": "gzip"})
+                    with failure.exception as response:
+                        self.assertEqual(response.code, 503)
+                        self.assertEqual(response.headers["Cache-Control"], "no-store")
+                        self.assertNotIn(b"hidden", response.read())
 
     def test_static_compression_and_revalidation_exclude_private_data(self):
         get = self.http()

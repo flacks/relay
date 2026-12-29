@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import tempfile
-import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -106,10 +105,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ):
             folio = host.change({"op": "add", "project": "Folio", "text": title})
             exercise(folio["id"], fix)
-    server = host.ThreadingHTTPServer(("127.0.0.1", 0), host.Browser)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with host.serve(port=0) as server:
         test = ["node", host.ROOT / "browser_test.cjs", str(server.server_port)]
         subprocess.run(test, check=True, timeout=60)
 
@@ -164,7 +160,3 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert host.read("/api/settings")["skills"] == lessons
         assert not git(repo, "status", "--porcelain")
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()

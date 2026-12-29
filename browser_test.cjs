@@ -582,22 +582,23 @@ const assert = require("node:assert/strict");
     assert.equal(clockStart.expectedLive, false);
     assert.equal(clockStart.session, undefined);
     assert.equal(clockStart.expectedScope, undefined);
-    // Freeze the exact completed response. Wait for both the
-    // review and its Matrix preview before mocking browser requests.
+    // Freeze the exact review and its Matrix preview together. A Promise
+    // itself is truthy in waitForFunction, even while the task is working.
     {
-      const completed = await p.waitForFunction(
-        async (id) => {
-          const data = await (await fetch("/api/task/" + id)).json();
-          return data.task.stage === "Review" &&
+      const card = await p.evaluate(async (id) => {
+        const signal = AbortSignal.timeout(15000);
+        for (;;) {
+          const response = await fetch("/api/task/" + id, { signal });
+          if (!response.ok) throw Error("Task fetch failed " + response.status);
+          const data = await response.json();
+          if (data.task.stage === "Blocked") throw Error("Clock run blocked");
+          if (
+            data.task.stage === "Review" &&
             data.previews.some((row) => row.channel === "Matrix")
-            ? data
-            : null;
-        },
-        clockStart.id,
-        { polling: 150, timeout: 15000 },
-      );
-      const card = await completed.jsonValue();
-      await completed.dispose();
+          ) return data;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+      }, clockStart.id);
       const settings = await p.evaluate(async () =>
         (await fetch("/api/settings")).json(),
       );

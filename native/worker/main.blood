@@ -52,6 +52,7 @@ fn run_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cl
     let turn = std.json.decode<WorkerTurn>(raw) catch { _ => return 2 }
     let result = resolve_turn(args[0],turn) catch {
         bsqlite.Error.Constraint => return 3,
+        bsqlite.Error.Busy => return 75,
         _ => return 1
     }
     std.sys.Stdio.write_out(std.json.encode(result)) catch { _ => return 1 }

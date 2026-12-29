@@ -265,6 +265,33 @@ class Relay(unittest.TestCase):
             thread.assert_not_called()
         self.assertEqual(self.view()["task"]["rev"], 0)
 
+    def test_stop_or_guide_during_prompt_build_precedes_dispatch(self):
+        original = host.engine
+        actions = iter(["stop", "guide", None])
+
+        def intercept(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if kwargs.get("op") == "request":
+                action = next(actions)
+                if action:
+                    self.do(action, text="Check small screens")
+            return result
+
+        finish = json.dumps({"action": "finish", "summary": "Checked"})
+        with (
+            patch.object(host, "engine", side_effect=intercept),
+            patch.object(host, "completion", return_value=finish) as provider,
+            patch.object(host.threading, "Thread") as thread,
+        ):
+            self.run_worker()
+            provider.assert_not_called()
+            self.assertTrue(self.view()["task"]["paused"])
+            self.do("resume")
+            host.work(*thread.call_args.kwargs["args"])
+            provider.assert_called_once()
+            self.assertIn("Check small screens", str(provider.call_args))
+            self.assertEqual(self.view()["task"]["turn"], 1)
+
     def test_late_response_after_stop_and_resume_is_discarded(self):
         def restart(worker, request):
             self.do("stop")

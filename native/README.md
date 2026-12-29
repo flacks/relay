@@ -35,7 +35,10 @@ event, its evidence and any new session checkpoint. Recall reads at most four
 short excerpts and respects the activity boundary on pinned forks.
 
 The host grants access only after a confirmed save. A stale reply grants
-nothing. The writer retries lock contention only before issuing any writes.
+nothing. Provider calls can run in parallel. The host queues native turns
+so concurrent replies do not compete for an exclusive SQLite writer lock.
+The worker waits up to two seconds in backoff before giving up on a busy
+database. It retries only before issuing writes.
 If the process exits without confirming a commit, inspect Activity before
 retrying. The host never replays that reply. Edits, checkout reports and
 notifications still use the host transaction.

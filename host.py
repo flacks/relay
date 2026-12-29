@@ -60,6 +60,7 @@ EDIT_ROUTES = {
 PROJECT_BUNDLES = {}
 ALERTS = threading.Event()
 MATRIX_LOCK = threading.Lock()
+WORKER_LOCK = threading.Lock()
 MATRIX_ROUTES = {"/api/matrix/devices": "devices", "/api/matrix/approve": "approve"}
 
 
@@ -1561,11 +1562,17 @@ def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
         # Standalone source checkout without the optional native build.
         return "host", engine(**request)
     try:
-        reply = invoke(
-            [WORKER, DB],
-            {"request": request, "run": run_id, "checkpoint": checkpoint},
-        )
+        # Only one rollback-journal writer can acquire the board at a time.
+        # Queue these short turns without holding a host connection. Provider
+        # requests and detached project checks stay parallel.
+        with WORKER_LOCK:
+            reply = invoke(
+                [WORKER, DB],
+                {"request": request, "run": run_id, "checkpoint": checkpoint},
+            )
     except subprocess.CalledProcessError as error:
+        if error.returncode == 75:
+            raise sqlite3.OperationalError("Worker database busy.") from None
         if error.returncode == 3:
             raise sqlite3.IntegrityError("Worker transaction rejected.") from None
         raise
@@ -1606,8 +1613,16 @@ def work(tid, run_id, opened=None):
                 ranged = git_project.ranged(t.get("scope"))
                 if git_project.is_pinned(t) and not ranged:
                     opened.update(files)
-                request = engine(op="request", **params)
                 head = session_head(c, tid)
+            # Rendering a prompt needs no database lease. Let a concurrent
+            # observation commit while the model request is being built.
+            request = engine(op="request", **params)
+            with transaction() as c:
+                current = task(c, tid)
+                if current["stage"] != "Working" or last_start(c, tid) != run_id:
+                    return
+                if current["rev"] != t["rev"]:
+                    continue  # Guidance arrived before dispatch. Rebuild for free.
             checkpoint = {}
             if head:
                 if t["worker"] != "openai" or request["model"] != head["model"]:

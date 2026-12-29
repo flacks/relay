@@ -3,8 +3,10 @@
 import json
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -70,8 +72,8 @@ class WorkerStore(unittest.TestCase):
         )
         for key in ("newThread", "newTurn"):
             self.assertNotIn(self.checkpoint[key], p.stdout + p.stderr)
-        if state is None:
-            self.assertNotEqual(p.returncode, 0)
+        if isinstance(state, int):
+            self.assertEqual(p.returncode, state)
             self.assertNotIn(CONTENT, p.stdout + p.stderr)
             return
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -119,13 +121,13 @@ class WorkerStore(unittest.TestCase):
                 """CREATE TRIGGER reject_evidence BEFORE INSERT ON events
                    WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT, 'test'); END"""
             )
-        self.submit(None)
+        self.submit(3)
         self.assertEqual(self.snapshot(), before)
 
     def test_busy_writer_leaves_no_partial_result(self):
         before = self.snapshot()
         with host.transaction(True):
-            self.submit(None)
+            self.submit(75)
         self.assertEqual(self.snapshot(), before)
         self.submit("saved")
 
@@ -179,3 +181,42 @@ class WorkerStore(unittest.TestCase):
         self.assertEqual(task["stage"], "Blocked")
         self.assertEqual([r["kind"] for r in events], ["read", "evidence", "blocked"])
         self.assertEqual((head["turns"], head["mode"]), (1, "fork"))
+
+    def test_concurrent_workers_queue_commits_without_serializing_model_calls(self):
+        size = 6
+        starts = []
+        with host.transaction(True) as c:
+            for i in range(size):
+                t = host.new(
+                    c, "Sundial", f"Review {i}", assignment=host.adapters.LOCAL
+                )
+                host.apply(c, t, "start")
+                starts.append((t["id"], host.last_start(c, t["id"])))
+        together = threading.Barrier(size, timeout=10)
+        local = threading.local()
+
+        def model(worker, request):
+            if not getattr(local, "started", False):
+                local.started = True
+                together.wait()
+                return host.dump({"action": "read", "path": "theme.css"})
+            return host.dump({"action": "finish", "summary": "Reviewed"})
+
+        with (
+            patch.object(host, "completion", side_effect=model),
+            ThreadPoolExecutor(size) as pool,
+        ):
+            jobs = [pool.submit(host.work, *start) for start in starts]
+            for job in jobs:
+                job.result(timeout=25)
+        with host.transaction() as c:
+            for tid, run in starts:
+                self.assertEqual(host.task(c, tid)["stage"], "Review")
+                events = c.execute(
+                    "SELECT kind FROM events WHERE task=? AND seq>? ORDER BY seq",
+                    (tid, run),
+                )
+                self.assertEqual(
+                    [row[0] for row in events], ["read", "evidence", "report", "checks"]
+                )
+            self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")

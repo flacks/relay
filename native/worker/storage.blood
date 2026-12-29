@@ -84,13 +84,18 @@ fn save_observation(path: str, job: Task, run: i64, checkpoint: Checkpoint, mut 
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // Retry admission only. Closing without COMMIT rolls back an abandoned
     // transaction. Never replay a failed write or an uncertain commit.
-    let delay: i64 = 30
+    // Concurrent workers finish together. Cap the delay and stagger the
+    // probes by task so each has a chance during short gaps between readers.
+    let delay: i64 = 5
+    let ceiling: i64 = 20 + (job.id % 13).to_i64()
+    let remaining: i64 = 2000
     loop {
         let db = begin_observation(path) catch {
             bsqlite.Error.Busy => {
-                if delay > 480 { fail bsqlite.Error.Busy }
+                if delay > remaining { fail bsqlite.Error.Busy }
                 std.sys.Clock.sleep(std.time.millis(delay))
-                delay *= 2
+                remaining -= delay
+                if delay < ceiling { delay = std.num.min(delay * 2,ceiling) }
                 continue
             }
             e => fail e

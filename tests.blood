@@ -652,3 +652,36 @@ test "worker grants only the visible lines of an explicit read" {
     let search = act(Input { text:r#"{"action":"search","query":"two"}"#, ..input })
     assert search.inspected.is_empty() && search.opened.is_empty() && search.visible.is_empty()
 }
+
+test "whole-file evidence keeps three context lines around a single hunk" {
+    let before = "0\n1\n2\n3\nø\nx\n5\n6\n7\n8\n"
+    let after = "0\n1\n2\n3\n🌿\n5\n6\n7\n8\n"
+    assert edit_evidence("p",before,after) ==
+        "--- p\n+++ p\n@@ -2,8 +2,7 @@\n 1\n 2\n 3\n-ø\n-x\n+🌿\n 5\n 6\n 7"
+    assert edit_evidence("p",before,before) == ""
+}
+
+test "whole-file evidence distinguishes empty files, blank lines and a missing final newline" {
+    assert edit_evidence("p","","\n") == "--- p\n+++ p\n@@ -0,0 +1 @@\n+"
+    assert edit_evidence("p","a\n","") == "--- p\n+++ p\n@@ -1 +0,0 @@\n-a"
+    assert edit_evidence("p","a","a\n") ==
+        "--- p\n+++ p\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a"
+}
+
+test "edit limits count unchanged writable files, UTF-8 paths and LF policy" {
+    let body = ""
+    for _ in 0..5499 { body.push("é") }
+    let job = Task { project: "Example", scope: "files-1234567890abcdef", repository: "pin" }
+    let file = Snapshot { path: "a", text: "old" }
+    let side = Snapshot { path: "b", text: body.clone() }
+    let guide = Snapshot { path: "c", writable: false, text: body }
+    let empty: Vec<Snapshot> = [Snapshot { path: "a", text: "" }]
+    assert edit_limit(job,[file.clone(),side.clone(),guide],empty).is_empty()
+    let named = Snapshot { path: "é", ..side.clone() }
+    assert edit_limit(job,[file.clone(),named],empty).contains("11,000")
+    let cr: Vec<Snapshot> = [Snapshot { path: "a", text: "line\r\n" }]
+    assert edit_limit(job,[file.clone()],cr).contains("LF")
+    let ranged_job = Task { scope: "context", ..job.clone() }
+    assert edit_limit(ranged_job,[file.clone()],cr).contains("128 KiB")
+    assert edit_limit(job,[file,side],[Snapshot { path: "a", text: "\t" }]).contains("11,000")
+}

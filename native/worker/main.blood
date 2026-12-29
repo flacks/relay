@@ -15,8 +15,8 @@ struct TurnResult {
     decision: Decision = Decision {}
 }
 
-// Local observations are complete here. Everything with a host side effect
-// (checkout, edits, scope requests, alerts) keeps its original transaction.
+// The worker can commit local observations and snapshot edits. Checkouts,
+// scope requests and alerts still require the host transaction.
 fn resolve_turn(path: str, turn: WorkerTurn) -> TurnResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let input = turn.request
     let job = input.task
@@ -28,34 +28,60 @@ fn resolve_turn(path: str, turn: WorkerTurn) -> TurnResult needs { std.sys.Fs, s
     if d.effect == "recall" {
         // Reserve the observation. Storage fills it from the locked snapshot.
         d = with_evidence(move d,input.events)
-    } else if d.effect != "read" && d.effect != "inspect" {
+    } else if d.effect != "read" && d.effect != "inspect" && d.effect != "edit" {
         return TurnResult { state: "host", decision: d }
     }
     if !d.error.is_empty() || !d.alert.is_empty() || d.uncertainTurn ||
         d.following.len() != 1 || d.following[0].kind != "evidence" ||
-        (d.kind != "read" && d.kind != "list" && d.kind != "search" && d.kind != "recall") ||
+        (d.kind != "read" && d.kind != "list" && d.kind != "search" && d.kind != "recall" && d.kind != "edit") ||
+        (d.effect == "edit") != (d.kind == "edit") ||
         d.task.stage != "Working" || d.task.id != job.id ||
         d.task.rev != job.rev + 2 || d.task.turn != job.turn + 1 || d.task.turn > job.budget {
         fail bsqlite.Error.Mismatch
     }
-    if !save_observation(path,job,turn.run,turn.checkpoint,mut d)? {
+    if !save_observation(path,input,turn.run,turn.checkpoint,mut d)? {
         return TurnResult { state: "stale" }
+    }
+    if d.effect == "edit" {
+        // The host revokes read grants by path. The edit and its evidence
+        // already live in the transaction and need not travel back over stdout.
+        d.step = Step {}
+        d.result = ""
+        d.following[0].text = ""
+        for i in 0..d.changes.len() {
+            d.changes[i] = Snapshot { path: d.changes[i].path.clone() }
+        }
     }
     TurnResult { state: "saved", decision: d }
 }
 
+priv fn dispatch(path: str, action: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if action == "launch" {
+        let launch = std.json.decode<Launch>(raw) catch { _ => return "" }
+        return std.json.encode(start_run(path,launch)?)
+    }
+    if action == "recover" {
+        let projects = std.json.decode<Vec<str>>(raw) catch { _ => return "" }
+        return std.json.encode(recover(path,projects)?)
+    }
+    let turn = std.json.decode<WorkerTurn>(raw) catch { _ => return "" }
+    std.json.encode(resolve_turn(path,turn)?)
+}
+
 fn run_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
-    if args.len() != 1 { return 2 }
+    if args.len() != 1 && !(args.len() == 2 && (args[1] == "launch" || args[1] == "recover")) { return 2 }
+    let action = if args.len() == 2 { args[1].clone() } else { "turn" }
     let data = std.sys.Stdio.read_all_bytes(8000000) catch { _ => return 2 }
     let raw = data.to_str() catch { _ => return 2 }
-    let turn = std.json.decode<WorkerTurn>(raw) catch { _ => return 2 }
-    let result = resolve_turn(args[0],turn) catch {
+    let result = dispatch(args[0],action,raw) catch {
         bsqlite.Error.Constraint => return 3,
         bsqlite.Error.Busy => return 75,
         _ => return 1
     }
-    std.sys.Stdio.write_out(std.json.encode(result)) catch { _ => return 1 }
+    if result.is_empty() { return 2 }
+    std.sys.Stdio.write_out(result) catch { _ => return 1 }
     0
 }
 

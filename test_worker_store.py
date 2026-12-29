@@ -47,6 +47,124 @@ class WorkerStore(unittest.TestCase):
             "snapshots": [{"path": "a", "text": CONTENT}],
         }
 
+    def launch_request(self):
+        with host.transaction(True) as c:
+            assigned = host.apply(c, host.task(c, 2), "assign", **host.adapters.DEFAULT)
+        task = assigned["task"]
+        return {
+            "op": "start",
+            "task": task,
+            "rev": task["rev"],
+            "confirm": True,
+            "budget": 12,
+            "edit": False,
+            "session": "save",
+            "live": True,
+        }
+
+    def launch(self, request):
+        return host.invoke(
+            [host.WORKER, host.DB, "launch"],
+            {"request": request, "notify": True, "receipt": uuid4().hex},
+        )
+
+    def launch_state(self):
+        with host.transaction() as c:
+            runs = c.execute("SELECT seq FROM events WHERE task=2 AND kind='started'")
+            starts = [row[0] for row in runs]
+            notify = c.execute("SELECT 1 FROM matrix_runs WHERE task=2").fetchone()
+            return host.task(c, 2), starts, host.session_head(c, 2), bool(notify)
+
+    def test_concurrent_launch_creates_one_run_link_and_alert_route(self):
+        request = self.launch_request()
+        gate = threading.Barrier(2, timeout=5)
+
+        def start():
+            gate.wait()
+            try:
+                return self.launch(request)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            attempts = [pool.submit(start) for _ in range(2)]
+            results = [attempt.result() for attempt in attempts]
+        self.assertEqual(results.count(None), 1)
+        winner = next(r for r in results if r)
+        task, starts, head, notify = self.launch_state()
+        self.assertEqual(starts, [winner["runId"]])
+        self.assertEqual(task, winner["task"])
+        self.assertEqual((task["stage"], task["budget"]), ("Working", 12))
+        self.assertEqual((head["mode"], head["model"]), ("starting", task["model"]))
+        self.assertTrue(notify)
+
+    def test_lost_launch_reply_pauses_only_the_committed_request(self):
+        invoke = host.invoke
+        with host.transaction() as c:
+            ready = host.task(c, 2)
+
+        def drop(command, data):
+            result = invoke(command, data)
+            if command[-1] == "launch":
+                raise subprocess.TimeoutExpired("launch", 8)
+            return result
+
+        data = {"op": "start", "id": 2, "rev": ready["rev"]}
+        with (
+            patch.object(host, "invoke", side_effect=drop),
+            patch.object(host.threading, "Thread") as worker,
+        ):
+            paused = host.change(data)
+            self.assertTrue(paused["paused"])
+            worker.assert_not_called()
+        with patch.object(host.threading, "Thread") as worker:
+            working = host.change({**data, "op": "resume", "rev": paused["rev"]})
+            with self.assertRaises(ValueError):
+                host.schedule(data, ready)
+            worker.assert_called_once()
+        task, runs, _, _ = self.launch_state()
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(working, task)
+        self.assertEqual(task["stage"], "Working")
+
+    def test_launch_rejects_a_stale_ready_revision(self):
+        request = self.launch_request()
+        with host.transaction(True) as c:
+            host.apply(c, request["task"], "priority")
+        before = self.launch_state()
+        with self.assertRaises(ValueError):
+            self.launch(request)
+        self.assertEqual(self.launch_state(), before)
+
+    def test_launch_rechecks_saved_model_in_storage(self):
+        request = self.launch_request()
+        request.update(
+            session="continue",
+            sessionMode="saved",
+            sessionModel=request["task"]["model"],
+        )
+        with host.transaction(True) as c:
+            c.execute(
+                """INSERT INTO codex_sessions(task,model,mode,turns,thread,turn)
+                   VALUES(2,'another-model','saved',1,?,?)""",
+                (str(uuid4()), str(uuid4())),
+            )
+        before = self.launch_state()
+        with self.assertRaises(ValueError):
+            self.launch(request)
+        self.assertEqual(self.launch_state(), before)
+
+    def test_failed_matrix_route_rolls_back_launch_and_session(self):
+        request = self.launch_request()
+        with host.transaction(True) as c:
+            c.execute(
+                """CREATE TRIGGER reject_route BEFORE INSERT ON matrix_runs
+                   BEGIN SELECT RAISE(ABORT, 'test'); END"""
+            )
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.launch(request)
+        self.assertEqual(self.launch_state(), (request["task"], [], None, False))
+
     def snapshot(self):
         with host.transaction() as c:
             events = c.execute(
@@ -114,15 +232,109 @@ class WorkerStore(unittest.TestCase):
         self.submit("stale")
         self.assertEqual(self.snapshot(), before)
 
-    def test_evidence_failure_rolls_back_read_task_and_session(self):
+    def prepare_edit(self, *, ranged=False):
+        files = {"a.txt": "Unseen neighbor\n" + CONTENT + "\n", "b.txt": "Before B\n"}
+        task = self.request["task"]
+        task["edit"] = True
+        edit = {"path": "a.txt", "before": CONTENT, "after": "Edited Δ"}
+        snapshots = host.snapshots(task, files, set(files))
+        snapshots.append({"path": "ref", "text": "Private guide", "writable": False})
+        if ranged:
+            task["scope"] = "ranges-0123456789abcdef"
+            snapshots[0]["visible"] = [2]
+            step = {"action": "replace", "line": 2, **edit}
+        else:
+            second = {"path": "b.txt", "before": "Before B", "after": "Edited B"}
+            step = {"action": "patch", "edits": [edit, second]}
+        self.request.update(text=host.dump(step), snapshots=snapshots)
+        with host.transaction(True) as c:
+            c.execute(
+                "UPDATE tasks SET data=?, files=? WHERE id=1",
+                (host.dump(task), json.dumps(files)),
+            )
+        return files
+
+    def files(self):
+        with host.transaction() as c:
+            return json.loads(
+                c.execute("SELECT files FROM tasks WHERE id=1").fetchone()[0]
+            )
+
+    def save_edit(self, paths):
+        reply = self.submit("saved")
+        d = reply["decision"]
+        self.assertEqual(d["effect"], "edit")
+        self.assertEqual([change["path"] for change in d["changes"]], paths)
+        self.assertTrue(all(not change["text"] for change in d["changes"]))
+        self.assertEqual(d["following"][0]["text"], "")
+        for private in (
+            CONTENT,
+            "Unseen neighbor",
+            "Edited Δ",
+            "Before B",
+            "Edited B",
+            "Private guide",
+        ):
+            self.assertNotIn(private, host.dump(reply))
+        task, events, head = self.snapshot()
+        self.assertEqual((task["rev"], task["turn"]), (self.request["rev"] + 2, 2))
+        self.assertEqual((head["turns"], head["turn"]), (1, self.checkpoint["newTurn"]))
+        self.assertEqual([e["kind"] for e in events], ["edit", "evidence"])
+        return events[1]["text"]
+
+    def test_patch_saves_both_files_and_keeps_the_diff_in_activity(self):
+        files = self.prepare_edit()
+        evidence = self.save_edit(["a.txt", "b.txt"])
+        for name in files:
+            self.assertIn(name, evidence)
+        self.assertIn("Edited Δ", evidence)
+        self.assertEqual(
+            self.files(),
+            {"a.txt": "Unseen neighbor\nEdited Δ\n", "b.txt": "Edited B\n"},
+        )
+
+    def test_ranged_replace_returns_only_the_path_and_hides_adjacent_lines(self):
+        files = self.prepare_edit(ranged=True)
+        evidence = self.save_edit(["a.txt"])
+        self.assertEqual(evidence, "Updated a.txt. Read it again before another edit.")
+        self.assertEqual(
+            self.files(), {**files, "a.txt": "Unseen neighbor\nEdited Δ\n"}
+        )
+
+    def test_changed_file_or_mismatched_writable_set_rejects_edit(self):
+        files = self.prepare_edit(ranged=True)
         before = self.snapshot()
+        self.request["snapshots"][1]["writable"] = False
+        self.submit("stale")
+        self.assertEqual(self.files(), files)
+        self.request["snapshots"][1]["writable"] = True
+        files["b.txt"] = "Concurrent change"
+        with host.transaction(True) as c:
+            c.execute("UPDATE tasks SET files=? WHERE id=1", (host.dump(files),))
+        self.submit("stale")
+        self.assertEqual(self.files(), files)
+        self.assertEqual(self.snapshot(), before)
+
+    def reject_evidence(self):
         with host.transaction(True) as c:
             c.execute(
                 """CREATE TRIGGER reject_evidence BEFORE INSERT ON events
                    WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT, 'test'); END"""
             )
+
+    def test_evidence_failure_rolls_back_read_task_and_session(self):
+        before = self.snapshot()
+        self.reject_evidence()
         self.submit(3)
         self.assertEqual(self.snapshot(), before)
+
+    def test_evidence_failure_rolls_back_patch_task_events_and_session(self):
+        files = self.prepare_edit()
+        before = self.snapshot()
+        self.reject_evidence()
+        self.submit(3)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.files(), files)
 
     def test_busy_writer_leaves_no_partial_result(self):
         before = self.snapshot()

@@ -27,12 +27,31 @@ subsequent request succeeds.
 
 ## Worker transactions
 
-The host starts `relay-worker` with the board database path and sends a private
-turn on standard input. Blood plans the tool before opening the database.
-For read, list, search and recall it checks the task, run and saved Codex
-checkpoint again under a write lock. One transaction saves progress, the tool
-event, its evidence and any new session checkpoint. Recall reads at most four
-short excerpts and respects the activity boundary on pinned forks.
+The host sends private requests to `relay-worker PATH` over standard input.
+Only the host can confirm a launch or recover interrupted work.
+
+1. On Start or Resume, `relay-worker PATH launch` checks the confirmed task
+   revision and the current session under the same lock. It saves the start
+   event, session choice and Matrix eligibility together. A receipt links
+   each task to its most recent start. The host starts a thread only after
+   commit. If the reply is lost or the thread fails to start, the host
+   pauses only the matching run for explicit resume.
+2. Blood plans each local tool before opening the database. For read, list,
+   search, recall, replace and patch it rechecks the task, run and saved Codex
+   checkpoint under a write lock. One transaction saves progress, the tool
+   event, its evidence, any edits and the new checkpoint. Recall reads up to
+   four short excerpts within the current history boundary.
+3. Before accepting requests, `relay-worker PATH recover` pauses unfinished
+   runs in one transaction. A confirmed Codex checkpoint becomes a fork
+   point. A session with no confirmed turns is discarded. Alerts enter the
+   outbox only if both the original and current routes allow them. Restarting
+   again leaves paused tasks alone.
+
+Edits require the same ordered set of writable files and unchanged contents.
+The host gets the changed paths back. For line-limited grants it forgets
+which lines were read and the worker must open the file again. Only
+whole-file grants can include a diff in the tool evidence. The final review
+uses the independently verified Git diff.
 
 The host grants access only after a confirmed save. A stale reply grants
 nothing. Provider calls can run in parallel. The host queues native turns
@@ -40,8 +59,8 @@ so concurrent replies do not compete for an exclusive SQLite writer lock.
 The worker waits up to two seconds in backoff before giving up on a busy
 database. It retries only before issuing writes.
 If the process exits without confirming a commit, inspect Activity before
-retrying. The host never replays that reply. Edits, checkout reports and
-notifications still use the host transaction.
+retrying. The host never replays that reply. The host still coordinates Git
+checks, review decisions and notification delivery.
 
 ## Build and verify
 

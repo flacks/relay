@@ -1,0 +1,81 @@
+namespace relay
+
+@derive(std.Json)
+struct Launch {
+    request: Input
+    notify: bool
+    receipt: str
+}
+
+@derive(std.Json)
+struct LaunchResult {
+    error: str = ""
+    task: Task = Task {}
+    runId: i64 = 0
+}
+
+// The host confirms the route. Recheck the entire task and derive session
+// availability from the same locked snapshot that will record the run.
+fn start_run(path: str, launch: Launch) -> LaunchResult
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if launch.receipt.len() != 32 { fail bsqlite.Error.Mismatch }
+    let job = launch.request.task
+    let input = Input { sessionMode: "", sessionModel: "", ..launch.request.clone() }
+    if input.op != "start" && input.op != "resume" {
+        return LaunchResult { error: "Expected start or resume." }
+    }
+    if job.id == 0 || job.id > 9223372036854775807u64 {
+        return LaunchResult { error: "Unknown task" }
+    }
+    if input.rev != job.rev { return LaunchResult { error: "Task changed. Refresh and retry." } }
+
+    let id = job.id.to_i64()
+    let db = begin_write(path,job.id)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() != 1 { return LaunchResult { error: "Unknown task" } }
+    let .Some(raw) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let current = stored_task(raw)?
+    if std.json.encode(current) != std.json.encode(job) {
+        return LaunchResult { error: "Task changed. Refresh and retry." }
+    }
+
+    let heads = db.query_params("SELECT mode,model FROM codex_sessions WHERE task=?", [.Int(id)])?
+    if heads.len() == 1 {
+        let .Some(mode) = heads.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(model) = heads.rows[0].vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        input.sessionMode = mode
+        input.sessionModel = model
+    }
+    let d = act(input)
+    if !d.error.is_empty() { return LaunchResult { error: d.error.clone() } }
+    if d.kind != "started" || d.effect != "generate" || d.task.stage != "Working" ||
+        d.task.id != job.id || d.task.rev != job.rev + 1 ||
+        (d.launch != "save" && d.launch != "temporary" && d.launch != "once" && d.launch != "continue") {
+        fail bsqlite.Error.Mismatch
+    }
+
+    let saved = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(d.task)), .Int(id)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,d.kind,d.text)?
+    let runId = db.last_insert_rowid()
+    if runId <= 0 { fail bsqlite.Error.Mismatch }
+    if d.launch == "save" {
+        let n = db.exec_params("INSERT INTO codex_sessions(task,model) VALUES(?,?)",
+            [.Int(id), bsqlite.OwnedVal.text(d.task.model)])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+    } else if d.launch == "temporary" {
+        let n = db.exec_params("DELETE FROM codex_sessions WHERE task=?", [.Int(id)])?
+        if n != heads.len().to_i64() { fail bsqlite.Error.Mismatch }
+    }
+    if launch.notify && input.live {
+        let n = db.exec_params("INSERT INTO matrix_runs(task) VALUES(?)", [.Int(id)])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+    }
+    let recorded = db.exec_params("INSERT OR REPLACE INTO worker_launches(task,run,receipt) VALUES(?,?,?)",
+        [.Int(id), .Int(runId), bsqlite.OwnedVal.text(launch.receipt)])?
+    if recorded != 1 { fail bsqlite.Error.Mismatch }
+    let _ = db.exec("COMMIT")?
+    LaunchResult { task: d.task, runId }
+}

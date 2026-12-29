@@ -2,6 +2,8 @@
 
 import json
 import os
+import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -255,6 +257,70 @@ class SelectedFiles(unittest.TestCase):
         host.init()
         self.add = host.cli(["add", self.project, "Review selected files"])
         self.key = self.add["scope"]
+
+    def test_interrupted_runs_recover_atomically_across_pages(self):
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET="local.sock"))
+        a = host.change(self.add)
+        with host.transaction(True) as c:
+            for tid in range(2, 35):
+                c.execute(
+                    "INSERT INTO tasks VALUES(?,?,?)",
+                    (tid, host.dump(dict(a, id=tid)), "{}"),
+                )
+        b = host.change(self.add)
+        with (
+            patch.object(host.adapters, "live", return_value=True),
+            host.transaction(True) as c,
+        ):
+            for card in (a, b):
+                host.apply(c, card, "start", confirm=True)
+            c.execute("""CREATE TRIGGER reject_last BEFORE INSERT ON matrix_outbox
+                WHEN (SELECT count(*) FROM matrix_outbox)=1
+                BEGIN SELECT raise(ABORT,'simulated interruption'); END""")
+        host.init(recover=False)
+        with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
+            host.init()
+        with host.transaction(True) as c:
+            for card in (a, b):
+                self.assertEqual(host.task(c, card["id"])["stage"], "Working")
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM matrix_runs").fetchone()[0], 2
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM events WHERE kind='paused'").fetchone()[
+                    0
+                ],
+                0,
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM previews").fetchone()[0], 0
+            )
+            c.execute("DROP TRIGGER reject_last")
+        host.init()
+        host.init()
+        with host.transaction() as c:
+            self.assertEqual(host.task(c, 2)["stage"], "Ready")
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM matrix_outbox").fetchone()[0], 2
+            )
+            for card in (a, b):
+                self.assertTrue(host.task(c, card["id"])["paused"])
+                rows = c.execute(
+                    "SELECT seq FROM events WHERE task=? AND kind='paused'",
+                    (card["id"],),
+                ).fetchall()
+                self.assertEqual(len(rows), 1)
+                preview = c.execute(
+                    "SELECT data FROM previews WHERE task=?", (card["id"],)
+                ).fetchone()[0]
+                self.assertEqual(
+                    json.loads(preview),
+                    {
+                        "ID": f"relay-{rows[0][0]}",
+                        "Project": self.project,
+                        "Reason": "Intervention required",
+                    },
+                )
 
     def test_matrix_recovery_uses_run_origin(self):
         self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET="local.sock"))

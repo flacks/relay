@@ -11,11 +11,42 @@ struct Checkpoint {
     newTurn: str = ""
 }
 
-priv fn begin_observation(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn try_begin(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE")?
+    // Reserve the short write window up front. In rollback-journal mode
+    // an overlapping board reader could otherwise block the final commit.
+    let _ = db.exec("BEGIN EXCLUSIVE")?
     db
+}
+
+fn begin_write(path: str, task: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // Retry admission only. Closing without COMMIT rolls back an abandoned
+    // transaction. Never replay a failed write or an uncertain commit.
+    // Concurrent workers finish together. Cap the delay and stagger the
+    // probes by task so each has a chance during short gaps between readers.
+    let delay: i64 = 5
+    let ceiling: i64 = 20 + (task % 13).to_i64()
+    let remaining: i64 = 2000
+    loop {
+        return try_begin(path) catch {
+            bsqlite.Error.Busy => {
+                if delay > remaining { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                remaining -= delay
+                if delay < ceiling { delay = std.num.min(delay * 2,ceiling) }
+                continue
+            }
+            e => fail e
+        }
+    }
+}
+
+fn stored_task(data: str) -> Task fails { bsqlite.Error } {
+    let current = std.json.decode<Task>(data) catch { _ => fail bsqlite.Error.Mismatch }
+    // Match the host's defaults for older task records.
+    if current.worker == "openai" && current.effort.is_empty() { current.effort = "medium" }
+    current
 }
 
 priv fn still_current(mut db: bsqlite.Database, job: Task, run: i64, head: Checkpoint) -> bool
@@ -24,9 +55,7 @@ priv fn still_current(mut db: bsqlite.Database, job: Task, run: i64, head: Check
     let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(id)])?
     if rows.len() != 1 { return false }
     let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
-    let current = std.json.decode<Task>(data) catch { _ => fail bsqlite.Error.Mismatch }
-    // Match the host's defaults for older task records.
-    if current.worker == "openai" && current.effort.is_empty() { current.effort = "medium" }
+    let current = stored_task(data)?
     if current.stage != "Working" || std.json.encode(current) != std.json.encode(job) { return false }
     let starts = db.query_params("SELECT seq FROM events WHERE task=? AND kind='started' ORDER BY seq DESC LIMIT 1", [.Int(id)])?
     if starts.len() != 1 || starts.rows[0].vals[0].as_i64() != .Some(run) { return false }
@@ -71,7 +100,7 @@ priv fn recall_evidence(mut db: bsqlite.Database, job: Task, query: str) -> str
     std.text.join(lines,"\n")
 }
 
-priv fn append_observation(mut db: bsqlite.Database, id: i64, kind: str, text: str)
+fn append_observation(mut db: bsqlite.Database, id: i64, kind: str, text: str)
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // The events.at default uses unixepoch(). Blood's SQL clock starts stopped.
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
@@ -80,46 +109,93 @@ priv fn append_observation(mut db: bsqlite.Database, id: i64, kind: str, text: s
     if n != 1 { fail bsqlite.Error.Mismatch }
 }
 
-fn save_observation(path: str, job: Task, run: i64, checkpoint: Checkpoint, mut decision: Decision) -> bool
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    // Retry admission only. Closing without COMMIT rolls back an abandoned
-    // transaction. Never replay a failed write or an uncertain commit.
-    // Concurrent workers finish together. Cap the delay and stagger the
-    // probes by task so each has a chance during short gaps between readers.
-    let delay: i64 = 5
-    let ceiling: i64 = 20 + (job.id % 13).to_i64()
-    let remaining: i64 = 2000
-    loop {
-        let db = begin_observation(path) catch {
-            bsqlite.Error.Busy => {
-                if delay > remaining { fail bsqlite.Error.Busy }
-                std.sys.Clock.sleep(std.time.millis(delay))
-                remaining -= delay
-                if delay < ceiling { delay = std.num.min(delay * 2,ceiling) }
-                continue
-            }
-            e => fail e
-        }
-        defer bsqlite.Database.close(move db)
-        if !still_current(mut db, job, run, checkpoint)? { return false }
-        if !checkpoint.mode.is_empty() && (checkpoint.newThread.is_empty() || checkpoint.newTurn.is_empty()) {
-            fail bsqlite.Error.Mismatch
-        }
-        if decision.effect == "recall" {
-            decision.following[0].text = recall_evidence(mut db,job,decision.step.path)?
-        }
-        let id = job.id.to_i64()
-        let n = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
-            [bsqlite.OwnedVal.text(std.json.encode(decision.task)), .Int(id)])?
-        if n != 1 { fail bsqlite.Error.Mismatch }
-        if !checkpoint.mode.is_empty() {
-            let saved = db.exec_params("UPDATE codex_sessions SET mode='saved',thread=?,turn=?,turns=turns+1 WHERE task=?",
-                [bsqlite.OwnedVal.text(checkpoint.newThread), bsqlite.OwnedVal.text(checkpoint.newTurn), .Int(id)])?
-            if saved != 1 { fail bsqlite.Error.Mismatch }
-        }
-        append_observation(mut db, id, decision.kind, decision.text)?
-        append_observation(mut db, id, "evidence", decision.following[0].text)?
-        let _ = db.exec("COMMIT")?
-        return true
+// Build the exact ordered before/after pair outside the write transaction.
+// Snapshot paths are literal JSON keys. Replacing a Map value keeps its slot.
+priv struct FileUpdate { before: str, after: str }
+
+priv fn plan_files(snapshots: Vec<Snapshot>, changes: Vec<Snapshot>) -> FileUpdate fails { bsqlite.Error } {
+    if changes.is_empty() { fail bsqlite.Error.Mismatch }
+    let files = std.Map.new<str,str>()
+    let editable = std.Map.new<str,bool>()
+    for file in snapshots {
+        if editable.index_of_str_opt(file.path) is .Some(_) { fail bsqlite.Error.Mismatch }
+        editable.insert(file.path.clone(), file.writable && file.opened)
+        if file.writable { files.insert(file.path.clone(), file.text.clone()) }
     }
+    let before = std.json.encode(files)
+    for change in changes {
+        if editable.get_cloned(change.path) != .Some(true) { fail bsqlite.Error.Mismatch }
+        editable.insert(change.path.clone(), false)
+        files.insert(change.path.clone(), change.text.clone())
+    }
+    FileUpdate { before, after: std.json.encode(files) }
+}
+
+priv fn files_match(mut db: bsqlite.Database, id: i64, expected: str) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT files FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() != 1 { return false }
+    let .Some(raw) = rows.rows[0].vals[0].as_str() else { return false }
+    if raw == expected { return true }
+    // Normalize JSON escaping only. Value preserves duplicate keys and order,
+    // so a stale or ambiguous snapshot cannot silently overwrite newer data.
+    let stored = std.json.decode<std.json.Value>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+    std.json.encode(stored) == expected
+}
+
+fn save_observation(path: str, input: Input, run: i64, checkpoint: Checkpoint, mut decision: Decision) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let job = input.task
+    let files: Option<FileUpdate> = if decision.effect == "edit" {
+        if !job.edit { fail bsqlite.Error.Mismatch }
+        .Some(plan_files(input.snapshots, decision.changes)?)
+    } else { .None }
+    let db = begin_write(path, job.id)?
+    defer bsqlite.Database.close(move db)
+    if !still_current(mut db, job, run, checkpoint)? { return false }
+    if !checkpoint.mode.is_empty() && (checkpoint.newThread.is_empty() || checkpoint.newTurn.is_empty()) {
+        fail bsqlite.Error.Mismatch
+    }
+    if decision.effect == "recall" {
+        decision.following[0].text = recall_evidence(mut db,job,decision.step.path)?
+    }
+    let id = job.id.to_i64()
+    let data = bsqlite.OwnedVal.text(std.json.encode(decision.task))
+    let n = match files {
+        .Some(update) => {
+            if !files_match(mut db,id,update.before)? { return false }
+            db.exec_params("UPDATE tasks SET data=?,files=? WHERE id=?",
+                [data, bsqlite.OwnedVal.text(update.after), .Int(id)])?
+        },
+        .None => db.exec_params("UPDATE tasks SET data=? WHERE id=?", [data, .Int(id)])?
+    }
+    if n != 1 { fail bsqlite.Error.Mismatch }
+    if !checkpoint.mode.is_empty() {
+        let saved = db.exec_params("UPDATE codex_sessions SET mode='saved',thread=?,turn=?,turns=turns+1 WHERE task=?",
+            [bsqlite.OwnedVal.text(checkpoint.newThread), bsqlite.OwnedVal.text(checkpoint.newTurn), .Int(id)])?
+        if saved != 1 { fail bsqlite.Error.Mismatch }
+    }
+    append_observation(mut db, id, decision.kind, decision.text)?
+    append_observation(mut db, id, "evidence", decision.following[0].text)?
+    let _ = db.exec("COMMIT")?
+    true
+}
+
+test "edits preserve literal keys and file order, regardless of change order" {
+    let odd = "z.a/漢[5]~\"\\"
+    let snapshots: Vec<Snapshot> = [Snapshot { path: odd.clone(), text: "first", opened: true },
+        Snapshot { path: "guide", writable: false }, Snapshot { path: "a", text: "second", opened: true }]
+    let result = plan_files(snapshots, [Snapshot { path: "a", text: "end" }, Snapshot { path: odd.clone(), text: "start" }])?
+    assert result.before == r#"{"z.a/漢[5]~\"\\":"first","a":"second"}"#
+    assert result.after == r#"{"z.a/漢[5]~\"\\":"start","a":"end"}"#
+}
+
+test "edits reject duplicate paths and require an opened writable source" {
+    let file = Snapshot { path: "item", text: "old", opened: true }
+    let change = Snapshot { path: "item", text: "new" }
+    assert (try plan_files([file.clone()], [])) is .Err(.Mismatch)
+    assert (try plan_files([file.clone(),file.clone()], [change.clone()])) is .Err(.Mismatch)
+    assert (try plan_files([file.clone()], [change.clone(),change.clone()])) is .Err(.Mismatch)
+    assert (try plan_files([Snapshot { opened: false, ..file.clone() }], [change.clone()])) is .Err(.Mismatch)
+    assert (try plan_files([Snapshot { writable: false, ..file.clone() }], [change.clone()])) is .Err(.Mismatch)
 }

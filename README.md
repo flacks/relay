@@ -6,7 +6,7 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. The [native tools](native/README.md) read the Peek board and save worker observations directly to SQLite. Python serves HTTP, runs model and Git adapters and coordinates the remaining database writes.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles the CLI, task rules, context selection and tool validation. The [native tools](native/README.md) read the Peek board, commit worker starts and edits to SQLite and pause interrupted runs. Python serves HTTP, runs model and Git adapters and coordinates the remaining database writes.
 
 ```sh
 blood check

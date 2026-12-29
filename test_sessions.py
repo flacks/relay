@@ -212,6 +212,33 @@ class Sessions(unittest.TestCase):
         self.assertEqual(view(finished)["session"]["turns"], 2)
         self.assertNotIn("Obsolete finding", str(view(finished)))
 
+    def test_thread_start_failure_pauses_without_calling_codex(self):
+        self.thread.return_value.start.side_effect = RuntimeError("unavailable")
+        paused = action(self.ready, "start", session="save", **LIVE)
+        self.assertTrue(paused["paused"])
+        self.assertEqual(paused["stage"], "Blocked")
+        self.assertIsNone(view(paused)["session"])
+        self.provider.saved_turn.assert_not_called()
+        self.thread.return_value.start.side_effect = None
+        done = self.launch(paused, "save", "resume")
+        self.assertEqual(done["stage"], "Review")
+        self.assertEqual(len(self.inputs), 1)
+
+    def test_failed_launcher_cannot_pause_a_replacement_run(self):
+        def replace():
+            self.thread.return_value.start.side_effect = None
+            active = view(self.ready)["task"]
+            stopped = action(active, "stop")
+            action(stopped, "resume", **LIVE)
+            raise OSError("previous launcher failed")
+
+        self.thread.return_value.start.side_effect = replace
+        current = action(self.ready, "start", **LIVE)
+        self.assertEqual(current["stage"], "Working")
+        self.assertEqual(current, view(self.ready)["task"])
+        self.assertEqual(self.thread.call_count, 2)
+        self.provider.complete.assert_not_called()
+
     def test_cli_and_failed_launch_preserve_consent(self):
         base = ["start", "1", "0", "--confirm-cloud"]
         for flags in (

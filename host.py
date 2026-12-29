@@ -1,6 +1,5 @@
 """Single-operator loopback host. Run the Blood engine on each state transition."""
 
-import difflib
 import gzip
 import hashlib
 import json
@@ -729,6 +728,11 @@ def init(seed=False, recover=True):
             "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, task INTEGER, kind TEXT, text TEXT, at INTEGER DEFAULT (unixepoch()))"
         )
         c.execute("CREATE INDEX IF NOT EXISTS by_task ON events(task,seq)")
+        # One receipt per task identifies a committed native start even when
+        # the worker process exits before its reply reaches this host.
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS worker_launches(task INTEGER PRIMARY KEY, run INTEGER NOT NULL, receipt TEXT NOT NULL)"
+        )
         c.execute(
             "CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, task INTEGER, project TEXT, state TEXT, text TEXT, rev INTEGER DEFAULT 0)"
         )
@@ -780,15 +784,22 @@ def init(seed=False, recover=True):
             new(c, "Canopy", "Check card sizing on mobile", assignment=adapters.LOCAL)
         if not recover:
             return
-        for row in c.execute("SELECT data FROM tasks").fetchall():
-            t = decode_task(row[0])
-            if t["stage"] == "Working":
-                apply(
-                    c,
-                    t,
-                    "interrupted",
-                    text="Service restarted. Check the last saved step before resuming.",
-                )
+        if WORKER is None:
+            # Source checkout without the native SQLite package.
+            for row in c.execute("SELECT data FROM tasks").fetchall():
+                t = decode_task(row[0])
+                if t["stage"] == "Working":
+                    apply(
+                        c,
+                        t,
+                        "interrupted",
+                        text="Service restarted. Check the last saved step before resuming.",
+                    )
+            return
+    # Release the schema transaction first. Recovery pauses all incomplete
+    # runs in one native commit before the host accepts requests.
+    if invoke([WORKER, DB, "recover"], matrix_projects()):
+        ALERTS.set()
 
 
 def session_head(c, tid):
@@ -861,7 +872,10 @@ def record(c, t, op, d, inspected=()):
         )
     # Capture the route at start. Recovery can run under different settings
     # and must never promote an interrupted simulation to a live alert.
-    if d["kind"] == "started":
+    if d["launch"]:
+        if d["kind"] != "started" or op not in ("start", "resume"):
+            raise ValueError("Unexpected worker launch.")
+        d["runId"] = seq
         if t["project"] in matrix_projects() and adapters.live(t["worker"]):
             c.execute("INSERT INTO matrix_runs VALUES(?)", (tid,))
     elif op == "stop":
@@ -1122,6 +1136,7 @@ def change(data):
             raise ValueError("Refresh the task and confirm its edit scope.")
         adapters.selection(current)
         adapters.check_route(current["worker"], data)
+        return schedule(data, current)
     with transaction(True) as c:
         if op in ("plan", "close-milestone"):
             return project_plan.change(c, data)
@@ -1218,14 +1233,6 @@ def change(data):
         if op not in PUBLIC:
             raise ValueError("Unknown action.")
         extra = {}
-        if dispatch:
-            info = session_info(c, tid) or {}
-            extra = {
-                "session": data.get("session", ""),
-                "sessionMode": info.get("mode", ""),
-                "sessionModel": info.get("model", ""),
-                "live": adapters.live(t["worker"]),
-            }
         if op == "accept" and t.get("commit"):
             run = last_start(c, tid)
             git_project.confirm(DB.parent, t, run, receipt(c, run), data.get("oid"))
@@ -1242,27 +1249,88 @@ def change(data):
                     "model",
                     "effort",
                     "speed",
-                    "confirm",
-                    "budget",
-                    "edit",
-                    "repair",
                     "text",
                 ]
                 if k in data
             },
         )
-        run_id = last_start(c, tid) if dispatch else 0
-        if dispatch and data.get("session") == "save":
-            c.execute(
-                "INSERT INTO codex_sessions(task,model) VALUES(?,?)", (tid, t["model"])
-            )
-        elif dispatch and data.get("session") == "temporary":
-            c.execute("DELETE FROM codex_sessions WHERE task=?", (tid,))
     if op == "accept" and related.enabled():
         related.WAKE.set()
-    if run_id:
-        threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
     return d["task"]
+
+
+def schedule(data, current):
+    # Scope, project and route were confirmed against this exact revision.
+    # Only the host can mark a route live or eligible for notifications.
+    tid = current["id"]
+    if data["rev"] != current["rev"]:
+        raise ValueError("Task changed. Refresh and try again.")
+    options = {
+        "session": data.get("session", ""),
+        "live": adapters.live(current["worker"]),
+        **{k: data[k] for k in ("confirm", "budget", "edit", "repair") if k in data},
+    }
+    if WORKER:
+        request = {"task": current, "rev": current["rev"], "op": data["op"], **options}
+        receipt = secrets.token_hex(16)
+        try:
+            with WORKER_LOCK:
+                d = invoke(
+                    [WORKER, DB, "launch"],
+                    {
+                        "request": request,
+                        "notify": current["project"] in matrix_projects(),
+                        "receipt": receipt,
+                    },
+                )
+            if type(d["runId"]) is not int or d["runId"] <= 0 or d["task"]["id"] != tid:
+                raise ValueError("Invalid launch reply.")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            with transaction(True) as c:
+                row = c.execute(
+                    "SELECT run FROM worker_launches WHERE task=? AND receipt=?",
+                    (tid, receipt),
+                ).fetchone()
+                if not row:
+                    raise
+                return pause_launch(c, tid, row[0])
+    else:
+        with transaction(True) as c:
+            if task(c, tid) != current:
+                raise ValueError("Task changed. Refresh and try again.")
+            info = session_info(c, tid) or {}
+            d = apply(
+                c,
+                current,
+                data["op"],
+                **options,
+                sessionMode=info.get("mode", ""),
+                sessionModel=info.get("model", ""),
+            )
+            if d["launch"] == "save":
+                c.execute(
+                    "INSERT INTO codex_sessions(task,model) VALUES(?,?)",
+                    (tid, current["model"]),
+                )
+            elif d["launch"] == "temporary":
+                c.execute("DELETE FROM codex_sessions WHERE task=?", (tid,))
+    run_id = d["runId"]
+    try:
+        threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
+    except (OSError, RuntimeError):
+        with transaction(True) as c:
+            return pause_launch(c, tid, run_id)
+    return d["task"]
+
+
+def pause_launch(c, tid, run_id):
+    # Never pause a replacement run if the operator already stopped and resumed.
+    active = task(c, tid)
+    if active["stage"] != "Working" or last_start(c, tid) != run_id:
+        return active
+    return apply(
+        c, active, "interrupted", text="Worker could not start. Resume to try again."
+    )["task"]
 
 
 def suggest(c, t, text, run=None, tests=()):
@@ -1507,32 +1575,6 @@ def inspect_task(args):
     return decision["result"]
 
 
-def update_files(c, tid, files, opened, changes, *, ranged=False):
-    diffs = []
-    next_files = files.copy()
-    for change in changes:
-        name = change["path"]
-        if name not in opened or name not in files or files[name] != next_files[name]:
-            raise ValueError("Invalid edit target.")
-        next_files[name] = change["text"]
-        if ranged:
-            # A normal diff would reveal adjacent lines the worker never requested.
-            # The review still gets an exact Git diff after independent checks.
-            diffs.append(f"Updated {name}. Read it again before another edit.")
-            continue
-        diffs.extend(
-            difflib.unified_diff(
-                files[name].splitlines(),
-                change["text"].splitlines(),
-                name,
-                name,
-                lineterm="",
-            )
-        )
-    c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(next_files), tid))
-    return "\n".join(diffs)
-
-
 def saved_reply(tid, run_id, request, head):
     def check_active(_target):
         # Recheck after opening the provider, outside any long-held DB lock.
@@ -1582,13 +1624,19 @@ def worker_reply(t, run_id, raw, files, opened, visible, checkpoint):
     if (
         state not in ("host", "saved")
         or d["error"]
-        or ((state == "saved") != (d["effect"] in ("read", "inspect", "recall")))
+        or (
+            (state == "saved") != (d["effect"] in ("read", "inspect", "recall", "edit"))
+        )
     ):
         raise ValueError("Unexpected worker response.")
     return state, d
 
 
 def grant(d, opened, visible, inspected):
+    if d["effect"] == "edit" and git_project.ranged(d["task"].get("scope")):
+        for row in d["changes"]:
+            visible.pop(row["path"], None)
+            opened.discard(row["path"])
     opened.update(d["opened"])
     if d["inspected"]:
         inspected.add(d["inspected"])
@@ -1696,47 +1744,26 @@ def work(tid, run_id, opened=None):
                 elif effect in ("read", "inspect"):
                     grant(d, opened, visible, inspected)
                     continue
-                elif effect in ("replace", "patch"):
-                    changes = (
-                        d["changes"]
-                        if effect == "patch"
-                        else [{"path": step["path"], "text": d["result"]}]
-                    )
-                    candidate = {
-                        **files,
-                        **{row["path"]: row["text"] for row in changes},
-                    }
+                elif effect == "edit":
+                    # Only source checkouts without relay-worker reach here.
+                    stored = c.execute(
+                        "SELECT files FROM tasks WHERE id=?", (tid,)
+                    ).fetchone()[0]
+                    if list(json.loads(stored).items()) != list(files.items()):
+                        raise ValueError("Worker files changed.")
+                    changes = {row["path"]: row["text"] for row in d["changes"]}
                     if (
-                        not ranged
-                        and t.get("repository")
-                        and not fits_repository(candidate, t["scope"])
+                        not changes
+                        or len(changes) != len(d["changes"])
+                        or not changes.keys() <= files.keys() & opened
                     ):
-                        apply(
-                            c,
-                            t,
-                            "failed",
-                            text="Keep edit targets and paths within 11,000 UTF-8 bytes.",
-                        )
-                        return
-                    if git_project.is_pinned(t) and not valid_edit(
-                        t["project"],
-                        candidate,
-                        t.get("scope", ""),
-                    ):
-                        apply(
-                            c,
-                            t,
-                            "failed",
-                            text="Use LF text and keep editable files and paths within 128 KiB."
-                            if ranged
-                            else "Use LF text and keep the editable files within 13,000 bytes combined.",
-                        )
-                        return
-                    result = update_files(c, tid, files, opened, changes, ranged=ranged)
-                    if ranged:
-                        for row in changes:
-                            visible.pop(row["path"], None)
-                            opened.discard(row["path"])
+                        raise ValueError("Invalid edit target.")
+                    c.execute(
+                        "UPDATE tasks SET files=? WHERE id=?",
+                        (dump(files | changes), tid),
+                    )
+                    grant(d, opened, visible, inspected)
+                    continue
                 else:
                     return
                 apply(c, t, "observed", text=result)

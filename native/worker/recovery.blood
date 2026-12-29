@@ -1,0 +1,66 @@
+namespace relay
+
+@derive(std.Json)
+priv struct RecoveryAlert {
+    ID: str
+    Project: str
+    Reason: str
+}
+
+// A restart cannot tell whether a provider already completed the pending
+// turn. Preserve the last confirmed cutoff for a fork, never replay a call.
+priv fn interrupt(mut db: bsqlite.Database, job: Task, projects: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let d = act(Input { op: "interrupted", task: job.clone(), rev: job.rev,
+        text: "Service restarted. Check the last saved step before resuming." })
+    if !d.error.is_empty() || !d.task.paused || !d.uncertainTurn || d.kind != "paused" ||
+        d.task.stage != "Blocked" || d.alert != "Intervention required" {
+        fail bsqlite.Error.Mismatch
+    }
+    let _ = db.exec_params("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", [.Int(id)])?
+    let _ = db.exec_params("DELETE FROM codex_sessions WHERE task=? AND turns=0", [.Int(id)])?
+    let saved = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(d.task)), .Int(id)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,d.kind,d.text)?
+    let event = db.last_insert_rowid()
+    let alert = RecoveryAlert { ID: "relay-$event", Project: job.project.clone(), Reason: d.alert.clone() }
+    let inserted = db.exec_params("INSERT INTO previews(task,channel,data) VALUES(?,'Matrix',?)",
+        [.Int(id), bsqlite.OwnedVal.text(std.json.encode(alert))])?
+    if inserted != 1 { fail bsqlite.Error.Mismatch }
+    let preview = db.last_insert_rowid()
+    // Both the original run and the current route must allow delivery.
+    let eligible = db.exec_params("DELETE FROM matrix_runs WHERE task=?", [.Int(id)])?
+    if eligible == 1 && projects.contains(job.project) {
+        let queued = db.exec_params("INSERT INTO matrix_outbox(preview) VALUES(?)", [.Int(preview)])?
+        if queued != 1 { fail bsqlite.Error.Mismatch }
+    }
+}
+
+fn recover(path: str, projects: Vec<str>) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = begin_write(path,0)?
+    defer bsqlite.Database.close(move db)
+    let last: i64 = 0
+    let count: u64 = 0
+    // Keyset paging bounds memory independently of the size of the archive.
+    // Never fetch task files, provider transcripts or the activity log.
+    loop {
+        let page = db.query_params("SELECT id,data FROM tasks WHERE id>? ORDER BY id LIMIT 32", [.Int(last)])?
+        if page.len() == 0 { break }
+        for row in page.rows {
+            let .Some(id) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(data) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+            if id <= last { fail bsqlite.Error.Mismatch }
+            last = id
+            let job = stored_task(data)?
+            if job.stage != "Working" { continue }
+            if job.id.to_i64() != id { fail bsqlite.Error.Mismatch }
+            interrupt(mut db,job,projects)?
+            count += 1
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    count
+}

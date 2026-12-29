@@ -90,6 +90,7 @@ struct Decision {
     summary: str = ""
     following: Vec<Event> = []
     effect: str = ""
+    launch: str = ""
     alert: str = ""
     correction: bool = false
     uncertainTurn: bool = false
@@ -238,11 +239,123 @@ fn with_evidence(move d: Decision, prior: Vec<Event>) -> Decision {
     d
 }
 
-// A pure read already has its evidence. Return both events in order and
-// advance the same two revisions as a tool followed by a host observation.
-// Only the host can confirm edits, external results or a checkout.
+priv fn diff_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let lines = text.split("\n")
+    if text.ends_with("\n") {
+        let _ = lines.pop() ?? ""
+    } else {
+        let last = lines.len()-1
+        lines[last].push("\n\\ No newline at end of file")
+    }
+    lines
+}
+
+priv fn diff_range(start: u64, end: u64) -> str {
+    let count = end-start
+    if count == 0 { return "$start,0" }
+    if count == 1 { return "${start+1}" }
+    "${start+1},$count"
+}
+
+// A single hunk keeps the work linear even for repeated lines. Only use
+// this for whole-file grants, as context may include unrequested lines.
+fn edit_evidence(path: str, before: str, after: str) -> str {
+    if before == after { return "" }
+    let old = diff_lines(before)
+    let new = diff_lines(after)
+    let first: u64 = 0
+    let a = old.len()
+    let b = new.len()
+    while first < a && first < b && old[first] == new[first] { first += 1 }
+    while a > first && b > first && old[a-1] == new[b-1] {
+        a -= 1
+        b -= 1
+    }
+    let start = if first > 3 { first-3 } else { 0 }
+    let tail = std.num.min(old.len()-a,3)
+    let out = "--- $path\n+++ $path\n@@ -${diff_range(start,a+tail)} +${diff_range(start,b+tail)} @@"
+    for i in start..first { out.push("\n ${old[i]}") }
+    for i in first..a { out.push("\n-${old[i]}") }
+    for i in first..b { out.push("\n+${new[i]}") }
+    for i in a..a+tail { out.push("\n ${old[i]}") }
+    out
+}
+
+// Validate the complete post-edit snapshot, including untouched writable
+// files. Read-only context has its own budget and never becomes a target.
+fn edit_limit(job: Task, files: Vec<Snapshot>, changes: Vec<Snapshot>) -> str {
+    if job.project != "Relay docs" && !pinned_code(job) && job.repository.is_empty() { return "" }
+    let limited = ranged(job)
+    let size: u64 = 0
+    let paths: u64 = 0
+    let names: u64 = 0
+    let invalid_text = false
+    for file in files {
+        if !file.writable { continue }
+        let body = file.text.clone()
+        for change in changes {
+            if change.path == file.path {
+                body = change.text.clone()
+                break
+            }
+        }
+        size += body.len()
+        paths += file.path.len()
+        if limited || selected_scope(job.scope) {
+            for _ in file.path.chars() { names += 1 }
+        }
+        for c in body.chars() {
+            if (c < 32 && c != 9 && c != 10) || c == 127 {
+                invalid_text = true
+                break
+            }
+        }
+    }
+    if !limited && !job.repository.is_empty() && size + paths > 11000 {
+        return "Keep edit targets and paths within 11,000 UTF-8 bytes."
+    }
+    if limited {
+        if invalid_text || size + names > 131072 {
+            return "Use LF text and keep editable files and paths within 128 KiB."
+        }
+    } else if invalid_text || size + names > 13000 {
+        return "Use LF text and keep the editable files within 13,000 bytes combined."
+    }
+    ""
+}
+
+priv fn edited(move d: Decision, input: Input) -> Decision {
+    if d.effect == "replace" {
+        d.changes.push(Snapshot { path: d.step.path.clone(), text: d.result.clone() })
+    }
+    let reason = edit_limit(d.task,input.snapshots,d.changes)
+    if !reason.is_empty() { return check_result(d.task,"failed",reason,"") }
+    let evidence = Vec.new<str>()
+    for change in d.changes {
+        if ranged(d.task) {
+            // A diff would disclose adjacent lines the worker never opened.
+            evidence.push("Updated ${change.path}. Read it again before another edit.")
+            continue
+        }
+        for file in input.snapshots {
+            if file.path == change.path {
+                evidence.push(edit_evidence(change.path,file.text,change.text))
+                break
+            }
+        }
+    }
+    d.step = Step {}
+    d.effect = "edit"
+    d.result = std.text.join(evidence,"\n")
+    with_evidence(move d,input.events)
+}
+
+// Local tool actions advance the same two revisions as a tool followed
+// by a host observation. External checks still need independent evidence.
 fn worker_turn(job: Task, input: Input) -> Decision {
     let d = answer(job, worker_json(input.text), input.snapshots)
+    if d.effect == "patch" || d.effect == "replace" { return edited(move d,input) }
     if d.effect == "read" || d.effect == "inspect" {
         return with_evidence(move d,input.events)
     }
@@ -480,7 +593,8 @@ fn act(input: Input) -> Decision {
         let local_repair = (job.project=="Folio" || job.project=="Parcel") && job.worker=="strata"
         job.repair = input.repair && input.edit && (local_repair || pinned_code(job))
         let prefix = if resuming { "Resumed · " } else { "" }
-        return Decision { kind: "started", text: "$prefix${route(job)} · ${job.budget} calls${session_note(input)}", task: job, effect: "generate" }
+        let launch = if input.session.is_empty() { "once" } else { input.session.clone() }
+        return Decision { kind: "started", launch, text: "$prefix${route(job)} · ${job.budget} calls${session_note(input)}", task: job, effect: "generate" }
     }
     if op == "stop" && running {
         return Decision { alert: "", uncertainTurn: true, ..pause(job, "Stopped. Late responses will be ignored.") }

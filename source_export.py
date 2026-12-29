@@ -102,6 +102,8 @@ NATIVE_FILES = [
     "native/package.blood",
     "native/worker/main.blood",
     "native/worker/package.blood",
+    "native/worker/recovery.blood",
+    "native/worker/launch.blood",
     "native/worker/storage.blood",
     "test_worker_store.py",
     "peek/README.md",
@@ -159,9 +161,9 @@ ROUTES = {
         ),
         (
             "Task copy",
-            "host.py",
-            "def update_files(",
-            "The host collects all replacements before writing the task copy to SQLite.",
+            "native/worker/storage.blood",
+            "fn save_observation(",
+            "Blood commits all replacements, activity and the session checkpoint together.",
         ),
         (
             "Verify",

@@ -603,6 +603,10 @@ const assert = require("node:assert/strict");
       const showCard = (call) => call.fulfill({ json: card });
       const showSettings = (call) => call.fulfill({ json: settings });
       const stub = (call) => call.fulfill({ json: card.task });
+      // Context auto-searches for guides on Ready tasks. The real fixture
+      // is already in Review, so keep that request on the simulated card.
+      const noGuides = (call) => call.fulfill({ json: [] });
+      await p.route("**/api/guides", noGuides);
       await p.route("**/api/action", stub);
       await p.route(taskUrl, showCard);
       await p.route("**/api/settings", showSettings);
@@ -679,6 +683,7 @@ const assert = require("node:assert/strict");
       await p.unroute("**/api/settings", showSettings);
       await p.unroute(taskUrl, showCard);
       await p.unroute("**/api/action", stub);
+      await p.unroute("**/api/guides", noGuides);
       await viewport(390);
       console.log("Codex save, continuation, fork consent and detach passed");
     }

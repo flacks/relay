@@ -182,6 +182,7 @@ body.source {
   margin-top: 5px;
 }
 #viewer {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -191,6 +192,7 @@ body.source {
 }
 #guides {
   display: flex;
+  flex-shrink: 0;
   gap: 24px;
   align-items: center;
   min-height: 54px;
@@ -201,6 +203,21 @@ body.source {
   font-weight: 550;
   padding: 16px 0 13px;
   border-bottom: 2px solid transparent;
+}
+/* The file browser can leave a narrow viewer on a wide display. */
+@container (max-width: 665px) {
+  #guides {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0 6px;
+  }
+  .source .route {
+    min-height: 42px;
+    padding: 7px 0;
+    font-size: clamp(12px, 3.8cqi, 14px);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
 }
 .source .route:hover,
 .source .route[aria-current] {
@@ -455,15 +472,6 @@ body.source {
   }
   #viewer {
     padding: 0 12px 10px;
-  }
-  #guides {
-    gap: 8px;
-    justify-content: space-between;
-    min-height: 46px;
-  }
-  .source .route {
-    font-size: 12px;
-    padding: 12px 0;
   }
   #map {
     margin: 8px 0 12px;

@@ -106,3 +106,23 @@ The Python host uses the binary beside `host.py` or in `build/`. A configured
 Codex route with an unavailable client stays unavailable. Offline simulation
 does not require the client. The wire tests use disposable sockets and
 scripted responses, with no sign-in or model requests.
+
+## Strata, SubQ and local embeddings
+
+```sh
+mkdir -p build
+(cd native/http && blood check && blood test && blood build --release -o ../../build/relay-http)
+python3 -m unittest test_http test_learning
+```
+
+The host passes the configured URL and one request to `relay-http` over a
+pipe. Blood checks the destination, constructs the JSON and reads only the
+selected chat credential. The credential must be a regular file up to 8 KiB.
+For embeddings, only the accepted correction texts go to the configured
+Ollama endpoint at `/api/embed`. No bearer token accompanies them.
+
+Blood pipes the URL, headers and JSON into curl for
+HTTPS or literal IPv4 loopback. The client ignores curl configuration files
+and proxy variables, rejects redirects and accepts only successful, bounded
+JSON replies. A failed live request stops there. Tests use disposable HTTP
+listeners on loopback and temporary credentials.

@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import host
+import provider_http
+from test_http import http_server
 from test_retrieval import PROJECT, action, view
 
 RULE = "Use a fixed clock."
@@ -277,35 +279,28 @@ class Learning(unittest.TestCase):
         self.assertNotIn(RIGHT, view(self.new("Next"))["context"])
         self.assertEqual(self.related(), [])
 
+    @unittest.skipUnless(provider_http.BINARY, "Build the native HTTP client first")
     def test_private_endpoint_gets_correction_text_only(self):
-        with (
-            patch.dict(os.environ, RELAY_EMBED_URL="http://127.0.0.1:11434/api/embed"),
-            patch("urllib.request.build_opener") as build,
-        ):
-            opener = build.return_value
-            response = opener.open.return_value.__enter__.return_value
-            response.read.return_value = (
-                b'{"model":"nomic-embed-text","embeddings":[[0,1],[1,0]]}'
-            )
+        reply = {"model": "nomic-embed-text:latest", "embeddings": [[0, 1], [1, 0]]}
+        with http_server(reply) as (url, calls):
+            os.environ["RELAY_EMBED_URL"] = url + "/api/embed"
             self.assertEqual(host.related.scores([LEFT, RIGHT]), [0])
-            req = opener.open.call_args.args[0]
-            self.assertEqual(req.full_url, os.environ["RELAY_EMBED_URL"])
-            self.assertEqual(
-                json.loads(req.data),
-                {
-                    "input": ["clustering: " + t for t in (LEFT, RIGHT)],
-                    "model": "nomic-embed-text",
-                    "truncate": False,
-                    "keep_alive": "1m",
-                },
-            )
-            self.assertFalse(req.has_header("Authorization"))
-            self.assertEqual(build.call_args.args[0].proxies, {})
-            self.assertIsNone(build.call_args.args[1].redirect_request())
             os.environ["RELAY_EMBED_URL"] = "http://example.test/api/embed"
             with self.assertRaises(ValueError):
                 host.related.embed([LEFT, RIGHT])
-            opener.open.assert_called_once()
+        (call,) = calls
+        path, headers, data = call
+        self.assertEqual(path, "/api/embed")
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(
+            json.loads(data),
+            {
+                "input": ["clustering: " + t for t in (LEFT, RIGHT)],
+                "model": "nomic-embed-text",
+                "truncate": False,
+                "keep_alive": "1m",
+            },
+        )
 
     def test_only_repeated_accepted_corrections_in_one_project_are_proposed(self):
         first = action(self.corrected(self.new("Early")), "accept")

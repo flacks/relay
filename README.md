@@ -6,14 +6,16 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles task rules, context, tools and the Codex protocol. The [native tools](native/README.md) read Peek, commit starts and edits to SQLite and pause interrupted runs. Python serves HTTP and coordinates workers, Git and remaining writes.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood), Clang, Python 3.12+, Git and curl. Blood handles task rules, context, tools and model requests. [Native tools](native/README.md) serve Peek, save starts and edits and pause interrupted runs. Python serves HTTP and coordinates workers, Git and other writes.
 
 ```sh
 blood check
 blood test
 blood build --release -o relay
 mkdir -p build
-(cd native/codex && blood build --release -o ../../build/relay-codex)
+for p in codex http; do
+  (cd native/$p && blood build --release -o ../../build/relay-$p)
+done
 python3 -m unittest -v
 python3 host.py
 ```
@@ -62,7 +64,7 @@ Configure the host process for each live connection. Check the destination shown
 - **Strata** uses `RELAY_STRATA=live`, the local chat completions URL in `RELAY_STRATA_URL` and the `strata` credential.
 - **SubQ** uses the proxy’s chat completions URL in `RELAY_SUBQ_URL` and the `subq` credential. The proxy forwards requests to SubQ.
 
-For Strata and SubQ, use HTTPS or `http://127.0.0.1:PORT` with the full endpoint path. Supply each bare bearer token in the named file via systemd `LoadCredential=` or a private `CREDENTIALS_DIRECTORY`. Keep credentials out of Git. OpenAI turns are temporary by default. In **Start worker**, choose **Keep a Codex session** to reuse earlier prompts, code and tool results. **Fork Codex history** pins the latest saved turn for an independent follow-up. See `PROJECTS.md` for retention and recovery. Relay handles the task tools.
+Strata and SubQ require `relay-http`. Use HTTPS or `http://127.0.0.1:PORT` with the full endpoint path. Supply each bare bearer token in the named file via systemd `LoadCredential=` or a private `CREDENTIALS_DIRECTORY`. Keep credentials out of Git. OpenAI turns are temporary by default. In **Start worker**, choose **Keep a Codex session** to reuse earlier prompts, code and tool results. **Fork Codex history** pins the latest saved turn for an independent follow-up. See `PROJECTS.md` for retention and recovery. Relay handles the task tools.
 
 ## Peek and the source map
 

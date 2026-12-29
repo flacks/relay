@@ -6,11 +6,10 @@ import re
 import socket
 import threading
 import time
-import urllib.request
-from pathlib import Path
 
 import codex_rpc
 import git_project
+import provider_http
 
 STRATA = "qwen4-35b-a3b"
 MODELS = {
@@ -180,26 +179,7 @@ def completion(worker, data, *, on_open=None):
                 data["input"],
                 on_open=on_open,
             )
-    key = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / worker).read_text().strip()
-    url = os.environ["RELAY_" + worker.upper() + "_URL"]
-    if not key or not url.startswith(("https://", "http://127.0.0.1:")):
-        raise ValueError("Provider configuration unavailable.")
-    req = urllib.request.Request(
-        url,
-        json.dumps(data).encode(),
-        {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
-
-    class FixedEndpoint(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args):
-            return None
-
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), FixedEndpoint()
-    )
-    with opener.open(req, timeout=150) as r:
-        reply = json.loads(r.read(256000))
-    return reply["choices"][0]["message"]["content"].strip()
+    return provider_http.request(worker, data)
 
 
 def matrix_preview(project, reason, ticket):

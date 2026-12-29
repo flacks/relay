@@ -1,17 +1,14 @@
 """Private, optional paraphrase candidates. Only a human can join two reviews."""
 
 import hashlib
-import json
 import math
 import os
 import sqlite3
 import threading
-import urllib.request
-from urllib.parse import urlsplit
 
 import learning
+import provider_http
 
-MODEL = "nomic-embed-text"
 THRESHOLD = 850  # cosine similarity in thousandths, rounded down
 WAKE = threading.Event()
 
@@ -30,40 +27,8 @@ def init(c):
         score INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(older,newer))""")
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
 def embed(texts):
-    url = os.environ["RELAY_EMBED_URL"]
-    parts = urlsplit(url)
-    if (
-        parts.path != "/api/embed"
-        or parts.username is not None
-        or parts.query
-        or parts.fragment
-        or not (
-            parts.scheme == "https"
-            or (parts.scheme == "http" and parts.hostname == "127.0.0.1")
-        )
-    ):
-        raise ValueError("Configure a private Ollama endpoint.")
-    data = {
-        "model": MODEL,
-        "input": ["clustering: " + t for t in texts],
-        "truncate": False,
-        "keep_alive": "1m",
-    }
-    req = urllib.request.Request(
-        url, json.dumps(data).encode(), {"Content-Type": "application/json"}
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(req, timeout=12) as response:
-        body = json.loads(response.read(512 * 1024))
-    if body["model"] not in (MODEL, MODEL + ":latest"):
-        raise ValueError("Unexpected embedding model.")
-    return body["embeddings"]
+    return provider_http.request("embed", texts)
 
 
 def scores(texts):

@@ -1,0 +1,107 @@
+namespace provider
+
+// Curl's quoted config format interprets backslashes. Escape those first
+// so JSON escapes reach the server intact. Each option occupies one line.
+priv fn quoted(text: str) -> str fails { Unavailable } {
+    for c in text.chars() {
+        if c < 32 || c == 127 { fail Unavailable {} }
+    }
+    text.replace("\\","\\\\").replace("\"","\\\"")
+}
+
+priv fn post_config(url: str, token: str, body: str, embedding: bool) -> str fails { Unavailable } {
+    // A data-binary value starting with @ would be read as a local file.
+    if !body.starts_with("{") || !body.ends_with("}") { fail Unavailable {} }
+    let config = "url = \"${quoted(url)?}\"\nheader = \"Content-Type: application/json\"\n"
+    if !embedding {
+        if token.is_empty() { fail Unavailable {} }
+        for c in token.chars() {
+            if c < 33 || c > 126 { fail Unavailable {} }
+        }
+        config.push("header = \"Authorization: Bearer ${quoted(token)?}\"\n")
+    }
+    config.push("data-binary = \"${quoted(body)?}\"\n")
+    config
+}
+
+// Keep stdout raw until the status has been separated from the body.
+// Process.run and IoChild.close would silently replace invalid UTF-8.
+priv fn exchange(mut child: std.sys.IoChild, config: str, limit: u64) -> str
+    needs { std.sys.Process } fails { Unavailable } {
+    child.write_all(config) catch { _ => fail Unavailable {} }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut out) catch { _ => fail Unavailable {} }
+        if out.len() > limit + 3 { fail Unavailable {} }
+        if n == 0 { break }
+    }
+    response_body(out)?
+}
+
+priv fn response_body(out: std.bytes.Bytes) -> str fails { Unavailable } {
+    if out.len() <= 3 { fail Unavailable {} }
+    let end = out.len()-3
+    let status = out.view_range(end,out.len())
+    if status[0] != '2' || status[1] < '0' || status[1] > '9' ||
+        status[2] < '0' || status[2] > '9' { fail Unavailable {} }
+    out.to_str_range(0,end) catch { _ => fail Unavailable {} }
+}
+
+priv fn post(url: str, token: str, body: str, embedding: bool) -> str
+    needs { std.sys.Process } fails { Unavailable } {
+    let config = post_config(url,token,body,embedding)?
+    let seconds: u64 = if embedding { 12 } else { 150 }
+    let limit: u64 = if embedding { 524288 } else { 256000 }
+    let protocol = if url.starts_with("https://") {
+        "=https"
+    } else if url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/") {
+        "=http"
+    } else { fail Unavailable {} }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q","--noproxy","*","--globoff","--proto",protocol,
+        "--max-time","$seconds","--silent","--fail","--max-filesize","$limit",
+        "--config","-","--write-out","%{response_code}"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = (seconds+2)*1_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd,pipes) catch { _ => fail Unavailable {} }
+    let body_text = exchange(mut child,config,limit) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    let status = child.close_exit() catch { _ => fail Unavailable {} }
+    if status != (.Code { code: 0 }) { fail Unavailable {} }
+    body_text
+}
+
+test "only completions carry a bearer header and config has no raw data directives" {
+    let url = "https://example.invalid/api"
+    let body = r#"{"input":"Δ\nheader = \"other\""}"#
+    let chat = post_config(url,"sample",body,false)?
+    assert chat.contains("Authorization: Bearer sample")
+    assert chat.lines().len() == 4
+    let embed = post_config(url,"sample",body,true)?
+    assert !embed.contains("sample") && !embed.contains("Authorization")
+    assert (try post_config(url,"bad\nheader",body,false)) is .Err(_)
+    assert (try post_config(url,"bad é",body,false)) is .Err(_)
+    assert (try post_config(url,"","@path",true)) is .Err(_)
+    assert (try post_config(url,"","{\n}",true)) is .Err(_)
+}
+
+test "response requires UTF-8 and a successful three-digit status trailer" {
+    let ok = std.bytes.Bytes.new()
+    ok.push_bytes(b"{}201")
+    assert response_body(ok)? == "{}"
+    for value in ["", "200", "{}302", "{}500", "{}2x0"] {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(value)
+        assert (try response_body(out)) is .Err(_)
+    }
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes([255u8,'2','0','0'])
+    assert (try response_body(bad)) is .Err(_)
+}

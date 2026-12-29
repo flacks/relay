@@ -1,0 +1,6 @@
+Package {
+    name: "provider"
+    src: "."
+    entry: "provider.main"
+    ffi: Ffi {}
+}

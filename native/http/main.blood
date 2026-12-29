@@ -1,0 +1,134 @@
+namespace provider
+
+@derive(Copy)
+struct Unavailable {}
+
+@derive(std.Json)
+struct Request { worker: str, url: str, payload: std.json.Value }
+
+@derive(std.Json)
+struct Message { role: str, content: str }
+@derive(std.Json)
+struct Chat { model: str, messages: Vec<Message>, max_tokens: u64, stream: bool }
+@derive(std.Json)
+struct Content { content: str }
+@derive(std.Json)
+struct Choice { message: Content }
+@derive(std.Json)
+struct Reply { choices: Vec<Choice> }
+
+@derive(std.Json)
+struct Embedding {
+    model: str = "nomic-embed-text"
+    input: Vec<str>
+    truncate: bool = false
+    keep_alive: str = "1m"
+}
+@derive(std.Json)
+struct Vectors { model: str, embeddings: Vec<Vec<f64>> }
+
+// Inspect the endpoint exactly as configured. Do not normalize a shorthand
+// address into loopback or rewrite the path for an embedding request.
+fn permitted(url: str, embedding: bool) -> bool {
+    let address = std.url.parse_view(url) catch { std.Malformed { .. } => return false }
+    if address.host.is_empty() || url.contains("@") || address.fragment.is_some() || address.port == .Some(0) {
+        return false
+    }
+    if address.scheme != "https" {
+        if address.scheme != "http" || address.host != "127.0.0.1" { return false }
+        if !embedding && address.port.is_none() { return false }
+    }
+    !embedding || (address.path == "/api/embed" && address.query.is_none())
+}
+
+fn chat_body(job: Request) -> str fails { Unavailable } {
+    let model = match job.worker {
+        "strata" => "qwen4-35b-a3b"
+        "subq" => "subq-savant-1.5"
+        _ => fail Unavailable {}
+    }
+    let chat = std.json.decode<Chat>(job.payload.encode()) catch { _ => fail Unavailable {} }
+    if chat.model != model || chat.stream || chat.max_tokens == 0 || chat.max_tokens > 1800 {
+        fail Unavailable {}
+    }
+    // Worker prompts have one user message. Source questions prepend instructions.
+    let n = chat.messages.len()
+    if n < 1 || n > 2 || chat.messages[n-1].role != "user" { fail Unavailable {} }
+    if n == 2 && chat.messages[0].role != "system" { fail Unavailable {} }
+    std.json.encode(chat)
+}
+
+fn credential(worker: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Unavailable } {
+    let .Some(root) = std.sys.Env.var("CREDENTIALS_DIRECTORY") else { fail Unavailable {} }
+    if root.is_empty() { fail Unavailable {} }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root,worker),8192) catch { _ => fail Unavailable {} }
+    let text = bytes.to_str() catch { _ => fail Unavailable {} }
+    let token = text.trim()
+    if token.is_empty() { fail Unavailable {} }
+    token
+}
+
+fn complete(job: Request) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let body = chat_body(job)?
+    let token = credential(job.worker)?
+    let raw = post(job.url,token,body,false)?
+    let reply = std.json.decode<Reply>(raw) catch { _ => fail Unavailable {} }
+    if reply.choices.is_empty() { fail Unavailable {} }
+    let text = reply.choices[0].message.content.trim()
+    if text.is_empty() { fail Unavailable {} }
+    std.json.encode(text)
+}
+
+fn embed(job: Request) -> str needs { std.sys.Process } fails { Unavailable } {
+    let texts = std.json.decode<Vec<str>>(job.payload.encode()) catch { _ => fail Unavailable {} }
+    if texts.is_empty() { fail Unavailable {} }
+    let input = Vec.new<str>()
+    for text in texts { input.push("clustering: $text") }
+    let request = Embedding { input }
+    let raw = post(job.url,"",std.json.encode(request),true)?
+    let reply = std.json.decode<Vectors>(raw) catch { _ => fail Unavailable {} }
+    if reply.model != request.model && reply.model != "${request.model}:latest" { fail Unavailable {} }
+    if reply.embeddings.len() != request.input.len() { fail Unavailable {} }
+    std.json.encode(reply.embeddings)
+}
+
+fn run() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unavailable } {
+    let bytes = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail Unavailable {} }
+    let raw = bytes.to_str() catch { _ => fail Unavailable {} }
+    let job = std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+    let embedding = job.worker == "embed"
+    if !permitted(job.url,embedding) { fail Unavailable {} }
+    if embedding { return embed(job)? }
+    complete(job)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let answer = run() catch { Unavailable {} => return 1 }
+        std.sys.Stdio.write_out(answer) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+test "only TLS or literal loopback and only the configured embedding path" {
+    assert permitted("https://model.example/v1/chat/completions",false)
+    assert permitted("https://[::1]:11434/api/embed",true)
+    assert permitted("http://127.0.0.1:80/api/embed",true)
+    for url in ["http://127.1/api/embed","http://outside.test/api/embed","https:///api/embed",
+                "https://name@host/api/embed","http://127.0.0.1:0/api/embed","http://127.0.0.1:65536/api/embed",
+                "https://host/api/embed#fragment","https://host/\n/api/embed"] {
+        assert !permitted(url,true)
+        assert !permitted(url,false)
+    }
+    assert !permitted("https://host/api/embed?model=other",true)
+    assert !permitted("https://host/api/chat",true)
+}
+
+test "reject an unexpected worker or model before reading any credential" {
+    let payload = std.json.Value.parse(r#"{"model":"subq-savant-1.5","messages":[{"role":"user","content":"Hi"}],"max_tokens":1400,"stream":false}"#)?
+    for worker in ["../subq","strata","openai"] {
+        assert (try chat_body(Request { worker: worker.clone(), url: "", payload: payload.clone() })) is .Err(_)
+    }
+    let job = Request { worker: "subq", url: "", payload }
+    assert chat_body(job)? == job.payload.encode()
+}

@@ -68,7 +68,8 @@ let tasks = [],
   tab = "Activity",
   seq = 0,
   toastTimer;
-const drafts = new Map();
+const drafts = new Map(),
+  sending = new Set();
 const current = () => item?.task;
 const say = (text) => {
   clearTimeout(toastTimer);
@@ -112,11 +113,18 @@ async function loadBoard() {
   } catch {
     return;
   }
-  // Only the projection changes. Don't refetch the selected task or
-  // replace its detail panel, drafts or selection when the module arrives.
+  // Reuse the loaded task when the module arrives. Leave active
+  // selections and open dialogs alone, just as on a live update.
   const view = boardView();
   nav(view);
   if (mode !== "Learning") list(view);
+  if (
+    current() &&
+    !loading &&
+    mayRefresh() &&
+    ["Activity", "Changes"].includes(tab)
+  )
+    detail({ live: true });
 }
 
 function browserBoard(input) {
@@ -172,36 +180,44 @@ function boardView() {
     })),
   };
   if (!started && cfg.peek) loadBoard();
-  if (surface) {
+  return boardProjection(input);
+}
+
+// Each operation is stateless. Copy the borrowed bytes before another
+// edit, and cache only the board snapshot, never an activity or report.
+function projectSurface(input, valid) {
+  if (!surface) return null;
+  try {
     const snapshot = JSON.stringify(input);
     if (snapshot === lastSnapshot) return lastView;
-    try {
-      if (!surface.edit(performance.now(), 0n, 0, 0, 0, snapshot))
-        throw Error();
-      const view = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(surface.projection()),
-      );
-      if (
-        view.open + view.done !== tasks.length ||
-        !Array.isArray(view.projects) ||
-        !Array.isArray(view.groups) ||
-        !view.groups.every(
-          (g) => Number.isInteger(g.count) && Array.isArray(g.rows),
-        )
-      )
-        throw Error();
+    if (!surface.edit(performance.now(), 0n, 0, 0, 0, snapshot)) return null;
+    const view = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(surface.projection()),
+    );
+    if (!valid(view)) return null;
+    if (input.op === "board") {
       lastSnapshot = snapshot;
       lastView = view;
-      queue.dataset.engine = "blood";
-      return view;
-    } catch {
-      if (!surface.dead) surface.close();
-      surface = null;
-      lastSnapshot = lastView = null;
     }
+    return view;
+  } catch {
+    if (!surface.dead) surface.close();
+    surface = lastSnapshot = lastView = null;
+    return null;
   }
-  queue.dataset.engine = "browser";
-  return browserBoard(input);
+}
+
+function boardProjection(input) {
+  const view = projectSurface(
+    input,
+    (v) =>
+      v.open + v.done === tasks.length &&
+      Array.isArray(v.projects) &&
+      Array.isArray(v.groups) &&
+      v.groups.every((g) => Number.isInteger(g.count) && Array.isArray(g.rows)),
+  );
+  queue.dataset.engine = view ? "blood" : "browser";
+  return view || browserBoard(input);
 }
 
 // Leave focus, open pickers and scroll position alone on unchanged polls.
@@ -650,19 +666,75 @@ function investigation(t) {
     <small>Read only · ${info.revision === cfg.source ? "Saved with this task" : "Earlier snapshot · saved lines preserved"}</small>
   </section>`;
 }
-function activity(t) {
+// Activity uses positions in one chronological snapshot. Pair only adjacent
+// tool/evidence rows. Global event IDs can have gaps on a busy board.
+const tools = new Set(["read", "edit", "recall", "search", "list", "history"]);
+function browserActivity({ kinds, stage, pending, more, suggested }) {
+  const last = kinds.lastIndexOf("started");
+  let report = kinds.lastIndexOf("report");
+  let checks = kinds.findLastIndex((k) => k === "checks" || k === "findings");
+  let suggestion = kinds.lastIndexOf("suggestion");
+  if (!["Review", "Done"].includes(stage) || report <= last || checks <= last)
+    report = checks = -1;
+  if (report < 0 || suggestion <= last || !suggested.includes(suggestion))
+    suggestion = -1;
+  const skip = new Set([
+    report,
+    checks,
+    suggestion,
+    pending ? kinds.lastIndexOf("scope-request") : -1,
+  ]);
+  const feed = [];
+  for (let row = 0; row < kinds.length; row++) {
+    if (skip.has(row)) continue;
+    const paired = tools.has(kinds[row]) && kinds[row + 1] === "evidence";
+    feed.push({ row, output: paired ? row + 1 : -1 });
+    if (paired) row++;
+  }
+  return {
+    report,
+    checks,
+    suggestion,
+    feed: feed.reverse(),
+    searchable: more || kinds.length > 12,
+    testing: kinds.at(-1) === "testing",
+  };
+}
+
+function activityView(t) {
   const rows = item.events;
-  const latest = (kind) => rows.findLast((e) => e.kind === kind);
-  const lastRun = latest("started")?.seq || 0;
-  const report = latest("report"),
-    checks = rows.findLast((e) => ["checks", "findings"].includes(e.kind)),
-    suggestion = rows.findLast(
-      (e) => e.kind === "suggestion" && e.seq > lastRun,
+  const suggested = new Map();
+  for (const [index, event] of rows.entries()) {
+    if (event.kind !== "suggestion") continue;
+    const skill = cfg.skills.find(
+      (s) =>
+        s.project === t.project &&
+        s.state === "Suggested" &&
+        (s.id === event.skill || s.text === event.text),
     );
-  const finished =
-    ["Review", "Done"].includes(t.stage) &&
-    report?.seq > lastRun &&
-    checks?.seq > lastRun;
+    if (skill) suggested.set(index, skill);
+  }
+  const input = {
+    op: "activity",
+    stage: t.stage,
+    pending: !!t.pendingScope,
+    more: !!item.more,
+    kinds: rows.map((e) => e.kind),
+    suggested: [...suggested.keys()],
+  };
+  const view = projectSurface(input, (v) => Array.isArray(v.feed));
+  if (!view) $("#detail").dataset.engine = "browser";
+  const data = view || browserActivity(input);
+  return { ...data, skill: suggested.get(data.suggestion) };
+}
+
+function activity(t, timeline) {
+  const rows = item.events;
+  const report = rows[timeline.report],
+    checks = rows[timeline.checks],
+    suggestion = rows[timeline.suggestion],
+    review = timeline.skill;
+
   const labels = {
     started: "Worker started",
     read: "Read",
@@ -690,20 +762,8 @@ function activity(t) {
     checkpoint: "Checkpoint",
     fork: "Forked task",
   };
-  let skip = new Set(),
-    top = "";
-  if (finished) {
-    skip.add(report);
-    skip.add(checks);
-    const review =
-      suggestion &&
-      cfg.skills.find(
-        (s) =>
-          s.project === t.project &&
-          s.state === "Suggested" &&
-          (s.id === suggestion.skill || s.text === suggestion.text),
-      );
-    if (review) skip.add(suggestion);
+  let top = "";
+  if (report && checks) {
     top = `<div class="outcome">
    <div class="line"><h3>${ico("bolt")} Worker report</h3><time>${age(report)}</time></div>
    <div class="prose">${code(report.text)}</div>
@@ -711,41 +771,33 @@ function activity(t) {
    ${item.guides?.some((g) => canRate(t, g)) ? btn("tab", "Rate skill excerpts", "rate-skills", "Context") : ""}
    ${review ? `<div class="proposed">${ico("learn")}<div><strong>${review.recurring ? "Recurring suggestion" : "Suggested skill"}</strong><div>${code(suggestion.text)}</div></div>${btn("learning", "Review →", "", esc(review.id))}</div>` : ""}</div>`;
   }
-  if (!finished && item.review && t.stage !== "Ready")
+  if (!report && item.review && t.stage !== "Ready")
     top = resultCard(item.review);
   if (t.paused && t.progress) top = savedProgress(t) + top;
   if (t.pendingScope) {
-    skip.add(latest("scope-request"));
     top = scopeReview(t) + top;
   }
-  const feed = rows.map((e, i) => {
-    if (
-      skip.has(e) ||
-      (e.kind === "evidence" &&
-        ["read", "edit", "recall", "search", "list", "history"].includes(
-          rows[i - 1]?.kind,
-        ))
-    )
-      return "";
-    const obs =
-      ["read", "edit", "recall", "search", "list", "history"].includes(
-        e.kind,
-      ) && rows[i + 1]?.kind === "evidence"
-        ? rows[i + 1]
-        : null;
+  const feed = timeline.feed.map(({ row, output }) => {
+    const e = rows[row];
     const label = esc(labels[e.kind] || e.kind);
-    if (obs)
-      return `<section class="event"><details data-seq="${e.seq}"><summary><time>${age(e)}</time><strong>${label}</strong> <code>${esc(e.text)}</code></summary><pre>${esc(obs.text)}</pre></details></section>`;
+    const evidence =
+      output >= 0 ? rows[output] : e.kind === "evidence" ? e : null;
+    if (evidence) {
+      const title =
+        output >= 0
+          ? `<strong>${label}</strong> <code>${esc(e.text)}</code>`
+          : "<strong>Tool output</strong>";
+      return `<section data-event="${e.seq}" class="event"><details data-seq="${evidence.seq}"><summary><time>${age(e)}</time>${title}</summary><pre>${esc(evidence.text)}</pre></details></section>`;
+    }
     const body =
       e.kind === "started"
         ? `<small>${esc(e.text)}</small>`
         : e.kind === "created"
           ? ""
           : `<div class="prose">${code(e.text)}</div>`;
-    return `<section class="event ${esc(e.kind)}"><div class="line"><strong>${label}</strong><time>${age(e)}</time></div>${body}</section>`;
+    return `<section data-event="${e.seq}" class="event ${esc(e.kind)}"><div class="line"><strong>${label}</strong><time>${age(e)}</time></div>${body}</section>`;
   });
-  const searchable = item.more || rows.length > 12;
-  const find = searchable
+  const find = timeline.searchable
     ? btn("find", ico("search") + "Search history", "find")
     : "";
   return (
@@ -754,7 +806,7 @@ function activity(t) {
     '<div class="history"><h3>Timeline</h3>' +
     find +
     '</div><div class="timeline">' +
-    feed.reverse().join("") +
+    feed.join("") +
     "</div>" +
     (item.more ? btn("older", "Load earlier events", "older") : "")
   );
@@ -762,11 +814,12 @@ function activity(t) {
 function searchHistory(t) {
   $("#fields").innerHTML =
     '<h2>Search task history</h2><label>Words or phrase<input required minlength="2" maxlength="100" name="phrase" autocomplete="off"></label><div id="hits" aria-live="polite"></div>';
+  $("#submit").disabled = false;
   $("#submit").textContent = "Search";
   submit = async ({ phrase }) => {
-    const hits = await api("history", { id: t.id, phrase });
     const box = $("#hits");
-    if (!box) return;
+    const hits = await api("history", { id: t.id, phrase });
+    if (!box.isConnected || !$("#dialog").open) return;
     box.innerHTML =
       hits
         .map((hit) => {
@@ -784,9 +837,7 @@ function searchHistory(t) {
 }
 const shortID = (oid) => esc(oid.slice(0, 9));
 function resultCard(r) {
-  const fixed = r.tests.filter(
-    (test, i) => test.pass && !r.before[i].pass,
-  ).length;
+  const { fixed } = reviewView(r);
   const note = r.commit
     ? `Commit ${shortID(r.commit)}${fixed ? " · " + fixed + " fixed" : ""}`
     : r.passed
@@ -823,27 +874,95 @@ function gitDiff({ path: filename, diff }, index) {
 }
 
 // A case is a recorded pair of program outputs. No generated diagram code runs.
-function samples(r) {
-  return r.tests.flatMap((test, i) => {
-    const base = r.before[i]?.sample,
-      change = test.sample;
-    return base && change && base.input === change.input
-      ? [{ name: test.name, base, change }]
-      : [];
-  });
+function browserReview({ checks, selected, direction }) {
+  const view = {
+    passed: 0,
+    skipped: 0,
+    fixed: 0,
+    failures: [],
+    cases: [],
+    index: -1,
+  };
+  for (const [i, c] of checks.entries()) {
+    if (c.skipped) view.skipped++;
+    else if (!c.pass) view.failures.push(i);
+    else {
+      view.passed++;
+      if (!c.basePass || c.baseSkipped) view.fixed++;
+    }
+    if (c.sample) view.cases.push(i);
+  }
+  const n = view.cases.length;
+  if (n) {
+    const start =
+      selected >= 0 && selected < n
+        ? selected
+        : Math.max(
+            0,
+            view.cases.findIndex((i) => checks[i].changed),
+          );
+    view.index = (start + direction + n) % n;
+  }
+  return view;
 }
-function caseView(r) {
-  const cases = samples(r);
-  if (!cases.length) return "";
-  const changed = cases.findIndex((c) =>
-    c.change.values.some((v, i) => c.base.values[i].actual !== v.actual),
+
+// Keep the actual inputs and outputs in the browser. Recorded samples
+// must describe the same ordered measurements before we can compare them.
+function reviewView(r, selected = -1, direction = 0) {
+  const checks = r.tests.map((test, i) => {
+    const before = r.before[i],
+      base = before?.sample,
+      change = test.sample;
+    const sample = !!(
+      base &&
+      change &&
+      typeof base.input === "string" &&
+      base.input === change.input &&
+      Array.isArray(base.values) &&
+      Array.isArray(change.values) &&
+      change.values.length &&
+      base.values.length === change.values.length &&
+      change.values.every((value, j) => {
+        const prev = base.values[j];
+        return (
+          value &&
+          prev &&
+          typeof value.actual === "string" &&
+          typeof prev.actual === "string" &&
+          typeof value.path === "string" &&
+          value.path === prev.path &&
+          value.label === prev.label &&
+          Object.hasOwn(item.files, value.path)
+        );
+      })
+    );
+    return {
+      pass: !!test.pass,
+      skipped: !!test.skipped,
+      basePass: !!before?.pass,
+      baseSkipped: !!before?.skipped,
+      sample,
+      changed:
+        sample &&
+        change.values.some((v, j) => base.values[j].actual !== v.actual),
+    };
+  });
+  const input = { op: "review", checks, selected: selected ?? -1, direction };
+  const view = projectSurface(
+    input,
+    (v) => Array.isArray(v.failures) && Array.isArray(v.cases),
   );
-  const selected = browseState(current()).selectedCase;
-  const index = cases[selected] ? selected : Math.max(0, changed);
+  if (!view) $("#detail").dataset.engine = "browser";
+  return view || browserReview(input);
+}
+
+function caseView(r, { cases, index }) {
+  if (!cases.length) return "";
+
   const options = cases
     .map(
-      ({ name }, i) =>
-        `<option value="${i}" ${i === index ? "selected" : ""}>${esc(name)}</option>`,
+      (test, i) =>
+        `<option value="${i}" ${i === index ? "selected" : ""}>${esc(r.tests[test].name)}</option>`,
     )
     .join("");
   return `<section class="walkthrough"><div class="case-head"><strong>Test cases</strong><div>
@@ -852,7 +971,9 @@ function caseView(r) {
   <button data-do="step" data-id="1" aria-label="Next case">${ico("back")}</button></div></div>
   <div class="case-body" aria-live="polite">${drawCase(cases[index])}</div></section>`;
 }
-function drawCase({ base, change }) {
+function drawCase(test) {
+  const base = item.review.before[test].sample,
+    change = item.review.tests[test].sample;
   const fields = change.values.map(({ label, path, actual, expected }, i) => {
     const was = base.values[i].actual;
     const file = Object.keys(item.files).sort().indexOf(path);
@@ -871,13 +992,15 @@ function drawCase({ base, change }) {
     <small>Base → ${item.review.commit ? "Commit" : "Task copy"}</small>`;
 }
 function chooseCase(direction = 0) {
-  const select = $("#case-picker"),
-    count = select.options.length;
-  select.selectedIndex = (select.selectedIndex + count + direction) % count;
-  const r = item.review;
-  browseState(current()).selectedCase = select.selectedIndex;
-  const selected = samples(r)[select.selectedIndex];
-  $(".case-body").innerHTML = drawCase(selected);
+  const select = $("#case-picker");
+  const { cases, index } = reviewView(
+    item.review,
+    select.selectedIndex,
+    direction,
+  );
+  select.selectedIndex = index;
+  browseState(current()).selectedCase = index;
+  $(".case-body").innerHTML = drawCase(cases[index]);
 }
 document.addEventListener("change", (e) => {
   if (e.target.id === "case-picker") chooseCase();
@@ -889,10 +1012,7 @@ function revisions(t, commit) {
   if (commit) refs.push(["Commit", commit]);
   return `<details class="revisions" data-seq="revisions"><summary>${ico("commit")}${refs.map(([label, oid]) => `<span>${label} <code>${shortID(oid)}</code></span>`).join(" → ")}</summary><pre>${refs.map(([label, oid]) => label.padEnd(8) + esc(oid)).join("\n")}</pre></details>`;
 }
-function reviewIndex(t, r, files) {
-  const failures = r.tests.filter((check) => !check.skipped && !check.pass);
-  const skipped = r.tests.filter((check) => check.skipped).length;
-  const passed = r.tests.length - failures.length - skipped;
+function reviewIndex(t, r, files, { failures, skipped, passed }) {
   const totals = [
     passed && passed + " passed",
     failures.length && failures.length + " failed",
@@ -912,7 +1032,7 @@ function reviewIndex(t, r, files) {
     ${approved ? `<a href="/api/patch/${t.id}/${t.commit}" download>${ico("download")}Download patch</a>` : ""}
     </div>
     ${approved && t.parent ? `<small>This patch covers only changes since base <code>${shortID(t.base)}</code>.</small>` : ""}
-    ${failures.length ? `<p class="failed-checks">Failed · ${failures.map((check) => esc(check.name)).join(", ")}</p>` : ""}
+    ${failures.length ? `<p class="failed-checks">Failed · ${failures.map((i) => esc(r.tests[i].name)).join(", ")}</p>` : ""}
     ${files.length > 1 ? `<div class="review-index" role="group" aria-label="Jump to a changed file">${files.map((f) => f.jump).join("")}</div>` : ""}`;
 }
 function changes(t) {
@@ -939,10 +1059,11 @@ function changes(t) {
     check.skipped
       ? '<span class="skipped">Skipped</span>'
       : `<span class="${check.pass ? "added" : "removed"}">${ico(check.pass ? "check" : "close")}${check.pass ? "Pass" : "Fail"}</span>`;
+  const view = reviewView(r, browseState(t).selectedCase);
   return (
     refs +
-    reviewIndex(t, r, files) +
-    caseView(r) +
+    reviewIndex(t, r, files, view) +
+    caseView(r, view) +
     (files.length ? files.map((f) => f.patch).join("") : snapshot) +
     `<div class="compare" id="checks" tabindex="-1"><h3>${esc(r.suite || "Timer tests")}</h3><small>Base</small><small>${r.commit ? "Commit" : "Task copy"}</small>
  ${r.tests.map((test, i) => `<div class="name">${esc(test.name)}</div>${verdict(r.before[i])}${verdict(test)}`).join("")}</div>
@@ -1333,11 +1454,11 @@ function bindGuides(t) {
   search();
 }
 
-function panel(t) {
+function panel(t, timeline) {
   if (tab === "Files" && (t.base || item.investigation))
     return codeScope(t.sourceRev) + filesPanel(t);
   if (tab === "Changes") return changes(t);
-  if (tab === "Activity") return activity(t);
+  if (tab === "Activity") return activity(t, timeline);
   if (tab === "Files")
     return (
       item.events
@@ -1513,7 +1634,7 @@ function sessionFact(s) {
         : `${turnCount(s)} saved`;
   return `<span class="session-state" title="${esc(s.model)}">Codex · ${state}</span>`;
 }
-function detail() {
+function renderDetail() {
   if (mode === "Learning") {
     learning();
     return;
@@ -1525,6 +1646,9 @@ function detail() {
     return;
   }
   const stage = displayStage(t);
+  $("#detail").dataset.engine = surface ? "blood" : "browser";
+  const timeline =
+    tab === "Activity" || stage === "Working" ? activityView(t) : null;
   const footer = {
     Ready: () =>
       btn("assign", "Assign") +
@@ -1558,10 +1682,10 @@ function detail() {
  <div class="tabs">${taskTabs(t)
    .map((n) => btn("tab", n, n === tab ? "active" : "", n))
    .join("")}</div></div>
- <article>${panel(t)}</article>
+ <article>${panel(t, timeline)}</article>
  <footer><form id="note"><select aria-label="Note type">${options.map((k) => `<option value="${k}">${k === "learn" ? "Skill" : k[0].toUpperCase() + k.slice(1)}</option>`).join("")}</select>
  <input aria-label="Task note" placeholder="${canGuide ? "Guide the next step…" : "Add a note or decision…"}" maxlength="1800"><button aria-label="Add note" class="icon">${ico("send")}</button></form>
- <div class="buttons"${footer ? "" : " hidden"}>${stage === "Working" ? `<small class="calls">${item.events.at(-1)?.kind === "testing" ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
+ <div class="buttons"${footer ? "" : " hidden"}>${stage === "Working" ? `<small class="calls" role="status">${timeline.testing ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
   bindHandoff($("article details.handoff"), t.project, t);
   bindGuides(t);
   const note = $("#note input"),
@@ -1573,9 +1697,14 @@ function detail() {
   }
   note.oninput = choice.onchange = () =>
     drafts.set(t.id, { text: note.value, type: choice.value });
+  $("#note button").disabled = sending.has(t.id);
   $("#note").onsubmit = async (e) => {
     e.preventDefault();
-    if (!note.value.trim()) return;
+    if (!note.value.trim() || sending.has(t.id)) return;
+    sending.add(t.id);
+    $("#note button").disabled = true;
+    const sent = drafts.get(t.id),
+      request = seq;
     try {
       await api("action", {
         op: choice.value,
@@ -1583,21 +1712,134 @@ function detail() {
         rev: t.rev,
         text: note.value,
       });
-      drafts.delete(t.id);
-      await refresh(t.id);
+      if (drafts.get(t.id) === sent) {
+        drafts.delete(t.id);
+        // A poll can replace the form before the write returns.
+        if (current()?.id === t.id) $("#note input").value = "";
+      }
+      if (request === seq && current()?.id === t.id)
+        await refresh(t.id, { soft: true });
     } catch (e) {
       say(e.message);
+    } finally {
+      sending.delete(t.id);
+      if (current()?.id === t.id) $("#note button").disabled = false;
     }
   };
 }
-const openEvents = () =>
-  new Set(
-    [...document.querySelectorAll("details[open]")].map((d) => d.dataset.seq),
+// Keep reading state only for the current task. Identify a tool by the
+// evidence event so a split page can acquire its summary without closing.
+let readingTask, readingTab, readingTip;
+const positions = new Map();
+function rememberPosition(article) {
+  const { top, bottom } = article.getBoundingClientRect();
+  const row =
+    article.scrollTop > 0 &&
+    [...article.querySelectorAll("[data-event]")].find((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.bottom > top && rect.top < bottom;
+    });
+  const folds = new Map();
+  for (const el of article.querySelectorAll("details[data-seq]")) {
+    const pre = el.open && el.querySelector("pre");
+    folds.set(el.dataset.seq, {
+      open: el.open,
+      left: pre?.scrollLeft,
+      top: pre?.scrollTop,
+    });
+  }
+  return {
+    folds,
+    scroll: article.scrollTop,
+    event: row?.dataset?.event,
+    offset: row ? row.getBoundingClientRect().top - top : 0,
+  };
+}
+function restorePosition(article, state) {
+  if (!article || !state) return;
+  for (const el of article.querySelectorAll("details[data-seq]")) {
+    const saved = state.folds.get(el.dataset.seq);
+    if (!saved) continue;
+    el.open = saved.open;
+    const pre = el.open && el.querySelector("pre");
+    if (pre) {
+      pre.scrollTop = saved.top || 0;
+      pre.scrollLeft = saved.left || 0;
+    }
+  }
+  const row =
+    state.event && article.querySelector(`[data-event="${state.event}"]`);
+  article.scrollTop = row
+    ? row.getBoundingClientRect().top -
+      article.getBoundingClientRect().top -
+      state.offset
+    : state.scroll;
+}
+
+function detail({ live = false, reset = false } = {}) {
+  const id = current()?.id;
+  const old = $("#detail article");
+  if (!id || readingTask !== id || reset) positions.clear();
+  else if (old && (live || readingTab !== tab || tab === "Activity"))
+    positions.set(readingTab, rememberPosition(old));
+  const tip = current()?.commit || current()?.base;
+  if (readingTip !== tip) positions.delete("Changes");
+  readingTip = tip;
+  const focus =
+    live &&
+    ["#note input", "#note select", "#code-search", "#case-picker"].find(
+      (s) => document.activeElement === $(s),
+    );
+  const summary =
+    live &&
+    document.activeElement?.closest("#detail summary")?.parentElement.dataset
+      .seq;
+  const { selectionStart, selectionEnd, selectionDirection } =
+    document.activeElement;
+  readingTask = id;
+  readingTab = tab;
+  renderDetail();
+  restorePosition($("#detail article"), positions.get(tab));
+  positions.delete(tab);
+  if (focus && $(focus)) {
+    $(focus).focus({ preventScroll: true });
+    if (selectionStart != null)
+      $(focus).setSelectionRange(
+        selectionStart,
+        selectionEnd,
+        selectionDirection,
+      );
+  } else if (summary) {
+    const fold = [
+      ...document.querySelectorAll("#detail details[data-seq]"),
+    ].find((d) => d.dataset.seq === summary);
+    fold?.querySelector("summary")?.focus({ preventScroll: true });
+  }
+}
+
+// A page is ordered by global sequence, with gaps between tasks. Only
+// extend the new head where it overlaps. A disjoint head still has More.
+function retainHistory(next) {
+  if (!next?.more || next.task.id !== current()?.id || !next.events.length)
+    return;
+  const overlap = item.events.findIndex(
+    (row) => row.seq === next.events[0].seq,
   );
-const restoreEvents = (opened) =>
-  document
-    .querySelectorAll("details")
-    .forEach((d) => (d.open = opened.has(d.dataset.seq)));
+  if (overlap > 0) {
+    next.events = item.events.slice(0, overlap).concat(next.events);
+    next.more = item.more;
+  }
+}
+
+function mayRefresh() {
+  return (
+    !document.hidden &&
+    !$("dialog[open]") &&
+    mode !== "Learning" &&
+    !window.getSelection()?.toString()
+  );
+}
+
 // Bookmarks contain only a task number and view. Opening one cannot run an action.
 const taskTabs = (t) => [
   "Activity",
@@ -1640,8 +1882,14 @@ async function refresh(id, options = {}) {
   }
 }
 async function renderBoard(tick, id, { soft, linked, reveal }) {
-  const [board, settings] = await Promise.all([api("board"), api("settings")]);
-  if (tick !== seq) return;
+  const [board, settings, page] = await Promise.all([
+    api("board"),
+    api("settings"),
+    soft && id ? api("task/" + id) : null,
+  ]);
+  if (tick !== seq || (soft && !mayRefresh())) return;
+  const skillsChanged =
+    JSON.stringify(cfg.skills) !== JSON.stringify(settings.skills);
   tasks = board;
   const sourceChanged = cfg.source !== settings.source;
   const deliveryChanged =
@@ -1680,10 +1928,11 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
     item = !id && first ? { pair: first } : { skill: id || cfg.skills[0]?.id };
   } else {
     id = id || tasks[view.groups.find((g) => g.rows.length)?.rows[0]]?.id;
-    const next = id ? await api("task/" + id) : null;
-    if (tick !== seq) return;
+    const next = page || (id ? await api("task/" + id) : null);
+    if (tick !== seq || (soft && !mayRefresh())) return;
     if (
       soft &&
+      !skillsChanged &&
       !sourceChanged &&
       !deliveryChanged &&
       JSON.stringify(next?.previews) === JSON.stringify(item?.previews) &&
@@ -1698,29 +1947,13 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
       updateList();
       return;
     }
+    retainHistory(next);
     item = next;
   }
-  const scroll =
-    soft && current()?.pendingScope === previousRequest
-      ? $("#detail article")?.scrollTop
-      : 0;
-  const focus =
-    soft &&
-    ["#note input", "#code-search"].find(
-      (s) => document.activeElement === $(s),
-    );
-  const pos = focus ? document.activeElement.selectionStart : 0;
-  const opened = soft ? openEvents() : new Set();
   if (reveal !== undefined) document.body.classList.toggle("reading", reveal);
   updateList();
-  detail();
+  detail({ live: soft, reset: current()?.pendingScope !== previousRequest });
   bookmark();
-  if (soft) restoreEvents(opened);
-  if (scroll) $("#detail article").scrollTop = scroll;
-  if (focus && $(focus)) {
-    $(focus).focus();
-    $(focus).setSelectionRange(pos, pos);
-  }
 }
 function sourceLabel(rev) {
   return `Source <code title="${esc(rev)}">${shortID(rev)}</code>`;
@@ -2172,15 +2405,20 @@ function form(op) {
 }
 $("#form").onsubmit = async (e) => {
   e.preventDefault();
-  $("#submit").disabled = true;
+  const run = submit,
+    dialog = $("#dialog"),
+    button = $("#submit");
+  button.disabled = true;
   try {
-    if ((await submit(Object.fromEntries(new FormData(e.target)))) !== "keep")
-      $("#dialog").close();
-  } catch (e) {
-    $("#dialog").close();
-    say(e.message);
+    const result = await run(Object.fromEntries(new FormData(e.target)));
+    if (submit === run && dialog.open && result !== "keep") dialog.close();
+  } catch (error) {
+    if (submit === run && dialog.open) {
+      dialog.close();
+      say(error.message);
+    }
   } finally {
-    $("#submit").disabled = false;
+    if (submit === run) button.disabled = false;
   }
 };
 document.addEventListener("click", async (e) => {
@@ -2373,20 +2611,19 @@ document.addEventListener("click", async (e) => {
     } else if (action === "find") {
       searchHistory(t);
     } else if (action === "older") {
-      const page = item;
+      const before = item.events[0].seq;
       button.disabled = true;
       try {
-        const prev = await api(
-          "task/" + t.id + "?before=" + page.events[0].seq,
-        );
-        if (item !== page || tab !== "Activity") return;
-        const opened = openEvents(),
-          scroll = $("#detail article").scrollTop;
-        page.events = prev.events.concat(page.events);
-        page.more = prev.more;
-        detail();
-        restoreEvents(opened);
-        $("#detail article").scrollTop = scroll;
+        const prev = await api("task/" + t.id + "?before=" + before);
+        if (
+          tab !== "Activity" ||
+          current()?.id !== t.id ||
+          item.events[0]?.seq !== before
+        )
+          return;
+        item.events = prev.events.concat(item.events);
+        item.more = prev.more;
+        detail({ live: true });
       } finally {
         button.disabled = false;
       }
@@ -2451,12 +2688,7 @@ $(".task-search").insertAdjacentHTML("afterbegin", ico("search"));
 openLink();
 window.addEventListener("hashchange", openLink);
 setInterval(() => {
-  if (
-    !document.hidden &&
-    !$("dialog[open]") &&
-    mode !== "Learning" &&
-    !window.getSelection()?.toString()
-  )
+  if (mayRefresh())
     refresh(current()?.id, { soft: true }).catch(() =>
       say("Reconnecting to Relay…"),
     );

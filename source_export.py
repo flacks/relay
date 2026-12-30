@@ -70,6 +70,7 @@ BASE_FILES = [
     "tools.blood",
     "web/app.js",
     "web/board_test.cjs",
+    "web/detail_test.cjs",
     "web/index.html",
     "web/mark.svg",
     "web/style.css",
@@ -177,6 +178,7 @@ NATIVE_FILES = [
     "peek/peek.js",
     "peek/view.blood",
     "peek/board.blood",
+    "peek/detail.blood",
 ]
 FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_FILES)
 
@@ -532,6 +534,24 @@ ROUTES = {
             "native/git/registration.blood",
             "fn validate_bundle(",
             "Before a project appears on the board, check its identity, editable files, references and byte limits.",
+        ),
+        (
+            "Timeline",
+            "peek/detail.blood",
+            "fn activity_projection(",
+            "Pair tools with output and separate the current worker report from previous attempts.",
+        ),
+        (
+            "Checks",
+            "peek/detail.blood",
+            "fn review_projection(",
+            "Count fixed tests and jump to the first changed example without sending sample values to WebAssembly.",
+        ),
+        (
+            "Live updates",
+            "web/app.js",
+            "function retainHistory(",
+            "Keep earlier events in view when the latest page overlaps the loaded history.",
         ),
     ],
 }

@@ -1051,14 +1051,66 @@ summary time {
   color: #23262b;
 }
 .event summary {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
   font-size: 14px;
+  white-space: normal;
+}
+.event summary::-webkit-details-marker {
+  display: none;
+}
+.event summary strong,
+.event summary time {
+  flex: none;
+}
+.event summary time {
+  order: 1;
+}
+.event summary strong:after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(-45deg);
+  margin-left: 6px;
+}
+.event details[open] summary strong:after {
+  transform: translateY(-3px) rotate(45deg);
+}
+.event details pre {
+  max-height: min(40dvh, 340px);
+  overflow: auto;
+  margin: 8px 0 0;
 }
 .event code {
   font-size: 12px;
   margin-left: 4px;
 }
 .event summary code {
-  margin-left: 6px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+.event summary:hover {
+  text-decoration: none;
+}
+.event summary:hover strong {
+  text-decoration: underline;
+}
+.event details[open] summary {
+  flex-wrap: wrap;
+}
+.event details[open] summary code {
+  order: 2;
+  flex-basis: 100%;
+  max-height: min(22dvh, 156px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 790px) {
   .proposed {

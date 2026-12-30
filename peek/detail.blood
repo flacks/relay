@@ -1,0 +1,205 @@
+namespace preview
+
+// The browser holds all event text, skill wording and program output. These
+// requests describe only the order and relationships of the displayed rows.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ActivityRequest {
+    op: str
+    stage: str
+    pending: bool
+    more: bool
+    kinds: Vec<str>
+    suggested: Vec<u64>
+}
+
+@derive(std.Json)
+struct FeedRow { row: u64, output: i64 = -1 }
+
+@derive(std.Json)
+struct Activity {
+    report: i64 = -1
+    checks: i64 = -1
+    suggestion: i64 = -1
+    testing: bool
+    searchable: bool
+    feed: Vec<FeedRow> = []
+}
+
+priv fn tool(kind: str) -> bool {
+    match kind {
+        "read" | "edit" | "list" | "search" | "history" | "recall" => true,
+        _ => false
+    }
+}
+
+fn activity_projection(data: [u8]) -> Option<Activity> {
+    let req = std.json.decode_bytes<ActivityRequest>(data) catch { std.json.Bad { .. } => return .None }
+    if req.op != "activity" { return .None }
+    let n = req.kinds.len()
+    for i in req.suggested {
+        if i >= n || req.kinds[i] != "suggestion" { return .None }
+    }
+    let view = Activity { testing: n > 0 && req.kinds[n-1] == "testing", searchable: req.more || n > 12 }
+    let scope: i64 = -1
+    // A new run supersedes earlier outcomes, even while only part of the
+    // timeline is loaded. Only its latest suggestion can accompany a report.
+    for i in 0..n {
+        match req.kinds[i] {
+            "started" => {
+                view.report = -1
+                view.checks = -1
+                view.suggestion = -1
+            },
+            "report" => view.report = i.to_i64(),
+            "checks" | "findings" => view.checks = i.to_i64(),
+            "suggestion" => view.suggestion = i.to_i64(),
+            "scope-request" => if req.pending { scope = i.to_i64() },
+            _ => {}
+        }
+    }
+    if (req.stage != "Review" && req.stage != "Done") || view.report < 0 || view.checks < 0 {
+        view.report = -1
+        view.checks = -1
+        view.suggestion = -1
+    } else if view.suggestion >= 0 && !req.suggested.contains(view.suggestion.to_u64()) {
+        view.suggestion = -1
+    }
+
+    // Pair only adjacent tool output. Evidence at a page boundary stays
+    // visible on its own until the preceding event has been loaded.
+    let pos = n
+    while pos > 0 {
+        pos -= 1
+        let row = pos.to_i64()
+        if row == view.report || row == view.checks || row == view.suggestion || row == scope { continue }
+        if req.kinds[pos] == "evidence" && pos > 0 && tool(req.kinds[pos-1]) {
+            pos -= 1
+            view.feed.push(FeedRow { row: pos, output: row })
+        } else {
+            view.feed.push(FeedRow { row: pos })
+        }
+    }
+    .Some(view)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Check {
+    pass: bool
+    skipped: bool
+    basePass: bool
+    baseSkipped: bool
+    sample: bool
+    changed: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReviewRequest { op: str, checks: Vec<Check>, selected: i64, direction: i64 }
+
+@derive(std.Json)
+struct Review {
+    passed: u64 = 0
+    skipped: u64 = 0
+    failures: Vec<u64> = []
+    fixed: u64 = 0
+    cases: Vec<u64> = []
+    index: i64 = -1
+}
+
+fn review_projection(data: [u8]) -> Option<Review> {
+    let req = std.json.decode_bytes<ReviewRequest>(data) catch { std.json.Bad { .. } => return .None }
+    if req.op != "review" || req.direction < -1 || req.direction > 1 { return .None }
+    let view = Review {}
+    for i in 0..req.checks.len() {
+        let check = req.checks[i]
+        if check.skipped { view.skipped += 1 }
+        else if check.pass {
+            view.passed += 1
+            if !check.basePass || check.baseSkipped { view.fixed += 1 }
+        } else { view.failures.push(i) }
+        if check.sample {
+            if view.index < 0 && check.changed { view.index = view.cases.len().to_i64() }
+            view.cases.push(i)
+        }
+    }
+    // Selection is a position in the case picker, not a test index.
+    let count = view.cases.len().to_i64()
+    if count > 0 {
+        if req.selected >= 0 && req.selected < count { view.index = req.selected }
+        if view.index < 0 { view.index = 0 }
+        view.index = (view.index + count + req.direction) % count
+    }
+    .Some(view)
+}
+
+test "only a complete latest report and an associated suggestion leave the timeline" {
+    let data = r#"{"op":"activity","stage":"Review","pending":true,"more":false,
+        "kinds":["started","report","checks","scope-request","started","scope-request",
+                 "report","checks","report","findings","suggestion","suggestion"],"suggested":[10,11]}"#
+    let .Some(view) = activity_projection(data) else { assert false; return }
+    assert view.report == 8 && view.checks == 9 && view.suggestion == 11
+    assert !view.searchable && !view.testing
+    assert view.feed.len() == 8 && view.feed[0].row == 10 && view.feed[1].row == 7
+    assert view.feed[3].row == 4 && view.feed[4].row == 3
+    let .Some(unlinked) = activity_projection(data.replace("[10,11]","[10]")) else { assert false; return }
+    assert unlinked.suggestion == -1 && unlinked.feed[0].row == 11
+    for hidden in [data.replace("Review","Blocked"),data.replace("\"findings\"","\"started\"")] {
+        let .Some(old) = activity_projection(hidden) else { assert false; return }
+        assert old.report == -1 && old.checks == -1 && old.suggestion == -1
+    }
+}
+
+test "timeline pairs tool evidence in reverse order and preserves orphaned output" {
+    let data = r#"{"op":"activity","stage":"Working","pending":false,"more":false,"suggested":[],
+        "kinds":["evidence","read","evidence","edit","evidence","list","evidence","search","evidence",
+                 "history","evidence","recall","evidence","testing"]}"#
+    let .Some(view) = activity_projection(data) else { assert false; return }
+    assert view.searchable && view.testing && view.feed.len() == 8
+    assert view.feed[0].row == 13 && view.feed[0].output == -1
+    assert view.feed[7].row == 0 && view.feed[7].output == -1
+    for i in 1..7 {
+        assert view.feed[i].row == 13 - 2*i
+        assert view.feed[i].output == view.feed[i].row.to_i64() + 1
+    }
+}
+
+test "review counts are independent of sample selection and case steps wrap" {
+    let data = r#"{"op":"review","selected":-1,"direction":0,"checks":[
+        {"pass":false,"skipped":true,"basePass":false,"baseSkipped":true,"sample":false,"changed":true},
+        {"pass":true,"skipped":false,"basePass":true,"baseSkipped":false,"sample":true,"changed":false},
+        {"pass":true,"skipped":false,"basePass":false,"baseSkipped":true,"sample":false,"changed":false},
+        {"pass":false,"skipped":false,"basePass":false,"baseSkipped":false,"sample":true,"changed":true},
+        {"pass":true,"skipped":false,"basePass":false,"baseSkipped":false,"sample":true,"changed":true}]}"#
+    let .Some(view) = review_projection(data) else { assert false; return }
+    assert view.passed == 3 && view.skipped == 1 && view.fixed == 2
+    assert std.json.encode(view.failures) == "[3]" && std.json.encode(view.cases) == "[1,3,4]"
+    assert view.index == 1
+    for (selected,direction,want) in [(0i64,-1i64,2i64),(2,1,0),(0,0,0),(99,1,2)] {
+        let input = data.replace(":-1",":$selected").replace("\"direction\":0","\"direction\":$direction")
+        let .Some(result) = review_projection(input) else { assert false; return }
+        assert result.index == want
+    }
+}
+
+test "detail requests share only the projection buffer and reject private fields" {
+    let s = Model {}
+    assert snapshot(mut s,r#"{"op":"snapshot","tasks":[{"project":"A","stage":"Ready"}]}"#)
+    let peek = s.output.clone()
+    let activity = r#"{"op":"activity","stage":"Done","pending":false,"more":true,"kinds":[],"suggested":[]}"#
+    assert snapshot(mut s,activity)
+    let empty = std.json.decode<Activity>(s.output)?
+    assert empty.searchable && !empty.testing && empty.feed.is_empty() && empty.report == -1
+    let review = r#"{"op":"review","selected":0,"direction":-1,"checks":[]}"#
+    assert snapshot(mut s,review)
+    assert std.json.decode<Review>(s.output)?.index == -1
+    let saved = s.output.clone()
+    for bad in [activity.replace("\"suggested\":[]","\"suggested\":[0]"),review.replace(":-1",":2"),
+        activity.replace("\"more\"","\"text\":\"private\",\"more\""),
+        review.replace("[]",r#"[{"detail":"private"}]"#)] {
+        assert !snapshot(mut s,bad)
+        assert s.output == saved
+    }
+    assert snapshot(mut s,r#"{"op":"reset"}"#) && s.output == peek
+}

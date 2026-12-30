@@ -25,6 +25,93 @@ function task(id, project, stage, title, paused = false) {
   };
 }
 
+async function historyRaces(p, tasks) {
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const gate = Promise.withResolvers();
+  const notes = ["Keep this selected"];
+  for (const task of tasks.filter((t) => t.id === 1 || t.id === 8)) {
+    await p.route(site + "/api/task/" + task.id, async (route) => {
+      if (notes.length > 1) await gate.promise;
+      const events = notes.map((text, i) => ({
+        task: task.id,
+        seq: 100 * task.id + i,
+        kind: "note",
+        at: 1760000000,
+        text,
+      }));
+      await route.fulfill({
+        json: {
+          task,
+          events,
+          more: true,
+          files: {},
+          previews: [],
+          guides: [],
+          context: "",
+        },
+      });
+    });
+  }
+  const open = async (id) => {
+    await p.locator('#list [data-do="open"][data-id="' + id + '"]').click();
+    await p.waitForURL(site + "/#task/" + id + "/activity");
+    await button("Search history").click();
+  };
+  const late = Promise.withResolvers();
+  await p.route(site + "/api/history", async (route) => {
+    const { id } = route.request().postDataJSON();
+    if (id === 1) await late.promise;
+    const text = id === 1 ? "Decision for Cadence" : "Decision for Parcel";
+    await route.fulfill({
+      json: [{ seq: 11, kind: "note", at: 1760000000, idx: 1, text }],
+    });
+  });
+
+  // Await the actual submit handler, including its finally block, without sleeps.
+  await open(1);
+  await p.locator("#fields input").fill("decision");
+  await p.evaluate(() => {
+    const form = document.querySelector("#form"),
+      submit = form.onsubmit;
+    form.onsubmit = (event) => {
+      form.onsubmit = submit;
+      window.firstSearch = submit.call(form, event);
+    };
+  });
+  const first = p.waitForRequest(site + "/api/history");
+  await button("Search").click();
+  assert.equal((await first).postDataJSON().id, 1);
+  await button("Cancel").click();
+  await p.locator('#detail [data-do="back"]').click();
+  await open(8);
+  late.resolve();
+  await p.evaluate(() => window.firstSearch);
+  assert.equal(await p.locator("#hits").textContent(), "");
+  await p.locator("#fields input").fill("decision");
+  await button("Search").click();
+  await p.locator("#hits summary").waitFor();
+  assert.equal(
+    await p.locator("#hits pre").textContent(),
+    "Decision for Parcel",
+  );
+  await button("Cancel").click();
+
+  // The selection begins after the poll has passed its initial guard.
+  notes.push("Fresh update");
+  const requested = p.waitForRequest(site + "/api/task/8");
+  const poll = p.evaluate(() => refresh(8, { soft: true }));
+  await requested;
+  await p
+    .locator(".timeline .prose")
+    .evaluate((n) => getSelection().selectAllChildren(n));
+  gate.resolve();
+  await poll;
+  assert.equal(await p.evaluate(() => getSelection().toString()), notes[0]);
+  await p.evaluate(() => getSelection().removeAllRanges());
+  await p.clock.fastForward(4100);
+  await p.locator(".timeline").filter({ hasText: notes[1] }).waitFor();
+}
+
 async function exercise(browser, engine) {
   const tasks = [
     task(1, "Cadence", "Review", "Confirm the fix"),
@@ -205,6 +292,7 @@ async function exercise(browser, engine) {
   await navigate("Board");
   assert.ok(await stage.isVisible());
   await rows([1, 8, 3, 4, 5, 6, 7, 10, 2]);
+  await historyRaces(p, tasks);
   assert.deepEqual(errors, []);
   await p.close();
   return trace;

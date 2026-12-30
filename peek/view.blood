@@ -81,12 +81,23 @@ fn project(mut s: Model) {
 }
 
 fn snapshot(mut s: Model, data: [u8]) -> bool {
-    // Dispatch by the operation alone before decoding the task list once.
+    // Choose the request type before decoding any rows. Stateless views
+    // share only the projection buffer with the Peek dashboard.
     let op = std.json.Cursor.new(data).field("op") catch { std.json.Bad { .. } => return false }
     let name = op.as_str() catch { std.json.Bad { .. } => return false }
     if name == "board" {
         let .Some(board) = board_projection(data) else { return false }
         s.output = std.json.encode(board)
+        return true
+    }
+    if name == "activity" {
+        let .Some(activity) = activity_projection(data) else { return false }
+        s.output = std.json.encode(activity)
+        return true
+    }
+    if name == "review" {
+        let .Some(review) = review_projection(data) else { return false }
+        s.output = std.json.encode(review)
         return true
     }
     let action = std.json.decode_bytes<Action>(data) catch { std.json.Bad { .. } => return false }

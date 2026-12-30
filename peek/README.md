@@ -13,10 +13,11 @@ groups blocked and paused tasks. Pinned tasks lead each stage.
 Peek refreshes every 20 seconds while visible. Offline, the last view stays
 in memory. Task links work without WebAssembly.
 
-The main board separates paused and blocked tasks. Blood counts open tasks
-per project and groups matching rows in board order. The browser sends
-project names, stage, pause state and search matches to the module. Titles
-and search text stay outside it.
+On the main board, Blood counts and groups tasks, pairs tools with output
+and navigates test comparisons. It receives project names, stages, filter
+matches, event types and check flags. Titles, search text, tool output
+and sample values stay in the browser outside the module. Expand a tool
+to read its output. Live updates keep your place in the timeline.
 
 ## Build
 
@@ -41,7 +42,7 @@ With Playwright available to Node and Chromium installed, run
 export CHROMIUM="$(command -v chromium)"
 node peek/browser_test.cjs
 node web/board_test.cjs
+node web/detail_test.cjs
 ```
 
-Both tests use synthetic data. Pass an asset directory
-as the first argument. Set `PEEK_SHOTS` to save screenshots.
+Tests use synthetic data. Pass an asset directory as the first argument.

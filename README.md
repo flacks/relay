@@ -69,7 +69,7 @@ Strata and SubQ require `relay-http`. Use HTTPS or `http://127.0.0.1:PORT` with 
 
 ## Peek and the source map
 
-The board and [Peek](peek/README.md) share one Blood WebAssembly module. Pick a project and stage, then press **/** to search and **Enter** to open the first match. Filters also work without WebAssembly on the board.
+The board and [Peek](peek/README.md) share one Blood WebAssembly module. Pick a project and stage, then press **/** to search and **Enter** to open the first match. The board works without WebAssembly too.
 
 ```sh
 BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh

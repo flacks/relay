@@ -234,6 +234,12 @@ ROUTES = {
             "Stage the proposed files, collect the diff and compare test results with the baseline.",
         ),
         (
+            "Guard",
+            "host.py",
+            "git_project.pin(DB.parent",
+            "A stopped worker cannot commit an edit. The host rechecks the stage, run and task revision under the write lock.",
+        ),
+        (
             "Commit",
             "native/git/objects.blood",
             "fn publish_review(",

@@ -6,7 +6,7 @@ Relay is a single-user workspace for coding tasks. Inspect a worker’s input, g
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) with its source tree, Clang, Python 3.12+, Git and curl. One [Blood worker](native/README.md) runs each task through its tool calls and checks. Blood serves HTTP and reads the board. Python connects task actions, providers and Git.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) with its source tree, Clang, Python 3.12+, Git and curl. One [Blood worker](native/README.md) runs each task through its tool calls and checks. Blood serves HTTP and verifies Git reviews. Python connects providers and test suites.
 
 ```sh
 blood check
@@ -14,7 +14,7 @@ blood test
 blood build --release -o relay
 export BLOOD_SOURCE=/path/to/blood
 bash native/build.sh build/relay-peek build/relay-worker build/relay-web
-for p in codex http; do
+for p in codex http git; do
   (cd native/$p && blood build --release -o ../../build/relay-$p)
 done
 python3 -m unittest -v

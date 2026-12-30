@@ -1,4 +1,4 @@
-"""One private, synchronous JSON-lines channel per running Blood worker."""
+"""Private synchronous JSON-lines channels to the Blood worker and Git helper."""
 
 import json
 import os
@@ -72,8 +72,8 @@ def _finish(proc, deadline):
         raise ValueError("Worker stopped.") from None
 
 
-def exchange(proc, payload):
-    deadline = time.monotonic() + TIMEOUT
+def exchange(proc, payload, timeout=None):
+    deadline = time.monotonic() + (timeout or TIMEOUT)
     try:
         reply = _reply(proc, payload, deadline)
     except (OSError, ValueError, TypeError, RecursionError):
@@ -88,15 +88,19 @@ def exchange(proc, payload):
     return reply
 
 
-@contextmanager
 def connect(worker, database):
+    return channel([worker, database, "drive"], {"LANG": "C.UTF-8"})
+
+
+@contextmanager
+def channel(command, env, *, timeout=None):
     try:
         proc = subprocess.Popen(
-            [worker, database, "drive"],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env={"LANG": "C.UTF-8"},
+            env=env,
             bufsize=0,
         )
     except OSError:
@@ -105,9 +109,12 @@ def connect(worker, database):
         try:
             os.set_blocking(proc.stdin.fileno(), False)
             os.set_blocking(proc.stdout.fileno(), False)
-            yield lambda payload: exchange(proc, payload)
+            if timeout is None:
+                yield lambda payload: exchange(proc, payload)
+            else:
+                yield lambda payload: exchange(proc, payload, timeout)
         finally:
             # A stopped run or failed model call can end between exchanges.
             if proc.poll() is None:
                 with suppress(ValueError, sqlite3.Error):
-                    _finish(proc, time.monotonic() + TIMEOUT)
+                    _finish(proc, time.monotonic() + (timeout or TIMEOUT))

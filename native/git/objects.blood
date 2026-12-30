@@ -1,0 +1,140 @@
+namespace review
+
+// Decode just the task and receipt fields needed to bind Git objects to this run.
+@derive(std.Json)
+priv struct ReviewTask {
+    id: i64
+    title: str
+    stage: str
+    edit: bool
+    base: str
+    commit: str
+}
+
+@derive(std.Json)
+priv struct ReviewReceipt {
+    passed: bool
+    base: str
+    tree: str
+    commit: str
+    diff: str
+    // Early reviews carried the complete diff only. Such a receipt can
+    // still confirm its Git objects but cannot prove file boundaries.
+    patches: Vec<Patch> = []
+}
+
+@derive(std.Json)
+priv struct ObjectRequest {
+    task: ReviewTask
+    run: i64
+    result: ReviewReceipt
+    expected: str
+}
+
+priv fn commit_title(title: str) -> str {
+    let out = ""
+    let space = false
+    for c in title.chars() {
+        // Python split() also treats the ASCII information separators as spaces.
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) {
+            space = !out.is_empty()
+        } else {
+            if space { out.push(" ") }
+            space = false
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+// Check both the complete patch and the exact file boundaries shown in review.
+// A pathspec can match a directory, so compare literal names independently.
+priv fn checked_diff(repo: str, receipt: ReviewReceipt, target: str) -> str
+    needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    let names = ""
+    let joined = ""
+    for patch in receipt.patches {
+        if !safe_path(patch.path) || patch.diff.is_empty() { fail GitError.Failed }
+        names.push(patch.path)
+        names.push("\u{0}")
+        joined.push(patch.diff)
+    }
+    if joined.is_empty() || joined != receipt.diff { fail GitError.Failed }
+    let list = args.clone()
+    list.push("--name-only")
+    list.push("-z")
+    list.push(receipt.base.clone())
+    list.push(target.clone())
+    list.push("--")
+    if git(repo,list)? != names { fail GitError.Failed }
+    args.push(receipt.base.clone())
+    args.push(target.clone())
+    args.push("--")
+    let diff = git(repo,args)?
+    if diff != receipt.diff { fail GitError.Failed }
+    for patch in receipt.patches {
+        let one = args.clone()
+        one.push(patch.path.clone())
+        if git(repo,one)? != patch.diff { fail GitError.Failed }
+    }
+    diff
+}
+
+priv fn publish_review(repo: str, reference: str, req: ObjectRequest) -> str
+    needs { std.sys.Process } fails { GitError } {
+    let title = commit_title(req.task.title)
+    if title.is_empty() || title.contains("\u{0}") { fail GitError.Failed }
+    if git(repo,["cat-file","-t",req.task.base.clone()])? != "commit\n" ||
+        git(repo,["cat-file","-t",req.result.tree.clone()])? != "tree\n" { fail GitError.Failed }
+    let _ = checked_diff(repo,req.result,req.result.tree)?
+    let commit = git_commit(repo,req.result.tree,req.task.base,title)?.trim().clone()
+    if !oid(commit) { fail GitError.Failed }
+    // Compare and create in a single Git operation, never following a symbolic ref.
+    let _ = git(repo,["update-ref","--no-deref",reference.clone(),commit.clone(),
+        "0000000000000000000000000000000000000000"])?
+    commit
+}
+
+priv fn matches_review(repo: str, reference: str, req: ObjectRequest) -> bool
+    needs { std.sys.Process } fails { GitError } {
+    let commit = git(repo,["show-ref","--verify","--hash",reference.clone()])?
+    if commit != "${req.expected}\n" { return false }
+    let facts = git(repo,["show","-s","--no-notes","--format=%H %P %T",req.expected.clone(),"--"])?
+    facts == "${req.expected} ${req.task.base} ${req.result.tree}\n"
+}
+
+fn review_objects(repo: str, action: str, raw: str) -> str needs { std.sys.Process } {
+    let invalid = match action {
+        "pin" => "Expected a tested edit.",
+        "confirm" => "Reopen the exact commit before accepting.",
+        "patch" => "Accept this tested edit before exporting it.",
+        _ => return rejected("Invalid review operation."),
+    }
+    let req = std.json.decode<ObjectRequest>(raw) catch { _ => return rejected(invalid) }
+    if req.task.id <= 0 || req.run <= 0 || !req.task.edit || !req.result.passed ||
+        !oid(req.task.base) || req.task.base != req.result.base || !oid(req.result.tree) ||
+        req.result.diff.is_empty() || (action == "patch" && req.task.stage != "Done") {
+        return rejected(invalid)
+    }
+    let reference = "refs/relay/reviews/${req.task.id}/${req.run}"
+    if action == "pin" {
+        let commit = publish_review(repo,reference,req) catch { _ => return rejected(invalid) }
+        return "{\"commit\":\"$commit\"}"
+    }
+    if !oid(req.expected) || req.task.commit != req.expected || req.result.commit != req.expected {
+        return rejected("Reopen the exact commit before accepting.")
+    }
+    let matches = matches_review(repo,reference,req) catch { _ => false }
+    if !matches { return rejected("The reviewed commit has changed or disappeared.") }
+    if action == "confirm" { return "{}" }
+    let diff = checked_diff(repo,req.result,req.expected) catch {
+        _ => return rejected("Patch differs from the reviewed changes.")
+    }
+    "{\"diff\":${std.json.encode(diff)}}"
+}
+
+test "Git commit title collapses whitespace without changing the words" {
+    assert commit_title("  \tFix\n  le\u{a0}café\u{1c}today!  \r") == "Fix le café today!"
+    assert commit_title("\t\u{2003}") == ""
+}

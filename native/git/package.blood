@@ -1,0 +1,6 @@
+Package {
+    name: "review"
+    src: "."
+    entry: "review.main"
+    ffi: Ffi {}
+}

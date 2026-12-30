@@ -16,6 +16,7 @@ import isolated_build as blood
 import parcel
 import project_bundle
 import subq_checks
+import worker_pipe
 
 DOCS = "Relay docs"
 DOC_PATHS = ("README.md", "peek/README.md")
@@ -452,146 +453,75 @@ def verify(state, task, files, docs_suite=None):
     return compare(repo, task, files, tests, "timer tests")
 
 
-def verify_source_base(repo, base, names, inputs):
-    """Follow-ups may inherit edits, never a new harness or build input."""
-    entries = git(repo, "ls-tree", "-r", base).splitlines()
-    modes = {line.split("\t", 1)[1]: line.split()[0] for line in entries}
-    if modes != {name: "100644" for name in inputs}:
-        raise ValueError("Unexpected project build files.")
-    fixed = [name for name in inputs if name not in names]
-    if fixed and git(
-        repo, "diff", "--name-only", "refs/heads/main", base, "--", *fixed
-    ):
-        raise ValueError("Pinned build inputs changed.")
+def _review(repo, action, request, *, checkout=None, suite=None):
+    root = Path(__file__).resolve().parent
+    binary = root / "relay-git"
+    if not binary.is_file():
+        binary = root / "build" / "relay-git"
+    if not binary.is_file():
+        raise ValueError("Build the native Git helper before reviewing tasks.")
+    # Git has its own deadline per command. Waiting on the fixed test suite
+    # never counts against the pipe deadline, just like a worker model call.
+    with worker_pipe.channel(
+        [binary, repo.absolute(), action], GIT_ENV, timeout=30
+    ) as send:
+        reply = send(request)
+        if suite is not None:
+            for phase in ("before", "after"):
+                if reply.get("op") == "done":
+                    break
+                if reply != {"op": "check", "phase": phase}:
+                    raise ValueError("Unexpected verification request.")
+                reply = send({"tests": suite(checkout)})
+        if reply.get("op") != "done" or not isinstance(reply.get("result"), dict):
+            raise ValueError("Incomplete review.")
+        result = reply["result"]
+        if result.get("error"):
+            raise ValueError(result["error"])
+        return result
 
 
 def compare(repo, task, files, suite, suite_name):
-    names = sorted(writable(task["project"], task.get("scope", ""), files))
-    base = task["base"]
-    if not re.fullmatch("[0-9a-f]{40}", base) or sorted(files) != names:
-        raise ValueError("Unregistered snapshot.")
-    if is_code(task):
-        verify_source_base(
+    project, scope = task["project"], task.get("scope", "")
+    names = sorted(writable(project, scope, files))
+    inputs = sorted(pinned_inputs(project, scope, files)) if is_code(task) else []
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as parent:
+        return _review(
             repo,
-            base,
-            names,
-            pinned_inputs(task["project"], task.get("scope", ""), files),
-        )
-    with tempfile.TemporaryDirectory(prefix=f"{repo.name}-{task['id']}-") as parent:
-        wt = Path(parent) / "checkout"
-        git(repo, "worktree", "add", "--quiet", "--detach", wt, base)
-        try:
-            for name in names:
-                if git(wt, "ls-tree", "HEAD", "--", name).split()[:2] != [
-                    "100644",
-                    "blob",
-                ]:
-                    raise ValueError("Expected a tracked regular file.")
-            before = suite(wt)
-            for name in names:
-                (wt / name).write_bytes(files[name].encode())
-            git(wt, "add", "--", *names)
-            tree = git(wt, "write-tree").strip()
-            patches = []
-            for name in names:
-                patch = git(
-                    wt, "diff", "--no-ext-diff", "--cached", "--no-color", "--", name
-                )
-                if patch:
-                    patches.append({"path": name, "diff": patch})
-            diff = "".join(p["diff"] for p in patches)
-            after = before if not diff and is_code(task) else suite(wt)
-            passed = sum(t["pass"] for t in after)
-            ok = passed == len(after)
-            report = f"{passed} of {len(after)} {suite_name} passed."
-            if task["edit"] and not diff:
-                ok = False
-                report += " No changes to review."
-            if not task["edit"] and diff:
-                ok = False
-                report += " Pending changes require an edit run."
-            return {
-                "base": base,
+            "compare",
+            {
+                "parent": parent,
+                "base": task["base"],
+                "edit": task.get("edit", False),
                 "suite": suite_name,
-                "tree": tree,
-                "diff": diff,
-                "patches": patches,
-                "before": before,
-                "tests": after,
-                "passed": ok,
-                "summary": report,
-                "commit": "",
-            }
-        finally:
-            # Restore only the registered paths in this temporary checkout.
-            git(wt, "restore", "--staged", "--worktree", "--source=HEAD", "--", *names)
-            git(repo, "worktree", "remove", wt)
+                "names": names,
+                "inputs": inputs,
+                "files": files,
+            },
+            checkout=Path(parent) / "checkout",
+            suite=suite,
+        )
 
 
 def review_ref(tid, run):
     return f"refs/relay/reviews/{tid}/{run}"
 
 
+def _objects(action, state, task, run, result, expected=""):
+    return _review(
+        task_repository(state, task),
+        action,
+        {"task": task, "run": run, "result": result, "expected": expected},
+    )
+
+
 def pin(state, task, run, result):
-    if not (
-        task["edit"]
-        and result["passed"]
-        and result["diff"]
-        and result["base"] == task["base"]
-    ):
-        raise ValueError("Expected a tested edit.")
-    repo = task_repository(state, task)
-    title = " ".join(task["title"].split())
-    oid = git(
-        repo, "commit-tree", result["tree"], "-p", task["base"], message=title + "\n"
-    ).strip()
-    git(repo, "update-ref", review_ref(task["id"], run), oid, "0" * 40)
-    result["commit"] = oid
+    result["commit"] = _objects("pin", state, task, run, result)["commit"]
 
 
 def confirm(state, task, run, result, expected):
-    repo = task_repository(state, task)
-    ref = review_ref(task["id"], run)
-    if (
-        not expected
-        or not result
-        or result["commit"] != expected
-        or task["commit"] != expected
-    ):
-        raise ValueError("Reopen the exact commit before accepting.")
-    try:
-        resolved = git(repo, "show", "-s", "--format=%H %P %T", ref).split()
-    except subprocess.CalledProcessError:
-        resolved = []
-    if resolved != [expected, task["base"], result["tree"]]:
-        raise ValueError("The reviewed commit has changed or disappeared.")
+    _objects("confirm", state, task, run, result, expected)
 
 
 def approved_patch(state, task, run, result, expected):
-    """Derive the download from the exact accepted Git objects."""
-    if (
-        task["stage"] != "Done"
-        or not task.get("edit")
-        or not result
-        or not result["passed"]
-    ):
-        raise ValueError("Accept this tested edit before exporting it.")
-    confirm(state, task, run, result, expected)
-    diff = git(
-        task_repository(state, task),
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-renames",
-        task["base"],
-        expected,
-        "--",
-    )
-    if (
-        not diff
-        or diff != result["diff"]
-        or diff != "".join(row["diff"] for row in result["patches"])
-    ):
-        raise ValueError("Patch differs from the reviewed changes.")
-    return diff
+    return _objects("patch", state, task, run, result, expected)["diff"]

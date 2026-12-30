@@ -1,0 +1,146 @@
+namespace review
+
+@derive(std.Json)
+priv struct Checkout {
+    parent: str
+    base: str
+    edit: bool
+    suite: str
+    names: Vec<str>
+    inputs: Vec<str>
+    files: std.Map<str,str>
+}
+
+@derive(std.Json)
+priv struct Report {
+    base: str
+    suite: str
+    tree: str
+    diff: str = ""
+    patches: Vec<Patch> = []
+    before: Vec<std.json.Value>
+    tests: Vec<std.json.Value> = []
+    passed: bool = false
+    summary: str = ""
+    commit: str = ""
+}
+
+// The edit scope and the complete compiler input list are independent.
+// Follow-ups may inherit edits but never a modified test harness.
+priv fn check_base(repo: str, job: Checkout) -> str needs { std.sys.Process } fails { GitError } {
+    if !oid(job.base) || job.names.is_empty() || job.files.len() != job.names.len() ||
+        !job.parent.starts_with("/") { return "Unregistered snapshot." }
+    let seen = Vec.new<str>()
+    for name in job.names {
+        if !safe_path(name) || !job.files.contains(name) || seen.contains(name) { return "Unregistered snapshot." }
+        seen.push(name.clone())
+    }
+    let tracked = Vec.new<str>()
+    let pinned = !job.inputs.is_empty()
+    let entries = git(repo,["ls-tree","-r",job.base.clone()])?
+    for entry in entries.lines() {
+        let parts = entry.split_once("\t") catch { _ => fail GitError.Failed }
+        if pinned && (!job.inputs.contains(parts.after) || !parts.before.starts_with("100644 blob ")) {
+            return "Unexpected project build files."
+        }
+        if parts.before.starts_with("100644 blob ") { tracked.push(parts.after.clone()) }
+    }
+    for name in job.names {
+        if !tracked.contains(name) { return "Expected a tracked regular file." }
+    }
+    if pinned {
+        if tracked.len() != job.inputs.len() { return "Unexpected project build files." }
+        let args: Vec<str> = ["diff","--name-only","--no-ext-diff","--no-textconv","refs/heads/main",job.base.clone(),"--"]
+        for input in job.inputs {
+            if !safe_path(input) || !tracked.contains(input) { return "Unexpected project build files." }
+            if !job.names.contains(input) { args.push(input.clone()) }
+        }
+        if job.inputs.len() > job.names.len() && !git(repo,args)?.is_empty() {
+            return "Pinned build inputs changed."
+        }
+    }
+    ""
+}
+
+// Only a phase crosses to the host. There is no command, path or test name
+// in the callback and no access to the board database from this helper.
+@derive(std.Json)
+priv struct SuiteReply { tests: Vec<std.json.Value> }
+
+priv fn checks(phase: str) -> Vec<std.json.Value> needs { std.sys.Stdio } fails { GitError } {
+    std.sys.Stdio.write_out("{\"op\":\"check\",\"phase\":\"$phase\"}\n") catch { _ => fail GitError.Failed }
+    let reply = std.json.decode<SuiteReply>(frame()?) catch { _ => fail GitError.Failed }
+    if reply.tests.is_empty() { fail GitError.Failed }
+    for row in reply.tests {
+        let passed = row.get("pass") catch { _ => fail GitError.Failed }
+        if !passed.as_bool().is_some() { fail GitError.Failed }
+    }
+    reply.tests
+}
+
+priv fn replace_files(wt: str, job: Checkout) needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["add","--"]
+    for name in job.names {
+        let path = wt.clone()
+        let parts = name.split("/")
+        for i in 0..parts.len() {
+            path.push("/")
+            path.push(parts[i])
+            let stat = std.sys.Fs.lstat(path) catch { _ => fail GitError.Failed }
+            if i+1 == parts.len() {
+                if !(stat.kind is std.sys.FileKind.File) { fail GitError.Failed }
+            } else if !(stat.kind is std.sys.FileKind.Dir) { fail GitError.Failed }
+        }
+        let .Some(text) = job.files.get_view(name) else { fail GitError.Failed }
+        std.sys.write_text(path,text) catch { _ => fail GitError.Failed }
+        args.push(name.clone())
+    }
+    let _ = git(wt,args)?
+}
+
+priv fn evaluate(wt: str, job: Checkout) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { GitError } {
+    let before = checks("before")?
+    if !git(wt,["status","--porcelain","--untracked-files=all"])?.is_empty() {
+        return rejected("The baseline check changed the checkout.")
+    }
+    replace_files(wt,job)?
+    let tree = git(wt,["write-tree"])?.trim().clone()
+    if !oid(tree) { fail GitError.Failed }
+    let report = Report { base: job.base.clone(), suite: job.suite.clone(), tree: tree.clone(), before }
+    for name in job.names {
+        let diff = git(wt,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--no-renames","--",name.clone()])?
+        if diff.is_empty() { continue }
+        report.diff.push(diff)
+        report.patches.push(Patch { path: name.clone(), diff })
+    }
+    let changed = !report.diff.is_empty()
+    report.tests = if !changed && !job.inputs.is_empty() { report.before.clone() } else { checks("after")? }
+    if git(wt,["write-tree"])?.trim() != tree ||
+        !git(wt,["diff","--name-only","--no-ext-diff","--no-textconv","--"])?.is_empty() {
+        return rejected("The checks changed the reviewed checkout.")
+    }
+    let passed: u64 = 0
+    for row in report.tests {
+        let result = row.get("pass") catch { _ => fail GitError.Failed }
+        if result.as_bool() == .Some(true) { passed += 1 }
+    }
+    report.passed = passed == report.tests.len() && job.edit == changed
+    report.summary = "$passed of ${report.tests.len()} ${job.suite} passed."
+    if job.edit && !changed { report.summary.push(" No changes to review.") }
+    if !job.edit && changed { report.summary.push(" Pending changes require an edit run.") }
+    std.json.encode(report)
+}
+
+fn compare(repo: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { GitError } {
+    let job = std.json.decode<Checkout>(raw) catch { _ => return rejected("Unregistered snapshot.") }
+    let error = check_base(repo,job)?
+    if !error.is_empty() { return rejected(error) }
+    let wt = "${job.parent}/checkout"
+    let _ = git(repo,["worktree","add","--quiet","--detach",wt.clone(),job.base.clone()])?
+    // Only remove the checkout created above. EOF during either suite also
+    // reaches this path. Never prune registrations for other checkouts.
+    let result = evaluate(wt,job) catch { _ => rejected("Git checkout verification failed.") }
+    let _ = git(repo,["worktree","remove","--force",wt])?
+    result
+}

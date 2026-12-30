@@ -1,0 +1,54 @@
+namespace review
+
+enum GitError { Failed }
+
+fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { GitError } {
+    run_git(repo,args,"")?
+}
+
+// Keep the private task title out of command lines and process listings.
+fn git_commit(repo: str, tree: str, base: str, title: str) -> str
+    needs { std.sys.Process } fails { GitError } {
+    if title.is_empty() || title.len() > 4096 || title.contains("\u{0}") { fail GitError.Failed }
+    run_git(repo,["commit-tree",tree.clone(),"-p",base.clone()],"$title\n")?
+}
+
+// Python launches this helper with only GIT_ENV, including the trusted PATH
+// and local commit identity. Never pass the private request stream to Git.
+priv fn run_git(repo: str, args: Vec<str>, message: str) -> str
+    needs { std.sys.Process } fails { GitError } {
+    if repo.is_empty() { fail GitError.Failed }
+    let cmd = std.sys.command("git")
+    cmd.args = ["-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "-C", repo.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 10_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    if message.is_empty() { pipes.stdin = .Null }
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd,pipes) catch { _ => fail GitError.Failed }
+    if !message.is_empty() {
+        child.write_all(message) catch { _ => {
+            child.abort()
+            fail GitError.Failed
+        } }
+        child.close_stdin()
+    }
+
+    // Process.run replaces malformed UTF-8. A review must preserve every byte
+    // of a diff or reject the result, including on overflow or a late failure.
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut out) catch { _ => {
+            child.abort()
+            fail GitError.Failed
+        } }
+        if out.len() > 8 * 1024 * 1024 {
+            child.abort()
+            fail GitError.Failed
+        }
+        if n == 0 { break }
+    }
+    let status = child.close_exit() catch { _ => fail GitError.Failed }
+    if status != (.Code { code: 0 }) { fail GitError.Failed }
+    out.to_str() catch { _ => fail GitError.Failed }
+}

@@ -128,8 +128,24 @@ so concurrent replies do not compete for an exclusive SQLite writer lock.
 The worker waits up to two seconds in backoff before giving up on a busy
 database. It retries only before issuing writes.
 If the process exits without confirming a commit, inspect Activity before
-retrying. The host never replays that reply. The host still coordinates Git
-checks, review decisions and notification delivery.
+retrying. The host never replays that reply. It still chooses a trusted test
+suite, checks for new guidance during verification and delivers alerts.
+
+## Git reviews
+
+`relay-git` runs on the board host. A private pipe carries the base commit,
+allowed paths, fixed inputs and proposed file contents. The helper checks
+the base tree and opens its own detached checkout. It asks the host for
+the baseline checks and then, where needed, a second run after staging
+the edits. Neither request can choose a command. An unchanged code snapshot
+reuses the baseline results. An edit with no changes cannot pass.
+
+After checking that the task is still current, the host asks the helper to
+pin a passing edit. Blood verifies the tree and each patch, creates the
+commit and writes a new per-run ref. Approval requires the same commit,
+parent and tree. Download regenerates the diff from Git and compares the
+full patch and every file with the review. These operations never advance
+the project's main branch or push to a remote.
 
 ## Build and verify
 
@@ -138,8 +154,9 @@ source tree. Tests use disposable databases.
 
 ```sh
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
+(cd native/git && blood check && blood test && blood build --release -o ../../build/relay-git)
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_checkout test_git_review
 ```
 
 The build checks the Blood package and runs its projection test. The separate

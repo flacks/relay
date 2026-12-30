@@ -292,7 +292,29 @@ header button {
 }
 #filter {
   margin: 0 22px 5px;
+  display: flex;
+  gap: 8px;
+}
+.task-search {
   position: relative;
+  flex: 1;
+  min-width: 0;
+  container-type: inline-size;
+}
+#stage {
+  font-size: 13px;
+  font-weight: 550;
+  padding: 7px 6px 7px 9px;
+  max-width: 47%;
+  cursor: pointer;
+  border-color: var(--line);
+}
+#stage.active {
+  border-color: var(--orange);
+}
+#clear-filters {
+  display: block;
+  margin: 12px auto;
 }
 #filter input {
   width: 100%;
@@ -314,6 +336,29 @@ header button {
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0 5px;
+}
+#filter kbd,
+#filter svg {
+  pointer-events: none;
+}
+@container (max-width: 183px) {
+  #filter kbd {
+    display: none;
+  }
+  #filter input {
+    padding-right: 9px;
+  }
+}
+@media (max-width: 790px), (pointer: coarse) {
+  #filter input,
+  #stage {
+    min-height: 44px;
+  }
+  #filter svg,
+  #filter kbd {
+    top: 50%;
+    transform: translateY(-50%);
+  }
 }
 #list {
   overflow-y: auto;

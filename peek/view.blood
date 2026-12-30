@@ -81,8 +81,15 @@ fn project(mut s: Model) {
 }
 
 fn snapshot(mut s: Model, data: [u8]) -> bool {
-    let text = std.text.from_utf8_slice(data) catch { _ => return false }
-    let action = std.json.decode<Action>(text) catch { _ => return false }
+    // Dispatch by the operation alone before decoding the task list once.
+    let op = std.json.Cursor.new(data).field("op") catch { std.json.Bad { .. } => return false }
+    let name = op.as_str() catch { std.json.Bad { .. } => return false }
+    if name == "board" {
+        let .Some(board) = board_projection(data) else { return false }
+        s.output = std.json.encode(board)
+        return true
+    }
+    let action = std.json.decode_bytes<Action>(data) catch { std.json.Bad { .. } => return false }
     let valid = stages()
     if action.op == "snapshot" {
         for i in 0..action.tasks.len() {

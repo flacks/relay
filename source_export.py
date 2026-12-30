@@ -69,6 +69,7 @@ BASE_FILES = [
     "tests.blood",
     "tools.blood",
     "web/app.js",
+    "web/board_test.cjs",
     "web/index.html",
     "web/mark.svg",
     "web/style.css",
@@ -175,6 +176,7 @@ NATIVE_FILES = [
     "peek/peek.css",
     "peek/peek.js",
     "peek/view.blood",
+    "peek/board.blood",
 ]
 FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_FILES)
 
@@ -450,6 +452,18 @@ ROUTES = {
             "native/web/reply.blood",
             "fn protect(",
             "Application assets can be revalidated. Private data stays out of the browser cache.",
+        ),
+        (
+            "Filter tasks",
+            "web/app.js",
+            "function boardView(",
+            "Match your search in the browser. Only the match flag and project and stage details go to the module.",
+        ),
+        (
+            "Group rows",
+            "peek/board.blood",
+            "fn board_projection(",
+            "Count matching tasks by stage and return visible rows in priority order within each group.",
         ),
     ],
     "Task activity": [

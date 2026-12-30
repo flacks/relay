@@ -15,8 +15,10 @@ An interrupted operation is never replayed. Losing a server stops the pool
 so a service manager can restart it.
 
 Only fixed application assets get private caching and optional compression.
-Only Peek's HTML enables WebAssembly. Keep access restricted to the owner,
-including local processes. Origin checks do not authenticate a user.
+Only the board and Peek HTML pages allow WebAssembly compilation with
+`'wasm-unsafe-eval'`. Scripts still load from the same origin. Keep access
+restricted to the owner, including local processes. Origin checks do not
+authenticate a user.
 
 ## Read-only board and Peek
 

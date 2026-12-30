@@ -68,6 +68,37 @@ class BoardServer(unittest.TestCase):
         self.assertNotIn(b"private", body)
         self.callback.assert_called_once()
 
+    def test_only_successful_board_and_peek_assets_get_wasm(self):
+        default = (
+            "default-src 'self'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'"
+        )
+        wasm = default + "; script-src 'self' 'wasm-unsafe-eval'"
+        tag = '"board"'
+        for path, status, etag, expected in (
+            ("/", 200, tag, wasm),
+            ("/peek/?project=demo", 200, tag, wasm),
+            ("/peek/other.html", 200, tag, default),
+            ("/?project=demo", 200, "", default),
+            ("/peek/", 404, tag, default),
+            ("/", 500, tag, default),
+        ):
+            with self.subTest(path=path, status=status, etag=etag):
+                self.callback.return_value = web_server.Reply(
+                    status, b"<html></html>", "text/html", etag=etag
+                )
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+                try:
+                    conn.request("GET", path, headers={"If-None-Match": tag})
+                    with conn.getresponse() as response:
+                        code = 304 if status == 200 and etag else status
+                        self.assertEqual(response.status, code)
+                        self.assertEqual(
+                            response.headers["Content-Security-Policy"], expected
+                        )
+                finally:
+                    conn.close()
+
     def test_child_exits_when_callback_pipe_closes(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

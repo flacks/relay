@@ -132,7 +132,8 @@ class Providers(unittest.TestCase):
             policy = response.headers["Content-Security-Policy"]
             self.assertIn("default-src 'self'", policy)
             self.assertIn("frame-ancestors 'none'", policy)
-            self.assertNotIn("wasm-unsafe-eval", policy)
+            self.assertIn("script-src 'self' 'wasm-unsafe-eval'", policy)
+            self.assertNotIn("'unsafe-eval'", policy)
         with patch.object(host, "ask_source") as ask:
             for headers, code in [
                 ({"Host": "other.invalid"}, 403),
@@ -147,6 +148,35 @@ class Providers(unittest.TestCase):
                         self.assertEqual(response.code, code)
                         self.assertEqual(response.headers["Cache-Control"], "no-store")
             ask.assert_not_called()
+
+    def test_wasm_policy_only_on_board_and_peek_documents(self):
+        get = self.http()
+        peek = host.DB.parent / "peek"
+        peek.mkdir()
+        (peek / "index.html").write_text("<title>Peek</title>")
+        (peek / "window.js").write_text("export {}")
+        (peek / "surface.wasm").write_bytes(b"\0asm\1\0\0\0")
+        with (
+            patch.object(host, "PEEK", peek),
+            patch.object(host, "LIBRARY", object()),
+            patch.object(host, "SOURCE", {"name": "Relay"}),
+        ):
+            for path, mime, allow in (
+                ("/?task=1", "text/html", True),
+                ("/peek/", "text/html", True),
+                ("/peek/index.html?open=1", "text/html", True),
+                ("/library/?next=/peek/", "text/html", False),
+                ("/source.html", "text/html", False),
+                ("/app.js", "text/javascript", False),
+                ("/peek/window.js", "text/javascript", False),
+                ("/peek/surface.wasm", "application/wasm", False),
+                ("/api/board", "application/json", False),
+            ):
+                with self.subTest(path=path), get(path) as response:
+                    self.assertEqual(response.headers.get_content_type(), mime)
+                    policy = response.headers["Content-Security-Policy"]
+                    self.assertEqual("'wasm-unsafe-eval'" in policy, allow)
+                    self.assertNotIn("'unsafe-eval'", policy)
 
     def test_matrix_browser_review_and_approval_wake_pending_alerts_only(self):
         request = self.http()

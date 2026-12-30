@@ -91,18 +91,145 @@ async function api(path, data) {
   if (!res.ok) throw Error(out.error || "Request refused");
   return out;
 }
-function nav() {
+// Use the existing Peek module without delaying first paint. The board can
+// also run from a source checkout without a compiled surface.
+let surface,
+  started = false,
+  lastSnapshot,
+  lastView;
+const queue = $("#queue"),
+  search = $("#search"),
+  stagePicker = $("#stage");
+async function loadBoard() {
+  started = true;
+  try {
+    const [{ openWindow }, data] = await Promise.all([
+      import("/peek/window.js"),
+      fetch("/peek/surface.wasm"),
+    ]);
+    if (!data.ok) return;
+    surface = await openWindow(await data.arrayBuffer(), 1, 1, true);
+  } catch {
+    return;
+  }
+  // Only the projection changes. Don't refetch the selected task or
+  // replace its detail panel, drafts or selection when the module arrives.
+  const view = boardView();
+  nav(view);
+  if (mode !== "Learning") list(view);
+}
+
+function browserBoard(input) {
+  const counts = new Map(input.projects.map((p) => [p, 0]));
+  const rows = new Map(stages.map((s) => [s, []]));
+  let done = 0;
+  input.tasks.forEach((task, i) => {
+    const { project, match } = task,
+      completed = task.stage === "Done";
+    if (completed) done++;
+    counts.set(project, (counts.get(project) || 0) + Number(!completed));
+    if (
+      match &&
+      completed === input.completed &&
+      (!input.project || input.project === project)
+    )
+      rows.get(displayStage(task))?.push(i);
+  });
+  const groups = stages
+    .filter((s) => (s === "Done") === input.completed)
+    .map((stage) => ({
+      stage,
+      count: rows.get(stage).length,
+      rows: !input.stage || stage === input.stage ? rows.get(stage) : [],
+    }));
+  return {
+    open: input.tasks.length - done,
+    done,
+    projects: Array.from(counts, ([name, count]) => ({ name, count })),
+    groups,
+  };
+}
+
+function boardView() {
+  const query = search.value.toLowerCase();
+  const input = {
+    op: "board",
+    completed: mode === "Completed",
+    project: filter,
+    stage: mode === "Board" ? stagePicker.value : "",
+    projects: cfg.projects || [],
+    // Never send the search, titles, task IDs or worker names to the surface.
+    tasks: tasks.map((t) => ({
+      project: t.project,
+      stage: t.stage,
+      paused: !!t.paused,
+      match:
+        !query ||
+        [t.title, t.project, ref(t), t.worker]
+          .join(" ")
+          .toLowerCase()
+          .includes(query),
+    })),
+  };
+  if (!started && cfg.peek) loadBoard();
+  if (surface) {
+    const snapshot = JSON.stringify(input);
+    if (snapshot === lastSnapshot) return lastView;
+    try {
+      if (!surface.edit(performance.now(), 0n, 0, 0, 0, snapshot))
+        throw Error();
+      const view = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(surface.projection()),
+      );
+      if (
+        view.open + view.done !== tasks.length ||
+        !Array.isArray(view.projects) ||
+        !Array.isArray(view.groups) ||
+        !view.groups.every(
+          (g) => Number.isInteger(g.count) && Array.isArray(g.rows),
+        )
+      )
+        throw Error();
+      lastSnapshot = snapshot;
+      lastView = view;
+      queue.dataset.engine = "blood";
+      return view;
+    } catch {
+      if (!surface.dead) surface.close();
+      surface = null;
+      lastSnapshot = lastView = null;
+    }
+  }
+  queue.dataset.engine = "browser";
+  return browserBoard(input);
+}
+
+// Leave focus, open pickers and scroll position alone on unchanged polls.
+const rendered = new WeakMap();
+function replaceContent(node, markup) {
+  if (rendered.get(node) === markup) return;
+  rendered.set(node, markup);
+  node.innerHTML = markup;
+}
+
+function resetFilters() {
+  search.value = "";
+  stagePicker.value = "";
+}
+
+function nav(view) {
   const choices = [
-    ["Board", "board", tasks.filter((t) => t.stage !== "Done").length],
+    ["Board", "board", view.open],
     [
       "Learning",
       "learn",
       cfg.skills.filter((x) => x.state === "Suggested").length +
         (cfg.related?.pairs?.length || 0),
     ],
-    ["Completed", "done", tasks.filter((t) => t.stage === "Done").length],
+    ["Completed", "done", view.done],
   ];
-  $("#nav").innerHTML =
+  replaceContent(
+    $("#nav"),
     choices
       .map(([name, i, n]) =>
         btn(
@@ -113,40 +240,37 @@ function nav() {
         ),
       )
       .join("") +
-    (cfg.library
-      ? '<a class="source-link" href="/library/">' +
-        ico("library") +
-        "Skill library <b>" +
-        esc(cfg.library.count) +
-        "</b></a>"
-      : "") +
-    (cfg.source
-      ? '<a class="source-link" href="/source.html" target="_blank" rel="noopener" title="Relay source · read only · opens in a new tab">' +
-        ico("fork") +
-        "Source map <b>↗</b></a>"
-      : "") +
-    (cfg.peek === true
-      ? '<a class="source-link" href="/peek/">' + ico("board") + "Peek</a>"
-      : "") +
-    "<h3>Projects</h3>" +
-    [...new Set([...cfg.projects, ...tasks.map((t) => t.project)])]
-      .map((p) => btn("project", project(p), p === filter ? "selected" : "", p))
-      .join("");
+      (cfg.library
+        ? '<a class="source-link" href="/library/">' +
+          ico("library") +
+          "Skill library <b>" +
+          esc(cfg.library.count) +
+          "</b></a>"
+        : "") +
+      (cfg.source
+        ? '<a class="source-link" href="/source.html" target="_blank" rel="noopener" title="Relay source · read only · opens in a new tab">' +
+          ico("fork") +
+          "Source map <b>↗</b></a>"
+        : "") +
+      (cfg.peek === true
+        ? '<a class="source-link" href="/peek/">' + ico("board") + "Peek</a>"
+        : "") +
+      "<h3>Projects</h3>" +
+      view.projects
+        .map(({ name, count }) =>
+          btn(
+            "project",
+            project(name) + `<b>${count}</b>`,
+            name === filter ? "selected" : "",
+            esc(name),
+          ),
+        )
+        .join(""),
+  );
+  stagePicker.hidden = mode !== "Board";
   $("header h1").textContent = filter || mode;
   $("#filter").hidden = mode === "Learning";
   $("#add").hidden = mode === "Learning" || filter === "Relay";
-}
-function visible() {
-  const query = $("#search").value.toLowerCase();
-  return tasks.filter(
-    (t) =>
-      (mode === "Completed") === (t.stage === "Done") &&
-      (!filter || t.project === filter) &&
-      [t.title, t.project, ref(t), t.worker]
-        .join(" ")
-        .toLowerCase()
-        .includes(query),
-  );
 }
 const ratingLabel = (rating) =>
   rating === "helpful" ? "Helpful" : "Not useful";
@@ -255,7 +379,7 @@ function recurrence(s) {
     : `Recurring · ${esc(s.accepted)} accepted reviews`;
   return `<span class="worker recurring">${ico("learn")} ${label}</span>`;
 }
-function list() {
+function list(view = boardView()) {
   if (mode === "Learning") {
     const hint =
       !cfg.related?.pairs?.length &&
@@ -264,7 +388,8 @@ function list() {
         ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
         : "";
     const related = relatedRows();
-    $("#list").innerHTML =
+    replaceContent(
+      $("#list"),
       related +
         feedbackHistory() +
         (related && cfg.skills.length
@@ -281,32 +406,52 @@ function list() {
             ),
           )
           .join("") ||
-      '<p class="empty">Suggestions appear here after a verified run.</p>';
+        '<p class="empty">Suggestions appear here after a verified run.</p>',
+    );
     return;
   }
+  if (!stagePicker.hidden) {
+    const chosen = stagePicker.value;
+    const count = view.groups.reduce((n, g) => n + g.count, 0);
+    replaceContent(
+      stagePicker,
+      `<option value="">All open · ${count}</option>` +
+        view.groups
+          .map(
+            ({ stage, count }) =>
+              `<option value="${stage}">${stage} · ${count}</option>`,
+          )
+          .join(""),
+    );
+    stagePicker.value = chosen;
+    stagePicker.classList.toggle("active", !!chosen);
+  }
   const groups =
-    stages
-      .map((stage) => {
-        const rows = visible().filter((t) => displayStage(t) === stage);
+    view.groups
+      .map(({ stage, rows }) => {
         if (!rows.length) return "";
         return (
           `<div class="group"><h3><i class="${stage}"></i>${stage} <b>${rows.length}</b></h3>` +
           rows
-            .map((t) =>
-              btn(
+            .map((i) => {
+              const t = tasks[i];
+              return btn(
                 "open",
                 `<span class="meta">${project(t.project)}<small>${ref(t)}</small></span><strong>${esc(t.title)}</strong><span class="worker">${t.priority ? ico("star") : ""}${ico("bolt")}${esc(Providers.name(t))}${t.parent ? " · Fork of #" + t.parent : ""}${stage === "Working" || stage === "Paused" ? `<span class="calls">${t.pendingScope ? "Scope review" : callCount(t)}</span>` : ""}</span>`,
                 "row " + (t.id === current()?.id ? "selected" : ""),
                 t.id,
-              ),
-            )
+              );
+            })
             .join("") +
           "</div>"
         );
       })
-      .join("") || '<p class="empty">No matching tasks</p>';
+      .join("") ||
+    (search.value || stagePicker.value
+      ? '<div class="empty">No matching tasks<button id="clear-filters" data-do="clear-filters">Clear filters</button></div>'
+      : `<p class="empty">No ${mode === "Completed" ? "completed" : "open"} tasks</p>`);
   const plan = projectPlan(filter);
-  $("#list").innerHTML = (plan ? planButton(plan) : "") + groups;
+  replaceContent($("#list"), (plan ? planButton(plan) : "") + groups);
 }
 function showTheme() {
   const light = document.documentElement.dataset.theme === "light";
@@ -1511,7 +1656,7 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
     const target = tasks.find((t) => t.id === id);
     mode = target?.stage === "Done" ? "Completed" : "Board";
     filter = "";
-    $("#search").value = "";
+    resetFilters();
     tab =
       (target && taskTabs(target).find((v) => v.toLowerCase() === linked)) ||
       "Activity";
@@ -1521,17 +1666,20 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
       say("That task isn't on this board.");
     }
   }
-  nav();
+  const view = boardView();
+  const filters = [stagePicker.value, search.value];
+  const updateList = () =>
+    list(
+      stagePicker.value === filters[0] && search.value === filters[1]
+        ? view
+        : boardView(),
+    );
+  nav(view);
   if (mode === "Learning") {
     const first = cfg.related?.pairs?.[0];
     item = !id && first ? { pair: first } : { skill: id || cfg.skills[0]?.id };
   } else {
-    id =
-      id ||
-      [...visible()].sort(
-        (a, b) =>
-          stages.indexOf(displayStage(a)) - stages.indexOf(displayStage(b)),
-      )[0]?.id;
+    id = id || tasks[view.groups.find((g) => g.rows.length)?.rows[0]]?.id;
     const next = id ? await api("task/" + id) : null;
     if (tick !== seq) return;
     if (
@@ -1547,7 +1695,7 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
       JSON.stringify(next?.guides) === JSON.stringify(item?.guides) &&
       next?.context === item?.context
     ) {
-      list();
+      updateList();
       return;
     }
     item = next;
@@ -1564,7 +1712,7 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
   const pos = focus ? document.activeElement.selectionStart : 0;
   const opened = soft ? openEvents() : new Set();
   if (reveal !== undefined) document.body.classList.toggle("reading", reveal);
-  list();
+  updateList();
   detail();
   bookmark();
   if (soft) restoreEvents(opened);
@@ -2017,7 +2165,7 @@ function form(op) {
     mode = reply.stage === "Done" ? "Completed" : "Board";
     filter = "";
     tab = "Activity";
-    $("#search").value = "";
+    resetFilters();
     await refresh(reply.id, { reveal: true });
   };
   $("#dialog").showModal();
@@ -2044,6 +2192,12 @@ document.addEventListener("click", async (e) => {
     t = current();
   try {
     if (action === "matrix") return matrixDevices();
+    if (action === "clear-filters") {
+      resetFilters();
+      list();
+      search.focus();
+      return;
+    }
     if (action === "theme") {
       const root = document.documentElement;
       root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
@@ -2071,7 +2225,7 @@ document.addEventListener("click", async (e) => {
       mode =
         action === "view" ? id : action === "learning" ? "Learning" : "Board";
       filter = action === "project" ? id : "";
-      $("#search").value = "";
+      resetFilters();
       tab = "Activity";
       document.body.classList.remove("reading");
       await refresh(action === "learning" ? +id : 0, {
@@ -2099,6 +2253,7 @@ document.addEventListener("click", async (e) => {
             ? "Completed"
             : "Board";
         filter = "";
+        resetFilters();
       }
       tab = "Activity";
       await refresh(+id, { reveal: true });
@@ -2269,7 +2424,14 @@ document.addEventListener("click", async (e) => {
     say(e.message);
   }
 });
-$("#search").oninput = list;
+search.oninput = stagePicker.onchange = () => {
+  list();
+  $("#list").scrollTop = 0;
+};
+search.onkeydown = (event) => {
+  if (event.key === "Enter" && !event.isComposing && !event.repeat)
+    $("#list [data-do=open]")?.click();
+};
 document.addEventListener("keydown", (e) => {
   if ($("dialog[open]") || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))
     return;
@@ -2285,7 +2447,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 $(".mobile.icon").innerHTML = ico("menu");
-$("#filter").insertAdjacentHTML("afterbegin", ico("search"));
+$(".task-search").insertAdjacentHTML("afterbegin", ico("search"));
 openLink();
 window.addEventListener("hashchange", openLink);
 setInterval(() => {

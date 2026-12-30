@@ -1,0 +1,134 @@
+namespace preview
+
+// Search stays in the browser. Only its boolean result and the fields
+// needed to place each task on the board cross the surface boundary.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BoardTask {
+    project: str
+    stage: str
+    paused: bool
+    @std.Json(rename: "match") matches: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BoardRequest {
+    op: str
+    tasks: Vec<BoardTask>
+    projects: Vec<str>
+    project: str
+    stage: str
+    completed: bool
+}
+
+@derive(std.Json)
+struct Group { stage: str, count: u32 = 0, rows: Vec<u64> = [] }
+
+@derive(std.Json)
+struct Board {
+    open: u32 = 0
+    done: u32 = 0
+    projects: Vec<Project> = []
+    groups: Vec<Group> = []
+}
+
+fn board_projection(data: [u8]) -> Option<Board> {
+    let req = std.json.decode_bytes<BoardRequest>(data) catch { std.json.Bad { .. } => return .None }
+    let stages: Vec<str> = ["Review", "Working", "Paused", "Blocked", "Ready"]
+    if req.op != "board" || (!req.stage.is_empty() && !stages.contains(req.stage)) { return .None }
+    let view = Board {}
+    if req.completed {
+        view.groups.push(Group { stage: "Done" })
+    } else {
+        for stage in stages { view.groups.push(Group { stage: stage.clone() }) }
+    }
+
+    // Map insertion order keeps configured projects first, including empty
+    // ones. Global and project counts always describe the entire snapshot.
+    let counts = std.Map.new<str,u32>()
+    for name in req.projects {
+        if name.is_empty() { return .None }
+        counts.insert_str_view(name,0)
+    }
+    for i in 0..req.tasks.len() {
+        let task = req.tasks[i]
+        if task.project.is_empty() { return .None }
+        let done = task.stage == "Done"
+        let stage = if task.stage == "Blocked" && task.paused { "Paused" } else { task.stage }
+        let group = if done { 0u64 } else {
+            stages.index_of(stage) catch { NotFound {} => return .None }
+        }
+        if done { view.done += 1 } else { view.open += 1 }
+        let delta: u32 = if done { 0 } else { 1 }
+        let _ = counts.update_or_insert_str(task.project, || -> u32 { delta }, |mut n: u32| -> () { n += delta })
+        if done != req.completed || !task.matches || (!req.project.is_empty() && task.project != req.project) {
+            continue
+        }
+        // Count before applying the stage filter. Return only displayed
+        // rows, in the priority order supplied by the server.
+        view.groups[group].count += 1
+        if done || req.stage.is_empty() || stage == req.stage {
+            view.groups[group].rows.push(i)
+        }
+    }
+    for i in 0..counts.len() {
+        view.projects.push(Project { name: counts.keys_view()[i].clone(), count: counts.values_view()[i] })
+    }
+    .Some(view)
+}
+
+test "board counts ignore filters and group counts include hidden stages" {
+    let data = r#"{"op":"board","projects":["B","A","B","Empty"],"project":"A","stage":"Review","completed":false,
+        "tasks":[{"project":"A","stage":"Ready","paused":false,"match":true},
+                 {"project":"A","stage":"Review","paused":false,"match":true},
+                 {"project":"A","stage":"Blocked","paused":true,"match":true},
+                 {"project":"B","stage":"Review","paused":false,"match":true},
+                 {"project":"A","stage":"Working","paused":false,"match":false},
+                 {"project":"A","stage":"Review","paused":false,"match":true},
+                 {"project":"Extra","stage":"Done","paused":false,"match":true},
+                 {"project":"A","stage":"Blocked","paused":false,"match":true}]}"#
+    let .Some(view) = board_projection(data) else { assert false; return }
+    assert view.open == 7 && view.done == 1
+    assert view.projects.len() == 4 && view.projects[0].name == "B" && view.projects[0].count == 1
+    assert view.projects[1].name == "A" && view.projects[1].count == 6
+    assert view.projects[2].name == "Empty" && view.projects[2].count == 0
+    assert view.projects[3].name == "Extra" && view.projects[3].count == 0
+    assert view.groups.len() == 5 && view.groups[0].stage == "Review" && view.groups[0].count == 2
+    assert std.json.encode(view.groups[0].rows) == "[1,5]"
+    assert view.groups[1].stage == "Working" && view.groups[1].count == 0
+    assert view.groups[2].stage == "Paused" && view.groups[2].count == 1
+    assert view.groups[3].stage == "Blocked" && view.groups[3].count == 1
+    assert view.groups[4].stage == "Ready" && view.groups[4].count == 1
+    for i in 1..5 { assert view.groups[i].rows.is_empty() }
+    let all = data.replace("\"stage\":\"Review\",\"completed\"","\"stage\":\"\",\"completed\"")
+    let .Some(open) = board_projection(all) else { assert false; return }
+    assert open.groups[2].rows[0] == 2 && open.groups[3].rows[0] == 7 && open.groups[4].rows[0] == 0
+    for group in open.groups { assert group.rows.len() == group.count.to_u64() }
+    let done = data.replace("\"project\":\"A\",\"stage\":\"Review\",\"completed\":false",
+        "\"project\":\"\",\"stage\":\"\",\"completed\":true")
+    let .Some(closed) = board_projection(done) else { assert false; return }
+    assert closed.groups.len() == 1 && closed.groups[0].stage == "Done"
+    assert closed.groups[0].count == 1 && std.json.encode(closed.groups[0].rows) == "[6]"
+}
+
+test "board requests keep Peek filters and reject invalid snapshots without replacing the projection" {
+    let s = Model {}
+    assert snapshot(mut s,r#"{"op":"snapshot","tasks":[{"project":"A","stage":"Blocked"}]}"#)
+    assert snapshot(mut s,r#"{"op":"stage","value":"Waiting"}"#)
+    let peek = s.output.clone()
+    let data = r#"{"op":"board","projects":[],"project":"","stage":"","completed":false,
+        "tasks":[{"project":"B","stage":"Ready","paused":false,"match":true}]}"#
+    assert snapshot(mut s,data)
+    let board = s.output.clone()
+    assert board != peek && s.waiting == 1 && s.stage == "Waiting"
+    for bad in ["{}",data.replace("Ready","Waiting"),data.replace("\"stage\":\"\"","\"stage\":\"Done\""),
+        data.replace("\"match\":true","\"match\":1"),data.replace("\"paused\":false,",""),
+        data.replace("\"match\":true","\"match\":true,\"title\":\"unexpected\"")] {
+        assert !snapshot(mut s,bad)
+        assert s.output == board
+    }
+    assert snapshot(mut s,r#"{"op":"project","value":""}"#)
+    assert s.output == peek
+    assert snapshot(mut s,data) && s.output == board
+}

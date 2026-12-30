@@ -1,8 +1,7 @@
 # Peek
 
-Open `/peek/` to triage unfinished work. Pick a project, then select a stage.
-Bars show that project’s stage totals. Select the stage again to clear it or
-choose **Reset filters** to see everything. A selected project stays selected
+Open `/peek/` to triage open work. Pick a project and stage. Select the stage
+again to clear it or choose **Reset filters**. The project stays selected
 even when its last task closes.
 
 Select **Review** to filter the tasks. Open a task in **Activity**, then switch
@@ -11,11 +10,13 @@ to **Changes** to [review and export the edit](../README.md#run-locally).
 The queue puts reviews first, then waiting, ready and working tasks. **Waiting**
 groups blocked and paused tasks. Pinned tasks lead each stage.
 
-Peek reads `GET /api/peek` on return and every 20 seconds while visible.
-Offline, the last view stays in memory until you close the page. Blood owns
-the filters, counts and queue order. The browser paints the chart, mirrors
-controls and keeps native task links available if WebAssembly fails. Titles
-remain in the browser, outside the WASM module.
+Peek refreshes every 20 seconds while visible. Offline, the last view stays
+in memory. Task links work without WebAssembly.
+
+The main board separates paused and blocked tasks. Blood counts open tasks
+per project and groups matching rows in board order. The browser sends
+project names, stage, pause state and search matches to the module. Titles
+and search text stay outside it.
 
 ## Build
 
@@ -29,16 +30,18 @@ BLOOD_SOURCE=/path/to/blood BLOOD_WASM_LD="$(command -v wasm-ld)" bash peek/buil
 
 The script stages the upstream `ui.web` host and adds one read-only data plane
 for the ordered rows and project list. It writes to `build/peek` or the first
-argument. Keep `BLOOD-LICENSE.txt` with the assets. Only Peek needs
-`'wasm-unsafe-eval'` in its script policy.
+argument. Keep `BLOOD-LICENSE.txt` with the assets. Only the board and Peek
+allow `'wasm-unsafe-eval'`.
 
 ## Test
 
 With Playwright available to Node and Chromium installed, run
 
 ```sh
-CHROMIUM="$(command -v chromium)" node peek/browser_test.cjs
+export CHROMIUM="$(command -v chromium)"
+node peek/browser_test.cjs
+node web/board_test.cjs
 ```
 
-The test intercepts all requests with synthetic data. Pass an asset directory
+Both tests use synthetic data. Pass an asset directory
 as the first argument. Set `PEEK_SHOTS` to save screenshots.

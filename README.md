@@ -69,7 +69,7 @@ Strata and SubQ require `relay-http`. Use HTTPS or `http://127.0.0.1:PORT` with 
 
 ## Peek and the source map
 
-[Peek](peek/README.md) is a read-only Blood WebAssembly dashboard. Filter by project and stage, then open a task on the board. It refreshes every 20 seconds while visible.
+The board and [Peek](peek/README.md) share one Blood WebAssembly module. Pick a project and stage, then press **/** to search and **Enter** to open the first match. Filters also work without WebAssembly on the board.
 
 ```sh
 BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh

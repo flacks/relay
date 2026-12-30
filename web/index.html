@@ -36,12 +36,17 @@
         <button class="primary" id="add" data-do="add">＋ New task</button>
       </header>
       <div id="filter">
-        <input
-          id="search"
-          type="search"
-          placeholder="Find a task…"
-          aria-label="Filter tasks"
-        /><kbd>/</kbd>
+        <div class="task-search">
+          <input
+            id="search"
+            type="search"
+            placeholder="Find a task…"
+            aria-label="Filter tasks"
+          /><kbd aria-hidden="true">/</kbd>
+        </div>
+        <select id="stage" aria-label="Filter by stage">
+          <option value="">All open</option>
+        </select>
       </div>
       <div id="list"></div>
     </section>

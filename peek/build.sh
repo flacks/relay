@@ -19,8 +19,7 @@ Workspace { members: [
 WORKSPACE
 # Reuse the UTF-8 edit channel for snapshot and filter events.
 # Share the official plane readers and allocator without copying them into Relay.
-cp "$here/package.blood" "$stage/pkg/preview/"
-cp "$here/view.blood" "$stage/pkg/preview/"
+cp "$here"/{package,view,board}.blood "$stage/pkg/preview/"
 sed 's/    s.surface.edit_with(.*$/    snapshot(mut s.model, data)/' \
     "$src/tools/ui-preview/frame.blood" > "$stage/pkg/preview/frame.blood"
 grep -q 'snapshot(mut s.model, data)' "$stage/pkg/preview/frame.blood"

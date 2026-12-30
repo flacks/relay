@@ -1,0 +1,137 @@
+namespace review
+
+// The operator chooses the project and grant. Neither a worker response
+// nor the repository can supply the name of a test program.
+@derive(std.Json)
+priv struct ProjectLayout {
+    project: str
+    revision: str
+    profile: str
+    files: Vec<str>
+    references: Vec<str>
+}
+
+priv fn project_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.contains("  ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if i == 0 || i+1 == name.len() || (b != 32 && b != 45 && b != 95) { return false }
+    }
+    true
+}
+
+priv fn body_limit(layout: ProjectLayout) -> u64 fails { GitError } {
+    if !project_name(layout.project) || !oid(layout.revision) { fail GitError.Failed }
+    if layout.profile == "subq-routing" {
+        if layout.files.len() != 2 || !layout.files.contains("policy/package.blood") ||
+            !layout.files.contains("policy/routing.blood") || !layout.references.is_empty() {
+            fail GitError.Failed
+        }
+        return 13000
+    }
+    if layout.profile != "files" && layout.profile != "ranges" { fail GitError.Failed }
+    if layout.references.len() > 96 { fail GitError.Failed }
+    let _ = selection_id(layout.files)?
+    let names = layout.files.clone()
+    for name in layout.references { add_path(mut names,name)? }
+    let limit: u64 = if layout.profile == "ranges" { 131072 }
+        else if layout.references.is_empty() { 13000 } else { 11000 }
+    for name in layout.files { limit -= name.len() }
+    limit
+}
+
+@derive(std.Json)
+priv struct Paths { files: Vec<str> }
+
+fn selection(raw: str) -> str {
+    let request = std.json.decode<Paths>(raw) catch { _ => return rejected("Invalid source paths.") }
+    let id = selection_id(request.files) catch { _ => return rejected("Select up to eight distinct, non-sensitive text files.") }
+    request.files.sort()
+    "{\"id\":\"$id\",\"files\":${std.json.encode(request.files)}}"
+}
+
+// Validate before reading any Git objects. Use the very same policy again
+// when a saved project is loaded, independently of its exporter.
+fn export_registered(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
+    let layout = std.json.decode<ProjectLayout>(raw) catch { _ => return rejected("Invalid project selection.") }
+    if layout.profile == "subq-routing" {
+        if !layout.files.is_empty() { return rejected("Only files and ranges accept --file.") }
+        layout.files = ["policy/package.blood","policy/routing.blood"]
+    }
+    let limit = body_limit(layout) catch { _ => return rejected("Check the project name, revision, profile and selected paths.") }
+    layout.files.sort()
+    layout.references.sort()
+    let request = ExportRequest { revision: layout.revision, files: layout.files, references: layout.references, limit }
+    project_export(repo,std.json.encode(request))?
+}
+
+@derive(std.Json)
+priv struct Registration { text: str, reserved: Vec<str> }
+
+// Decode into a DOM first. A map alone cannot distinguish an escaped
+// duplicate key from a single file, or absent references from an empty grant.
+priv fn sources(value: std.json.Value, maximum: u64) -> std.Map<str,str> fails { GitError } {
+    let .Object { keys, values } = value else { fail GitError.Failed }
+    if keys.len() == 0 || keys.len() > maximum { fail GitError.Failed }
+    let result = std.Map.new<str,str>()
+    for i in 0..keys.len() {
+        let .Str { value: body } = values[i] else { fail GitError.Failed }
+        if result.contains(keys[i]) || !editable(body) { fail GitError.Failed }
+        result.insert(keys[i].clone(),body.clone())
+    }
+    result
+}
+
+priv fn read_field(doc: std.json.Value, name: str) -> str fails { GitError } {
+    let field = doc.get(name) catch { _ => fail GitError.Failed }
+    let .Str { value } = field else { fail GitError.Failed }
+    value.clone()
+}
+
+priv fn validate_bundle(req: Registration) -> str fails { GitError } {
+    let size = req.text.len()
+    if size > 786432 || req.text.contains("\r") { return rejected("Expected at most 768 KiB of LF JSON.") }
+    // Value normally replaces lone UTF-16 escapes with U+FFFD. A saved
+    // snapshot must either reproduce the operator's bytes or fail to load.
+    if req.text.contains("\\u") {
+        let _ = std.json.Doc.parse_with(req.text,std.json.ParseOptions { surrogates: .Reject }) catch {
+            _ => fail GitError.Failed
+        }
+    }
+    let doc = std.json.decode<std.json.Value>(req.text) catch { _ => fail GitError.Failed }
+    let .Object { keys, .. } = doc else { fail GitError.Failed }
+    let project = read_field(doc,"project")?
+    let revision = read_field(doc,"revision")?
+    let profile = read_field(doc,"profile")?
+    let files = sources(doc.get("files") catch { _ => fail GitError.Failed },8)?
+    let refs = std.Map.new<str,str>()
+    // All four required fields were found. A fifth must be references.
+    if keys.len() == 5 {
+        refs = sources(doc.get("references") catch { _ => fail GitError.Failed },96)?
+    } else if keys.len() != 4 { fail GitError.Failed }
+    let layout = ProjectLayout { project:project.clone(),revision,profile:profile.clone(),files:files.keys(),references:refs.keys() }
+    let limit = body_limit(layout)?
+    if req.reserved.contains(std.text.lower(project)) { return rejected("Duplicate project name or missing project checks.") }
+    if refs.is_empty() && profile != "ranges" && size > 32768 {
+        return rejected("Project bundle JSON exceeds the size limit.")
+    }
+    let total: u64 = 0
+    for body in files.values_view() { total += body.len() }
+    if total > limit { return rejected("Project files exceed the editable byte budget.") }
+    total = 0
+    for name in refs.keys_view() { total += name.len() }
+    for body in refs.values_view() { total += body.len() }
+    if total > 524288 { return rejected("Reference files exceed 512 KiB.") }
+    std.json.encode(doc)
+}
+
+fn register_bundle(raw: str) -> str {
+    let req = std.json.decode<Registration>(raw) catch { _ => return rejected("Invalid project request.") }
+    validate_bundle(req) catch { _ => rejected("Invalid project bundle. Check the profile, revision, file names and UTF-8 text.") }
+}
+
+test "registered projects have bounded names and no ambiguous whitespace" {
+    for name in ["A","Ab C","abc-_b","Foo 4"] { assert project_name(name) }
+    for bad in ["","A  B"," A","B-","Ü","A/B","B\n","_c"] { assert !project_name(bad) }
+}

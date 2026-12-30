@@ -1,0 +1,138 @@
+namespace review
+
+priv fn check_row(name: str, pass: bool, detail: str) -> std.json.Value {
+    let row = std.json.object()
+    row.push("name",.Str { value: name.clone() })
+    row.push("pass",.Bool { value: pass })
+    row.push("detail",.Str { value: detail.clone() })
+    row.finish()
+}
+
+priv fn integer(text: str) -> bool {
+    !text.contains(".") && !text.contains("e") && !text.contains("E")
+}
+
+// Value preserves duplicate keys and the number lexeme. Keep the previous
+// 4,300-digit integer limit and apply Cadence's three-key rule at every object.
+priv fn valid_values(v: std.json.Value, timer: bool) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if timer && (keys.len() != 3 || keys.get(0) == keys.get(1) ||
+                keys.get(0) == keys.get(2) || keys.get(1) == keys.get(2)) { return false }
+            for i in 0..values.len() { if !valid_values(values.get(i),timer) { return false } }
+        },
+        .List { items } => {
+            for i in 0..items.len() { if !valid_values(items.get(i),timer) { return false } }
+        },
+        .Number { value } => {
+            let n: u64 = if value.text.starts_with("-") { 4301 } else { 4300 }
+            if value.text.len() > n && integer(value.text) { return false }
+        },
+        _ => {}
+    }
+    true
+}
+
+priv fn timer_row(data: std.json.Value, key: str, name: str, expected: str) -> std.json.Value {
+    let actual = data.get(key) ?? std.json.Value.Null
+    let observed = "invalid"
+    if actual is .Number { value } && integer(value.text) {
+        observed = if value.text == "-0" { "0" } else { value.text.clone() }
+    }
+    check_row(name,observed == expected,"Expected $expected s, got $observed s")
+}
+
+priv fn timer_checks(text: str) -> Vec<std.json.Value> {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let data = std.json.decode<std.json.Value>(text[start..text.len()]) ?? std.json.Value.Null
+    if !data.is_object() || !valid_values(data,true) { data = .Null }
+    [timer_row(data,"focus_seconds","Focus","1500"),
+        timer_row(data,"short_break_seconds","Short break","300"),
+        timer_row(data,"long_break_seconds","Long break","900")]
+}
+
+priv fn conflict_marker(text: str) -> bool {
+    let i: u64 = 0
+    let start = true
+    while i < text.len() {
+        if start && (text[i..text.len()].starts_with("<<<<<<< ") ||
+            text[i..text.len()].starts_with(">>>>>>> ")) { return true }
+        let ch = std.text.decode_char(text,i)
+        let c = ch.c
+        start = (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233
+        i += ch.len
+    }
+    false
+}
+
+priv fn static_check(name: str, text: str) -> std.json.Value {
+    if conflict_marker(text) { return check_row(name,false,"Resolve conflict markers") }
+    let lower = std.text.lower(name)
+    if lower.ends_with(".json") {
+        let err = "Invalid or deeply nested JSON"
+        let data = std.json.decode<std.json.Value>(text) catch { _ => return check_row(name,false,err) }
+        if !valid_values(data,false) { return check_row(name,false,err) }
+        return check_row(name,true,"JSON syntax checked")
+    }
+    if lower.ends_with(".toml") {
+        toml.check_with(text,.V1_0) catch { _ => return check_row(name,false,"Invalid or deeply nested TOML") }
+        return check_row(name,true,"TOML syntax checked")
+    }
+    check_row(name,true,"Text checked for conflict markers")
+}
+
+// Only read registered regular files in the fresh detached checkout. Do not
+// follow links in any path component or run commands supplied by the tree.
+fn project_checks(tree: str, names: Vec<str>, timer: bool) -> Vec<std.json.Value>
+    needs { std.sys.Fs } fails { GitError } {
+    if !tree.starts_with("/") || tree.ends_with("/") || tree.contains("\u{0}") { fail GitError.Failed }
+    if timer {
+        if names.len() != 1 || names[0] != "presets.json" { fail GitError.Failed }
+    } else { let _ = selection_id(names)? }
+    let results = Vec.new<std.json.Value>()
+    let remaining: u64 = 131072
+    for name in names {
+        if name.len() > remaining { fail GitError.Failed }
+        let path = tree.clone()
+        for part in name.split("/") {
+            let stat = std.sys.Fs.lstat(path) catch { _ => fail GitError.Failed }
+            if !(stat.kind is std.sys.FileKind.Dir) { fail GitError.Failed }
+            path.push("/")
+            path.push(part)
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,remaining-name.len()) catch { _ => fail GitError.Failed }
+        let text = bytes.to_str() catch { _ => fail GitError.Failed }
+        if text.contains("\u{0}") { fail GitError.Failed }
+        if timer { return timer_checks(text) }
+        remaining -= name.len() + text.len()
+        results.push(static_check(name,text))
+    }
+    results
+}
+
+test "static checks inspect text and standard JSON or TOML 1.0, in that order" {
+    assert static_check("A.JSON","{\"x\":1,\"x\":2}") == check_row("A.JSON",true,"JSON syntax checked")
+    assert static_check("a.json","[NaN]") == check_row("a.json",false,"Invalid or deeply nested JSON")
+    assert static_check("c.toml","[core]\nx=1\n") == check_row("c.toml",true,"TOML syntax checked")
+    assert static_check("c.toml","v={a=1,}") == check_row("c.toml",false,"Invalid or deeply nested TOML")
+    assert static_check("c.toml","bad\u{2028}>>>>>>> old") == check_row("c.toml",false,"Resolve conflict markers")
+    assert static_check("a.md","  <<<<<<< x") == check_row("a.md",true,"Text checked for conflict markers")
+}
+
+test "Cadence distinguishes integer tokens, duplicate keys and invalid objects" {
+    let rows = timer_checks(r#"{"focus_seconds":1500.0,"short_break_seconds":300,"long_break_seconds":true}"#)
+    assert rows[0] == check_row("Focus",false,"Expected 1500 s, got invalid s")
+    assert rows[1] == check_row("Short break",true,"Expected 300 s, got 300 s")
+    assert rows[2] == check_row("Long break",false,"Expected 900 s, got invalid s")
+    assert timer_checks(r#"{"focus_seconds":1500,"other":1,"oth\u0065r":2}"#) == timer_checks("[]")
+}
+
+test "JSON integer and nesting limits apply inside containers" {
+    let digits = ""
+    for _ in 0..4300 { digits.push("1") }
+    assert static_check("x.json","[-$digits]") == check_row("x.json",true,"JSON syntax checked")
+    assert static_check("x.json","[1$digits]") == check_row("x.json",false,"Invalid or deeply nested JSON")
+    let arrays = "0"
+    for _ in 0..129 { arrays = "[$arrays]" }
+    assert static_check("x.json",arrays) == check_row("x.json",false,"Invalid or deeply nested JSON")
+}

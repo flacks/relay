@@ -155,6 +155,21 @@ class ProjectBundle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bundle.load(self.path)
 
+    def test_escaped_unicode_preserves_text_and_rejects_ambiguous_bundle_keys(self):
+        text = "😀 \ufffd literal \\ud800"
+        data = {**self.data, "files": {**FILES, "policy/routing.blood": text}}
+        raw = json.dumps(data, ensure_ascii=True)
+        self.path.write_text(raw)
+        self.assertEqual(bundle.load(self.path), data)
+        for invalid in (
+            raw.replace(r"\ud83d\ude00", r"\udfff"),
+            raw.replace('"files": {', r'"files": {"policy/\u0072outing.blood":"",'),
+            raw.replace('{"project":', r'{"\u0070roject":"other","project":'),
+        ):
+            self.path.write_text(invalid)
+            with self.assertRaises(ValueError):
+                bundle.load(self.path)
+
     def test_reject_duplicate_keys_and_oversized_json(self):
         raw = json.dumps(self.data)
         for body in [

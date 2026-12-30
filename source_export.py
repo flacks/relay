@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from git_project import GIT_ENV, git, recent_commits
+from git_project import _review, recent_commits
 
 # Review this inventory before exporting another commit. No globs or filesystem walks.
 LIMIT = 2 * 1024 * 1024
@@ -19,7 +19,6 @@ BASE_FILES = [
     "browser_test.cjs",
     "browser_test.py",
     "build_tools.py",
-    "cadence_check.py",
     "context.blood",
     "continuity.py",
     "test_continuity.py",
@@ -101,6 +100,9 @@ PROVIDER_FILES = [
     "native/http/package.blood",
     "native/git/package.blood",
     "native/git/main.blood",
+    "native/git/checks.blood",
+    "native/git/export.blood",
+    "native/git/registration.blood",
     "native/git/seed.blood",
     "native/git/history.blood",
     "native/git/scope.blood",
@@ -162,6 +164,9 @@ FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_F
 
 
 # Curated paths through the code, checked against the selected commit during export.
+# A retired file can appear in a previous snapshot only. Never export it.
+PREVIOUS_FILES = [*FILES, "cadence_check.py"]
+
 ROUTES = {
     "Worker run": [
         (
@@ -273,6 +278,12 @@ ROUTES = {
             "native/worker/scope.blood",
             "fn decide_scope(",
             "The worker checks the pending request and saves your decision and its activity event together.",
+        ),
+        (
+            "File checks",
+            "native/git/checks.blood",
+            "fn project_checks(",
+            "The helper reads the approved files in the detached checkout and reports syntax errors or merge conflicts.",
         ),
     ],
     "Learning": [
@@ -420,6 +431,18 @@ ROUTES = {
             "fn history(",
             "Starting at the task’s commit or base, Relay shows up to eight commits that touched the allowed paths.",
         ),
+        (
+            "Extract files",
+            "native/git/export.blood",
+            "fn project_export(",
+            "Read only the requested regular files from the exact Git commit, even if the working copy has changed.",
+        ),
+        (
+            "Registration",
+            "native/git/registration.blood",
+            "fn validate_bundle(",
+            "Before a project appears on the board, check its identity, editable files, references and byte limits.",
+        ),
     ],
 }
 
@@ -432,36 +455,15 @@ def anchor(text, snippet, location="walkthrough"):
 
 
 def extract(repo, revision, paths):
-    if (
-        not re.fullmatch("[0-9a-f]{40}", revision)
-        or git(repo, "cat-file", "-t", revision).strip() != "commit"
-    ):
-        raise ValueError("Supply a full commit ID.")
-    listing = git(repo, "ls-tree", "-rlz", revision)
-    entries = {}
-    for row in listing.split("\0"):
-        if row:
-            meta, name = row.split("\t", 1)
-            entries[name] = meta.split()
-    files = []
-    for name in paths:
-        meta = entries.get(name)
-        if not meta or meta[:2] != ["100644", "blob"] or int(meta[3]) > 128 * 1024:
-            raise ValueError("Expected a small tracked source file: " + name)
-        blob = subprocess.run(
-            ["git", "-C", repo, "cat-file", "blob", meta[2]],
-            env=GIT_ENV,
-            capture_output=True,
-            check=True,
-            timeout=10,
-        ).stdout.decode("utf-8")
-        if any(ord(c) < 32 and c not in "\n\t" for c in blob) or "\x7f" in blob:
-            raise ValueError("Non-text source: " + name)
-        files.append({"path": name, "text": blob})
+    rows = _review(
+        repo,
+        "extract",
+        {"revision": revision, "files": paths, "references": [], "limit": LIMIT},
+    )["files"]
     return {
         "name": "Relay",
         "revision": revision,
-        "files": files,
+        "files": [{"path": name, "text": text} for name, text in rows.items()],
         "history": recent_commits(repo, revision, paths),
     }
 
@@ -505,7 +507,7 @@ def preview(data, previous=None):
     for row in previous["files"]:
         if (
             not isinstance(row, dict)
-            or row.get("path") not in FILES
+            or row.get("path") not in PREVIOUS_FILES
             or row["path"] in old
             or not isinstance(row.get("text"), str)
         ):

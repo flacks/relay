@@ -49,8 +49,17 @@ priv fn dispatch(repo: str, action: str) -> str
     let raw = frame()?
     match action {
         "seed" => seed(repo,raw)?,
+        "select" => selection(raw),
+        "register" => register_bundle(raw),
+        "export" => export_registered(repo,raw)?,
+        "extract" => project_export(repo,raw)?,
         "history" => history(repo,raw)?,
         "scope" => expand_scope(repo,raw)?,
+        "checks" | "timer" => {
+            let request = std.json.decode<Paths>(raw) catch { _ => return rejected("Invalid check request.") }
+            let rows = project_checks(repo,request.files,action == "timer")?
+            "{\"tests\":${std.json.encode(rows)}}"
+        },
         "compare" => compare(repo, raw)?,
         "pin" | "confirm" | "patch" => review_objects(repo,action,raw),
         _ => rejected("Unknown review operation.")

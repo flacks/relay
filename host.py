@@ -76,11 +76,8 @@ def load_projects(directory):
         for name in (*PROJECTS, *git_project.READ_ONLY, *git_project.PINNED, "Relay")
     }
     for path in sorted(directory.glob("relay-project-*")):
-        bundle = project_bundle.load(path)
+        bundle = project_bundle.load(path, reserved)
         name = bundle["project"]
-        key = bundle["profile"]
-        if name.casefold() in reserved or key not in project_bundle.PROFILE_NAMES:
-            raise ValueError("Duplicate project name or missing project checks.")
         reserved.add(name.casefold())
         bundles[name] = bundle
     return bundles

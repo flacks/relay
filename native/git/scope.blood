@@ -24,7 +24,7 @@ priv struct Expanded {
     totalBytes: u64
 }
 
-priv fn editable(body: str) -> bool {
+fn editable(body: str) -> bool {
     for i in 0..body.len() {
         let b = body.byte(i)
         if b == 127 || (b < 32 && b != 9 && b != 10) { return false }

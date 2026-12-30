@@ -37,17 +37,20 @@ priv fn selectable(name: str) -> bool {
     true
 }
 
+// A registered path may not also be a directory or a second grant.
+fn add_path(mut names: Vec<str>, path: str) fails { GitError } {
+    if !selectable(path) { fail GitError.Failed }
+    for other in names {
+        if path == other || path.starts_with("$other/") || other.starts_with("$path/") { fail GitError.Failed }
+    }
+    names.push(path.clone())
+}
+
 // Both files- and ranges- scopes bind to the sorted, NUL-separated paths.
 fn selection_id(paths: Vec<str>) -> str fails { GitError } {
     if paths.is_empty() || paths.len() > 8 { fail GitError.Failed }
     let names = Vec.new<str>()
-    for path in paths {
-        if !selectable(path) { fail GitError.Failed }
-        for other in names {
-            if path == other || path.starts_with("$other/") || other.starts_with("$path/") { fail GitError.Failed }
-        }
-        names.push(path.clone())
-    }
+    for path in paths { add_path(mut names,path)? }
     names.sort()
     let digest = std.crypto.sha256(std.bytes.of_str(std.text.join(names,"\u{0}")))
     std.enc.hex_str(digest[0..8])

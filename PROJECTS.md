@@ -132,7 +132,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
 RELAY_PROJECTS_DIR="$bundles" python3 host.py
 ```
 
-The worker receives the selected files and task context. The host checks for merge conflict markers and parses JSON and TOML files. These are static checks only. Run the project's build and tests independently before integrating a patch. The server never loads build instructions from a bundle.
+The worker receives the selected files and task context. Relay’s Git helper checks for merge conflict markers and parses JSON and TOML files. JSON allows up to 128 levels of nesting. The TOML 1.0 parser accepts signed 64-bit integers. These are static checks only. Run the project's build and tests independently before integrating a patch. The server never loads build instructions from a bundle.
 
 ### Targeted edits in larger files
 

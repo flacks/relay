@@ -45,18 +45,116 @@ class Checkout(unittest.TestCase):
         self.task["edit"] = True
         self.repo = project.task_repository(self.state, self.task)
 
-    def test_noop_edit_checks_pinned_code_once_but_cannot_be_reviewed(self):
-        with patch.object(project, "file_checks", wraps=project.file_checks) as checks:
+    def test_noop_edit_returns_baseline_without_python_checks_or_a_review(self):
+        with patch.object(project, "file_checks", side_effect=AssertionError):
             review = project.verify(self.state, self.task, self.files)
-        checks.assert_called_once()
-        self.assertEqual(len(review["before"]), len(self.files))
+        self.assertEqual([row["name"] for row in review["before"]], sorted(self.files))
         self.assertTrue(all(row["pass"] for row in review["before"]))
         self.assertEqual(review["tests"], review["before"])
+        self.assertEqual(review["diff"], "")
         self.assertEqual(review["patches"], [])
         self.assertFalse(review["passed"])
         self.assertIn("No changes to review", review["summary"])
         with self.assertRaises(ValueError):
             project.pin(self.state, self.task, 1, review)
+
+    def test_selected_edit_checks_nested_numbers_and_conflicts_in_checkout(self):
+        edits = {
+            **self.files,
+            "settings.json": '{"counts":[1,-Infinity]}\n',
+            "docs/guide.md": "Example\n>>>>>>> incoming\n",
+        }
+        with patch.object(project, "file_checks", side_effect=AssertionError):
+            review = project.verify(self.state, self.task, edits)
+        self.assertTrue(all(row["pass"] for row in review["before"]))
+        self.assertFalse(review["passed"])
+        self.assertEqual(
+            {row["name"]: row["detail"] for row in review["tests"] if not row["pass"]},
+            {
+                "settings.json": "Invalid or deeply nested JSON",
+                "docs/guide.md": "Resolve conflict markers",
+            },
+        )
+
+    def test_static_checks_distinguish_syntax_from_text(self):
+        tree = self.state / "static"
+        tree.mkdir()
+        files = {
+            "bad.JSON": '{"count":Infinity}',
+            "ok.json": '["NaN","Infinity",-1.2e3]',
+            "bad.TOML": "[build]\nx=1\nx=2\n",
+            "ok.toml": '[build.release]\ntags = ["stable", "桜"]\n',
+            "conflict.json": "{\n<<<<<<< incoming\n",
+            "example.md": "    <<<<<<< quoted example\n",
+        }
+        for name, body in files.items():
+            (tree / name).write_text(body)
+        rows = project.file_checks(tree, list(files))
+        self.assertEqual([row["name"] for row in rows], list(files))
+        self.assertEqual(
+            [row["pass"] for row in rows], [False, True, False, True, False, True]
+        )
+        self.assertEqual(rows[2]["detail"], "Invalid or deeply nested TOML")
+        self.assertEqual(rows[4]["detail"], "Resolve conflict markers")
+
+    def test_too_deep_json_keeps_the_diff_and_leaves_the_base_intact(self):
+        original = project.git(self.repo, "worktree", "list", "--porcelain")
+        for depth in (128, 129):
+            text = "[" * depth + "0" + "]" * depth + "\n"
+            review = project.verify(
+                self.state, self.task, {**self.files, "settings.json": text}
+            )
+            self.assertEqual(review["passed"], depth == 128)
+            self.assertIn(text, review["diff"])
+        self.assertEqual(review["tests"][-1]["detail"], "Invalid or deeply nested JSON")
+        with self.assertRaises(ValueError):
+            project.pin(self.state, self.task, 1, review)
+        self.assertEqual(
+            project.git(self.repo, "worktree", "list", "--porcelain"), original
+        )
+        self.assertEqual(
+            project.git(self.repo, "rev-parse", "main").strip(), self.task["base"]
+        )
+
+    def test_static_toml_integer_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            for value in (-(2**63), 2**63 - 1, -(2**63) - 1, 2**63):
+                (tree / "limits.toml").write_text(f"limit = {value}\n")
+                result = project.file_checks(tree, ["limits.toml"])
+                self.assertEqual(result[0]["pass"], -(2**63) <= value < 2**63)
+
+    def test_timer_edit_requires_three_distinct_fields_and_integer_durations(self):
+        task = host.new(project.PROJECT, "Check the durations")
+        task["edit"] = True
+        base = project.tests(project.task_repository(self.state, task))
+        self.assertEqual(
+            [row["name"] for row in base], ["Focus", "Short break", "Long break"]
+        )
+        self.assertEqual([row["pass"] for row in base], [False, True, True])
+        valid = project.INITIAL.replace("25,", "1500,")
+        with patch.object(project, "tests", side_effect=AssertionError):
+            review = project.verify(self.state, task, {project.FILE: valid})
+            self.assertEqual(review["before"], base)
+            self.assertTrue(review["passed"])
+            for value in ("1500.0", "1.5e3", '"1500"', "true"):
+                with self.subTest(value=value):
+                    body = valid.replace("1500", value)
+                    review = project.verify(self.state, task, {project.FILE: body})
+                    self.assertFalse(review["passed"])
+                    rows = review["tests"]
+                    self.assertEqual([row["pass"] for row in rows], [False, True, True])
+                    self.assertEqual(
+                        rows[0]["detail"], "Expected 1500 s, got invalid s"
+                    )
+            for extra in ('"extra": 1', r'"focus_\u0073econds": 1500'):
+                with self.subTest(extra=extra):
+                    body = valid.replace("{", "{" + extra + ",")
+                    review = project.verify(self.state, task, {project.FILE: body})
+                    self.assertFalse(review["passed"])
+                    self.assertEqual(
+                        [row["pass"] for row in review["tests"]], [False] * 3
+                    )
 
     def test_suite_exception_after_staging_releases_detached_checkout(self):
         worktrees = project.git(self.repo, "worktree", "list", "--porcelain")

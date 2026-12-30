@@ -134,8 +134,11 @@ suite, checks for new guidance during verification and delivers alerts.
 
 ## Project repositories and Git reviews
 
-The host manages project registration and check profiles. It supplies
-the registered files and cleans up temporary staging directories.
+The host locates operator-installed bundles, chooses check profiles and
+cleans up staging directories. The Git helper reads only the requested
+blobs from an exact commit. It validates project names, permissions, byte
+budgets and UTF-8 text at export and again when a bundle is loaded.
+A duplicate JSON key or a malformed Unicode escape invalidates the bundle.
 `relay-git` creates the local project repository or verifies the existing
 main branch against the registered snapshot. History starts at the task's
 commit or base and shows up to eight commits touching the allowed paths.
@@ -149,10 +152,11 @@ in one transaction.
 
 For review, a private pipe carries the base commit, allowed paths,
 fixed inputs and proposed file contents. The helper checks the base
-tree and opens its own detached checkout. It asks the host for
-the baseline checks and then, where needed, a second run after staging
-the edits. Neither request can choose a command. An unchanged code snapshot
-reuses the baseline results. An edit with no changes cannot pass.
+tree and opens its own detached checkout. It checks Cadence durations
+and selected-file projects directly. The host still coordinates Markdown
+checks and sandboxed builds. Each check runs on the baseline and again
+after staging the edits. An unchanged code snapshot reuses the baseline
+results. An edit with no changes cannot pass.
 
 After checking that the task is still current, the host asks the helper to
 pin a passing edit. Blood verifies the tree and each patch, creates the
@@ -167,14 +171,14 @@ Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
 source tree. Tests use disposable databases.
 
 ```sh
-BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
-(cd native/git && blood check && blood test && blood build --release -o ../../build/relay-git)
+BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review test_project_bundle
 ```
 
-`source_export.py` requires `build/relay-git` even for `--dry-run`.
-The helper reads history for the selected commit and the explicit file
+Build the Git helper with the fourth output path above so it can use
+Blood’s TOML package. Both `project_bundle.py` and `source_export.py`
+require it even for `--dry-run`. The helper reads history for the selected commit and the explicit file
 list, even when the working tree has edits.
 
 The build checks the Blood package and runs its projection test. The separate
@@ -183,7 +187,7 @@ records, invalid inputs and the output field list. It never opens a real board.
 
 Omit the second output path to build just Peek. The host detects tools next to
 `host.py` or under `build/` at startup.
-Rebuild both with each engine change. The board requires `relay-worker`
+Rebuild the helpers with each engine change. The board requires `relay-worker`
 for startup recovery, task launches and tool writes. If the binary is
 missing, startup stops before opening the database. The offline transcript
 importer skips recovery and can still run separately.

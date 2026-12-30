@@ -6,6 +6,7 @@ priv struct Checkout {
     base: str
     edit: bool
     suite: str
+    checker: str
     names: Vec<str>
     inputs: Vec<str>
     files: std.Map<str,str>
@@ -67,7 +68,12 @@ priv fn check_base(repo: str, job: Checkout) -> str needs { std.sys.Process } fa
 @derive(std.Json)
 priv struct SuiteReply { tests: Vec<std.json.Value> }
 
-priv fn checks(phase: str) -> Vec<std.json.Value> needs { std.sys.Stdio } fails { GitError } {
+priv fn checks(wt: str, job: Checkout, phase: str) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Stdio } fails { GitError } {
+    if job.checker == "static" || job.checker == "timer" {
+        return project_checks(wt,job.names,job.checker == "timer")?
+    }
+    if job.checker != "host" { fail GitError.Failed }
     std.sys.Stdio.write_out("{\"op\":\"check\",\"phase\":\"$phase\"}\n") catch { _ => fail GitError.Failed }
     let reply = std.json.decode<SuiteReply>(frame()?) catch { _ => fail GitError.Failed }
     if reply.tests.is_empty() { fail GitError.Failed }
@@ -100,7 +106,7 @@ priv fn replace_files(wt: str, job: Checkout) needs { std.sys.Fs, std.sys.Proces
 
 priv fn evaluate(wt: str, job: Checkout) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { GitError } {
-    let before = checks("before")?
+    let before = checks(wt,job,"before")?
     if !git(wt,["status","--porcelain","--untracked-files=all"])?.is_empty() {
         return rejected("The baseline check changed the checkout.")
     }
@@ -115,7 +121,7 @@ priv fn evaluate(wt: str, job: Checkout) -> str
         report.patches.push(Patch { path: name.clone(), diff })
     }
     let changed = !report.diff.is_empty()
-    report.tests = if !changed && !job.inputs.is_empty() { report.before.clone() } else { checks("after")? }
+    report.tests = if !changed && !job.inputs.is_empty() { report.before.clone() } else { checks(wt,job,"after")? }
     if git(wt,["write-tree"])?.trim() != tree ||
         !git(wt,["diff","--name-only","--no-ext-diff","--no-textconv","--"])?.is_empty() {
         return rejected("The checks changed the reviewed checkout.")

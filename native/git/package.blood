@@ -3,4 +3,5 @@ Package {
     src: "."
     entry: "review.main"
     ffi: Ffi {}
+    deps: [Dep { name: "toml" }]
 }

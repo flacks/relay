@@ -1,13 +1,10 @@
 """Detached Git copies for fixtures and operator-registered projects."""
 
-import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import threading
-import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -160,33 +157,8 @@ def selection(scope, files):
     return project_bundle.file_paths(files)
 
 
-def _invalid_constant(value):
-    raise ValueError("Nonstandard JSON number.")
-
-
 def file_checks(tree, paths):
-    """Check static data only. No scripts, imports or repository-defined hooks."""
-    results = []
-    for path in paths:
-        text = (tree / path).read_text()
-        suffix = Path(path).suffix.lower()
-        error = ""
-        detail = "Text checked for conflict markers"
-        try:
-            if any(
-                line.startswith(("<<<<<<< ", ">>>>>>> ")) for line in text.splitlines()
-            ):
-                error = "Resolve conflict markers"
-            elif suffix == ".json":
-                json.loads(text, parse_constant=_invalid_constant)
-                detail = "JSON syntax checked"
-            elif suffix == ".toml":
-                tomllib.loads(text)
-                detail = "TOML syntax checked"
-        except (ValueError, RecursionError):
-            error = f"Invalid or deeply nested {suffix[1:].upper()}"
-        results.append({"name": path, "pass": not error, "detail": error or detail})
-    return results
+    return _review(tree, "checks", {"files": list(paths)})["tests"]
 
 
 def selected_scope(scope, files):
@@ -239,7 +211,6 @@ def task_scope(task, files):
 
 PROJECT = "Cadence"
 FILE = "presets.json"
-CHECK = Path(__file__).with_name("cadence_check.py").resolve()
 INITIAL = """{
   "focus_seconds": 25,
   "short_break_seconds": 300,
@@ -390,21 +361,7 @@ def expand(state, task, files, refs, paths, originals):
 
 
 def tests(worktree):
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", CHECK],
-        cwd=worktree,
-        env={"LANG": "C.UTF-8"},
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if result.returncode not in (0, 1) or not result.stdout:
-        raise ValueError("Test runner failed.")
-    checks = json.loads(result.stdout)
-    if len(checks) != 3 or (result.returncode == 0) != all(t["pass"] for t in checks):
-        raise ValueError("Invalid test result.")
-    return checks
+    return _review(worktree, "timer", {"files": [FILE]})["tests"]
 
 
 def verify(state, task, files, docs_suite=None):
@@ -419,7 +376,12 @@ def verify(state, task, files, docs_suite=None):
         scope = task_scope(task, files)
         if selected(task.get("scope")):
             return compare(
-                repo, task, files, scope.run, "static file checks (no build)"
+                repo,
+                task,
+                files,
+                None,
+                "static file checks (no build)",
+                checker="static",
             )
         label = (
             "isolated Relay checks" if project == CODE else "isolated project checks"
@@ -431,7 +393,7 @@ def verify(state, task, files, docs_suite=None):
             return compare(
                 repo, task, files, lambda wt: blood.tests(wt, project), "Blood checks"
             )
-    return compare(repo, task, files, tests, "timer tests")
+    return compare(repo, task, files, None, "timer tests", checker="timer")
 
 
 def _review(repo, action, request, *, checkout=None, suite=None):
@@ -440,7 +402,9 @@ def _review(repo, action, request, *, checkout=None, suite=None):
     if not binary.is_file():
         binary = root / "build" / "relay-git"
     if not binary.is_file():
-        raise ValueError("Build the native Git helper before reviewing tasks.")
+        raise ValueError(
+            "Build relay-git with native/build.sh before using project snapshots."
+        )
     # Git has its own deadline per command. Waiting on the fixed test suite
     # never counts against the pipe deadline, just like a worker model call.
     with worker_pipe.channel(
@@ -462,7 +426,7 @@ def _review(repo, action, request, *, checkout=None, suite=None):
         return result
 
 
-def compare(repo, task, files, suite, suite_name):
+def compare(repo, task, files, suite, suite_name, *, checker="host"):
     project, scope = task["project"], task.get("scope", "")
     names = sorted(writable(project, scope, files))
     inputs = sorted(pinned_inputs(project, scope, files)) if is_code(task) else []
@@ -475,6 +439,7 @@ def compare(repo, task, files, suite, suite_name):
                 "base": task["base"],
                 "edit": task.get("edit", False),
                 "suite": suite_name,
+                "checker": checker,
                 "names": names,
                 "inputs": inputs,
                 "files": files,

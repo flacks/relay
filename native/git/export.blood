@@ -1,0 +1,90 @@
+namespace review
+
+@derive(std.Json)
+struct ExportRequest {
+    revision: str
+    files: Vec<str>
+    references: Vec<str>
+    limit: u64
+}
+
+@derive(std.Json)
+priv struct ExportedFiles {
+    files: std.Map<str,str>
+    references: std.Map<str,str>
+}
+
+priv struct ExportBlob { id: str, size: u64 }
+
+// Restrict the listing to the requested names. A directory, symlink or
+// executable must never be accepted in place of an ordinary source file.
+priv fn export_entries(repo: str, revision: str, paths: Vec<str>) -> std.Map<str,ExportBlob>
+    needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["--no-optional-locks","ls-tree","-lz",revision.clone(),"--"]
+    let requested = Set.new<str>()
+    for name in paths {
+        if !safe_path(name) || !requested.insert(name.clone()) { fail GitError.Failed }
+        args.push(name.clone())
+    }
+    let tree = git(repo,args)?
+    let entries = std.Map.new<str,ExportBlob>()
+    for row in tree.split("\u{0}") {
+        if row.is_empty() { continue }
+        let item = row.split_once("\t") catch { _ => fail GitError.Failed }
+        let meta = item.before.split_once(" blob ") catch { _ => fail GitError.Failed }
+        let object = meta.after.split_once(" ") catch { _ => fail GitError.Failed }
+        if meta.before != "100644" || !oid(object.before) ||
+            !requested.contains(item.after) || entries.contains(item.after) { fail GitError.Failed }
+        let size = std.num.parse_u64(object.after.trim()) catch { _ => fail GitError.Failed }
+        entries.insert(item.after,ExportBlob { id: object.before, size })
+    }
+    if entries.len() != paths.len() { fail GitError.Failed }
+    entries
+}
+
+fn project_export(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
+    let req = std.json.decode<ExportRequest>(raw) catch { _ => return rejected("Invalid export request.") }
+    if req.files.is_empty() || req.limit > 2097152 { return rejected("Invalid export request.") }
+    // The prefix must be empty and peeling to a commit must preserve the ID.
+    let invalid = "Supply a repository root and an exact commit."
+    if !oid(req.revision) { return rejected(invalid) }
+    let resolved = git(repo,["--no-optional-locks","rev-parse","--show-prefix","--verify",
+        "${req.revision}^{commit}"]) catch { _ => return rejected(invalid) }
+    if resolved != "\n${req.revision}\n" { return rejected(invalid) }
+    let paths = req.files.clone()
+    let remaining = req.limit
+    let referenceBudget: u64 = 524288
+    for name in req.references {
+        if name.len() > referenceBudget { return rejected("Reference files exceed 512 KiB.") }
+        referenceBudget -= name.len()
+        paths.push(name.clone())
+    }
+    let entries = export_entries(repo,req.revision,paths) catch {
+        _ => return rejected("Expected distinct tracked regular files.")
+    }
+    // Git returns tree order. Preserve the manifest order in each output map.
+    let out = ExportedFiles { files: std.Map.new<str,str>(), references: std.Map.new<str,str>() }
+    for i in 0..paths.len() {
+        let name = paths[i]
+        let .Some(blob) = entries.get_view(name) else { fail GitError.Failed }
+        let reference = i >= req.files.len()
+        if reference {
+            if blob.size > referenceBudget { return rejected("Reference files exceed 512 KiB.") }
+            referenceBudget -= blob.size
+        } else {
+            if blob.size > remaining || blob.size > 131072 {
+                return rejected("Expected a small, regular source file at $name")
+            }
+            remaining -= blob.size
+        }
+        let body = git(repo,["--no-optional-locks","cat-file","blob",blob.id.clone()]) catch {
+            _ => return rejected("Could not read $name as UTF-8.")
+        }
+        if body.len() != blob.size || !editable(body) {
+            return rejected("Expected UTF-8 text with LF line endings at $name")
+        }
+        if reference { out.references.insert(name.clone(),move body) }
+        else { out.files.insert(name.clone(),move body) }
+    }
+    std.json.encode(out)
+}

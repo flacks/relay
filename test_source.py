@@ -94,7 +94,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 140)
+        self.assertEqual(len(latest), 142)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
@@ -105,6 +105,9 @@ class Source(unittest.TestCase):
             "test_codex_rpc.py",
             "provider_http.py",
             "native/http/main.blood",
+            "native/git/checks.blood",
+            "native/git/export.blood",
+            "native/git/registration.blood",
             "native/git/seed.blood",
             "native/git/history.blood",
             "native/git/scope.blood",
@@ -138,6 +141,7 @@ class Source(unittest.TestCase):
         ]:
             self.assertIn(path, latest)
         self.assertNotIn("build/tools.json", latest)
+        self.assertNotIn("cadence_check.py", latest)
 
     def test_private_preview(self):
         before = {
@@ -147,6 +151,7 @@ class Source(unittest.TestCase):
                 {"path": "host.py", "text": "private previous"},
                 {"path": "source.blood", "text": "private unchanged"},
                 {"path": "web/source.js", "text": "private removed"},
+                {"path": "cadence_check.py", "text": "private retired"},
             ],
         }
         now = {
@@ -166,6 +171,7 @@ class Source(unittest.TestCase):
             "changed host.py",
             "unchanged source.blood",
             "removed web/source.js",
+            "removed cadence_check.py",
             "added source_ask.py",
         ]:
             self.assertIn(row, summary.splitlines())

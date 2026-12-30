@@ -45,7 +45,7 @@ In the project plan, expand **Project handoff**. Relay assembles a short summary
 
 On a Ready task, **Context → Preview project handoff** ranks the same project’s history against the task, files and milestone. This leaves out the current task and any reviews you already included. Old revisions may describe different code. Relay reads the local board without calling a model or shared memory. Private notes, raw logs and pending reports stay out of the summary. Titles, checkpoints and accepted reports can still contain sensitive details.
 
-Choose **Include handoff** to save the displayed text. It takes one of the two 640-byte slots shared with prior reviews and skill excerpts. New activity cannot change the saved copy. If the preview changes before inclusion, reopen it first. To refresh a saved copy, remove it and preview again while the task is Ready. A fork starts without it. The start dialog shows the text that goes to your selected provider.
+Choose **Include handoff** to save the displayed text. It takes one of the two context slots shared with prior reviews, skill excerpts and project memory. A handoff uses up to 640 UTF-8 bytes. New activity cannot change the saved copy. If the preview changes before inclusion, reopen it first. To refresh a saved copy, remove it and preview again while the task is Ready. A fork starts without it. The start dialog shows the text that goes to your selected provider.
 
 ```sh
 ./relay handoff "Example"

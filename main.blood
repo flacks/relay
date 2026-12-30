@@ -71,6 +71,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
             std.sys.Stdio.write_out(std.json.encode(lesson_draft(std.json.decode<LessonInput>(raw)?)))?
             return
         }
+        if args.len()>1 && args[1]=="guide-rank" {
+            std.sys.Stdio.write_out(std.json.encode(guide_rank(std.json.decode<GuideCatalog>(raw)?)))?
+            return
+        }
+        if args.len()>1 && args[1]=="guide-select" {
+            std.sys.Stdio.write_out(std.json.encode(guide_select(std.json.decode<GuideBatch>(raw)?)))?
+            return
+        }
         if args.len()>1 && args[1]=="guide-feedback" {
             std.sys.Stdio.write_out(std.json.encode(guide_preferences(std.json.decode<GuideVotes>(raw)?)))?
             return

@@ -1,0 +1,132 @@
+namespace relay
+
+@derive(std.Json)
+priv struct PassageRating { skill: str, passage: str, helpful: i64, missed: i64 }
+
+@derive(std.Json)
+priv struct GuideInputs {
+    task: Task
+    paths: Vec<str>
+    milestone: str
+    selected: Vec<str>
+    ratings: Vec<PassageRating>
+}
+
+// The host can rank its private library after the read transaction closes.
+// No rating from an unfinished task, different project or edited paragraph
+// can promote a guide. A manual search ignores all feedback.
+fn guide_inputs(mut db: bsqlite.Database, job: Task, paths: Vec<str>, milestone: str, automatic: bool) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    if context_slots(mut db,id)? >= 2 { return r#"{"full":true}"# }
+    let selected = Vec.new<str>()
+    for row in db.query_params("SELECT skill FROM task_guides WHERE task=? ORDER BY skill", [.Int(id)])?.rows {
+        let .Some(skill) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        selected.push(skill)
+    }
+    let ratings = Vec.new<PassageRating>()
+    if automatic {
+        let rows = db.query_params(r#"SELECT f.skill,json_extract(g.snapshot,'$.text') passage,
+            sum(f.rating='helpful'),sum(f.rating='not-useful')
+            FROM guide_feedback f JOIN tasks t ON t.id=f.task
+            JOIN task_guides g ON g.task=f.task AND g.skill=f.skill
+            WHERE json_extract(t.data,'$.project')=? AND json_extract(t.data,'$.stage')='Done'
+            GROUP BY f.skill,passage"#,[bsqlite.OwnedVal.text(job.project)])?
+        for row in rows.rows {
+            let .Some(skill) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+            let .Some(passage) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+            let .Some(helpful) = row.vals[2].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(missed) = row.vals[3].as_i64() else { fail bsqlite.Error.Mismatch }
+            ratings.push(PassageRating { skill,passage,helpful,missed })
+        }
+    }
+    std.json.encode(GuideInputs { task:job.clone(), paths:paths.clone(), milestone:milestone.clone(), selected, ratings })
+}
+
+@derive(std.Json)
+priv struct SavedPassage {
+    id: str
+    revision: str
+    path: str = "SKILL.md"
+    line: u64
+    end: u64
+    text: str
+    version: str = ""
+}
+
+// Preserve the existing spaced UTF-8 JSON binding, including exact line
+// boundaries. Re-extract the text from the host's current library snapshot.
+priv fn passage_snapshot(a: ContextEdit) -> str {
+    if a.revision.is_empty() { return "" }
+    for span in guide_passages(a.body) {
+        if span.first.to_i64() != a.line { continue }
+        let lines = a.body.split("\n")
+        let text = std.text.join(lines.slice(span.first-1,span.end),"\n")
+        let version = guide_version(a.id.to_u64(),a.rev.to_u64(),a.skill,a.revision,span.first,span.end,text)
+        let end = span.end
+        if version != a.version { return "" }
+        return std.json.encode(SavedPassage { id:a.skill.clone(), revision:a.revision.clone(), line:span.first, end, text, version })
+    }
+    ""
+}
+
+fn select_passage(mut db: bsqlite.Database, a: ContextEdit) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a.line <= 0 || a.skill.is_empty() { return "Choose a skill excerpt on a Ready task." }
+    if a.op == "remove-guide" {
+        let n = db.exec_params(r#"DELETE FROM task_guides WHERE task=? AND skill=?
+            AND json_extract(snapshot,'$.version')=? AND json_extract(snapshot,'$.line')=?"#,
+            [.Int(a.id),bsqlite.OwnedVal.text(a.skill),bsqlite.OwnedVal.text(a.version),.Int(a.line)])?
+        if n != 1 { return "Refresh the attached skills." }
+        return ""
+    }
+    if context_slots(mut db,a.id)? >= 2 ||
+        db.query_params("SELECT 1 FROM task_guides WHERE task=? AND skill=?",
+            [.Int(a.id),bsqlite.OwnedVal.text(a.skill)])?.len() != 0 {
+        return "Choose a new skill and keep at most two context items."
+    }
+    let snapshot = passage_snapshot(a)
+    if snapshot.is_empty() { return "Skill or task changed. Preview the passage again." }
+    let _ = db.exec_params("INSERT INTO task_guides(task,skill,snapshot) VALUES(?,?,?)",
+        [.Int(a.id),bsqlite.OwnedVal.text(a.skill),bsqlite.OwnedVal.text(snapshot)])?
+    ""
+}
+
+// Ratings change recommendations without adding a task event or prompt text.
+fn rate_passage(mut db: bsqlite.Database, job: Task, a: ContextEdit) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (job.stage != "Review" && job.stage != "Done") ||
+        (a.rating != "helpful" && a.rating != "not-useful" && !a.rating.is_empty()) {
+        return action_error("Choose feedback for an excerpt in Review or Done.")
+    }
+    let saved = db.query_params(r#"SELECT json_extract(g.snapshot,'$.version'),coalesce(f.rating,'')
+        FROM task_guides g LEFT JOIN guide_feedback f ON f.task=g.task AND f.skill=g.skill
+        WHERE g.task=? AND g.skill=?"#, [.Int(a.id),bsqlite.OwnedVal.text(a.skill)])?
+    if saved.len() != 1 || saved.rows[0].vals[0].as_str() != .Some(a.version.clone()) ||
+        saved.rows[0].vals[1].as_str() != .Some(a.previous.clone()) {
+        return action_error("The excerpt or your rating changed. Reopen the task.")
+    }
+    let _ = db.exec_params("DELETE FROM guide_feedback WHERE task=? AND skill=?",
+        [.Int(a.id),bsqlite.OwnedVal.text(a.skill)])?
+    if !a.rating.is_empty() {
+        let _ = db.exec_params("INSERT INTO guide_feedback(task,skill,rating) VALUES(?,?,?)",
+            [.Int(a.id),bsqlite.OwnedVal.text(a.skill),bsqlite.OwnedVal.text(a.rating)])?
+    }
+    let _ = db.exec("COMMIT")?
+    std.json.encode(BoardResult { task:job.clone() })
+}
+
+fn recent_feedback(mut db: bsqlite.Database) -> Vec<std.Map<str,std.json.Value>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT json_object('task',f.task,'id',f.skill,'rating',f.rating,
+            'project',json_extract(t.data,'$.project'),'title',json_extract(t.data,'$.title'),
+            'line',json_extract(g.snapshot,'$.line'),'end',json_extract(g.snapshot,'$.end')),
+            json_extract(t.data,'$.stage')='Done'
+        FROM guide_feedback f JOIN tasks t ON t.id=f.task JOIN task_guides g ON g.task=f.task AND g.skill=f.skill
+        ORDER BY f.seq DESC LIMIT 20"#,[])?
+    let feedback = Vec.new<std.Map<str,std.json.Value>>()
+    for row in rows.rows {
+        let .Some(raw) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let item = std.json.decode<std.Map<str,std.json.Value>>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+        item.insert("accepted",.Bool { value:row.vals[1].as_i64() == .Some(1) })
+        feedback.push(item)
+    }
+    feedback
+}

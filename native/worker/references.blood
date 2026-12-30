@@ -1,0 +1,181 @@
+namespace relay
+
+// A task shares two opt-in slots across every source of extra context.
+// Selection, its activity entry and the new revision commit together.
+fn context_slots(mut db: bsqlite.Database, id: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT (SELECT count(*) FROM task_references WHERE task=?1)
+        + (SELECT count(*) FROM task_handoffs WHERE task=?1)
+        + (SELECT count(*) FROM task_memories WHERE task=?1)
+        + (SELECT count(*) FROM task_guides WHERE task=?1)"#, [.Int(id)])?
+    let .Some(n) = rows.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+fn commit_reference(mut db: bsqlite.Database, job: Task, op: str, text: str = "") -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let d = act(Input { op: op.clone(), text: text.clone(), task: job.clone(), rev: job.rev })
+    if !d.error.is_empty() { return action_error(d.error) }
+    if d.kind != "reference" || d.task.id != job.id || d.task.rev != job.rev + 1 ||
+        d.task.stage != "Ready" || !d.alert.is_empty() || !d.launch.is_empty() ||
+        !d.effect.is_empty() || !d.following.is_empty() || d.uncertainTurn { fail bsqlite.Error.Mismatch }
+    let id = job.id.to_i64()
+    let data = std.json.encode(d.task)
+    if db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(data),.Int(id)])? != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,d.kind,d.text)?
+    let _ = db.exec("COMMIT")?
+    std.json.encode(BoardResult { task: d.task.clone() })
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ContextView {
+    op: str
+    id: i64 = 0
+    rev: i64 = -1
+    query: str = ""
+    project: str = ""
+    projects: Vec<str> = []
+}
+
+priv struct ContextTarget { job: Task, paths: Vec<str>, milestone: str }
+
+priv fn context_target(mut db: bsqlite.Database, id: i64) -> Option<ContextTarget>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT t.data,t.files,coalesce(p.title,'')
+        FROM tasks t LEFT JOIN task_plans p ON p.task=t.id WHERE t.id=?"#,[.Int(id)])?
+    if rows.len() == 0 { return .None }
+    let row = rows.rows[0].vals
+    let .Some(raw) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(files) = row[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(milestone) = row[2].as_str() else { fail bsqlite.Error.Mismatch }
+    let job = stored_task(raw)?
+    if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
+    let paths = std.json.decode<std.Map<str,str>>(files) catch { _ => fail bsqlite.Error.Mismatch }
+    .Some(ContextTarget { job, paths: paths.keys(), milestone })
+}
+
+fn context_view(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let req = std.json.decode<ContextView>(raw) catch { _ => return action_error("Invalid context request.") }
+    let db = begin_read(path)?
+    defer bsqlite.Database.close(move db)
+    if req.op == "feedback" { return std.json.encode(recent_feedback(mut db)?) }
+    if req.op == "handoff" && req.id == 0 {
+        if !req.projects.contains(req.project) { return action_error("Choose a registered code project.") }
+        return handoff_preview(mut db,req.project,.None,[],"")?
+    }
+    if req.id <= 0 { return action_error("Choose a Ready task.") }
+    let .Some(target) = context_target(mut db,req.id)? else { return action_error("Unknown task") }
+    let job = target.job
+    if req.op == "guides" {
+        if req.rev < 0 || job.rev != req.rev.to_u64() || job.stage != "Ready" {
+            return action_error("Task changed. Refresh before choosing a skill.")
+        }
+        return guide_inputs(mut db,job,target.paths,target.milestone,board_trim(req.query).is_empty())?
+    }
+    if job.stage != "Ready" || !context_code(job) { return action_error("Choose a Ready project task.") }
+    if req.op == "reviews" {
+        let count: u64 = 0
+        for ch in req.query.chars() { count += 1 }
+        if count > 120 { return action_error("Search with up to 120 characters.") }
+        return find_reviews(mut db,job,target.paths,target.milestone,req.query)?
+    }
+    if req.op == "handoff" && req.projects.contains(job.project) {
+        return handoff_preview(mut db,job.project,.Some(job.clone()),target.paths,target.milestone)?
+    }
+    action_error("Choose a registered code project.")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ContextEdit {
+    op: str
+    id: i64
+    rev: i64
+    source: i64 = 0
+    sourceRev: i64 = -1
+    version: str = ""
+    skill: str = ""
+    line: i64 = 0
+    rating: str = ""
+    previous: str = ""
+    body: str = ""
+    revision: str = ""
+}
+
+@derive(std.Json)
+priv struct CoveredTask { id: i64 }
+
+@derive(std.Json)
+priv struct SavedHandoff { version: str, text: str, sources: Vec<CoveredTask> }
+
+priv fn select_handoff(mut db: bsqlite.Database, target: ContextTarget, a: ContextEdit) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a.op == "remove-handoff" {
+        let n = db.exec_params("DELETE FROM task_handoffs WHERE task=? AND json_extract(snapshot,'$.version')=?",
+            [.Int(a.id),bsqlite.OwnedVal.text(a.version)])?
+        if n != 1 { return "Refresh this task before removing its handoff." }
+        return ""
+    }
+    if context_slots(mut db,a.id)? >= 2 ||
+        db.query_params("SELECT 1 FROM task_handoffs WHERE task=?", [.Int(a.id)])?.len() > 0 {
+        return "Remove a context item first."
+    }
+    let snapshot = handoff_preview(mut db,target.job.project,.Some(target.job.clone()),target.paths,target.milestone)?
+    let packet = std.json.decode<SavedHandoff>(snapshot) catch { _ => fail bsqlite.Error.Mismatch }
+    if packet.text.is_empty() || packet.version != a.version { return "Project handoff changed. Preview it again." }
+    let _ = db.exec_params("INSERT INTO task_handoffs(task,snapshot) VALUES(?,?)",
+        [.Int(a.id),bsqlite.OwnedVal.text(snapshot)])?
+    ""
+}
+
+priv fn select_review(mut db: bsqlite.Database, job: Task, a: ContextEdit) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a.source <= 0 || a.sourceRev < 0 { return "Choose a review from the list." }
+    if a.op == "remove-review" {
+        let n = db.exec_params("DELETE FROM task_references WHERE task=? AND source=? AND json_extract(snapshot,'$.rev')=?",
+            [.Int(a.id),.Int(a.source),.Int(a.sourceRev)])?
+        if n != 1 { return "Refresh the attached reviews." }
+        return ""
+    }
+    if context_slots(mut db,a.id)? >= 2 ||
+        db.query_params("SELECT 1 FROM task_references WHERE task=? AND source=?",[.Int(a.id),.Int(a.source)])?.len() > 0 {
+        return "Choose up to two distinct context items."
+    }
+    let saved = db.query_params("SELECT snapshot FROM task_handoffs WHERE task=?", [.Int(a.id)])?
+    for row in saved.rows {
+        let .Some(raw) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let packet = std.json.decode<SavedHandoff>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+        for item in packet.sources {
+            if item.id == a.source { return "Handoff already covers this task." }
+        }
+    }
+    let snapshot = review_snapshot(mut db,job,a.source,a.sourceRev)?
+    if snapshot.is_empty() { return "Review changed. Search again." }
+    let _ = db.exec_params("INSERT INTO task_references(task,source,snapshot) VALUES(?,?,?)",
+        [.Int(a.id),.Int(a.source),bsqlite.OwnedVal.text(snapshot)])?
+    ""
+}
+
+fn context_edit(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let a = std.json.decode<ContextEdit>(raw) catch { _ => return action_error("Choose an item from the preview.") }
+    if a.id <= 0 || a.rev < 0 { return action_error("Choose a task.") }
+    let db = begin_write(path,a.id.to_u64())?
+    defer bsqlite.Database.close(move db)
+    let .Some(target) = context_target(mut db,a.id)? else { return action_error("Unknown task") }
+    let job = target.job
+    if job.rev != a.rev.to_u64() { return action_error("Task changed. Refresh and try again.") }
+    if a.op == "rate-guide" { return rate_passage(mut db,job,a)? }
+    if job.stage != "Ready" { return action_error("Choose a Ready task.") }
+    let review = a.op == "include-review" || a.op == "remove-review"
+    let guide = a.op == "include-guide" || a.op == "remove-guide"
+    if !guide && !context_code(job) { return action_error("Choose a Ready project task.") }
+    let error = if review { select_review(mut db,job,a)? }
+        else if guide { select_passage(mut db,a)? }
+        else if a.op == "include-handoff" || a.op == "remove-handoff" { select_handoff(mut db,target,a)? }
+        else { "Unknown context action." }
+    if !error.is_empty() { return action_error(error) }
+    let label = if review { "${a.source}" } else { "" }
+    commit_reference(mut db,job,a.op,label)?
+}

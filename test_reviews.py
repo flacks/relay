@@ -1,12 +1,14 @@
-"""Accepted review projections over a local in-memory board."""
+"""Accepted review projections over a disposable on-disk board."""
 
 import json
 import sqlite3
+import tempfile
 import unittest
 from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
 
-import project_plan
-import reviews
+import host
 
 PROJECT = "Relay code"
 BASE = "a" * 40
@@ -16,13 +18,28 @@ COMMIT = "c" * 40
 
 class Reviews(unittest.TestCase):
     def setUp(self):
-        c = self.c = self.enterContext(closing(sqlite3.connect(":memory:")))
-        c.execute("CREATE TABLE tasks(id INTEGER PRIMARY KEY, data TEXT)")
-        c.execute(
-            "CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT,text TEXT)"
+        path = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "reviews.sqlite3"
         )
-        c.execute("CREATE TABLE git_reviews(run INTEGER PRIMARY KEY,result TEXT)")
-        project_plan.init(c)
+        self.enterContext(patch.object(host, "DB", path))
+        host.init(recover=False)
+        self.c = self.enterContext(closing(sqlite3.connect(path, isolation_level=None)))
+        self.target = self.task(stage="Ready", title="Check the project")
+        self.other = self.task(stage="Ready", project="Other", scope="files-docs")
+
+    def results(self):
+        return host.find_reviews(self.target)
+
+    def include(self, target, source):
+        return host.change(
+            {
+                "id": target,
+                "rev": 8,
+                "op": "include-review",
+                "source": source,
+                "sourceRev": 8,
+            }
+        )
 
     def task(self, **kwargs):
         data = {
@@ -38,9 +55,11 @@ class Reviews(unittest.TestCase):
             "brief": "PRIVATE CHECKPOINT",
             **kwargs,
         }
-        return self.c.execute(
-            "INSERT INTO tasks(data) VALUES(?)", (json.dumps(data),)
-        ).lastrowid
+        tid = self.c.execute("INSERT INTO tasks(files) VALUES('{}')").lastrowid
+        self.c.execute(
+            "UPDATE tasks SET data=? WHERE id=?", (json.dumps(dict(data, id=tid)), tid)
+        )
+        return tid
 
     def event(self, tid, kind, text="PRIVATE"):
         return self.c.execute(
@@ -77,10 +96,9 @@ class Reviews(unittest.TestCase):
         self.event(tid, "suggestion")
         self.event(tid, "accepted")
         self.event(tid, "note")
-        before = self.c.total_changes
-        item = reviews.accepted(self.c, PROJECT, tid)
-        self.assertEqual(list(reviews.candidates(self.c, PROJECT)), [item])
-        self.assertEqual(self.c.total_changes, before)
+        before = self.c.execute("PRAGMA data_version").fetchone()
+        (item,) = self.results()
+        self.assertEqual(self.c.execute("PRAGMA data_version").fetchone(), before)
         self.assertEqual(
             item,
             {
@@ -97,9 +115,14 @@ class Reviews(unittest.TestCase):
         )
         for key in (0, -1, True, 1.0, "1", None, 2**63):
             with self.assertRaises(ValueError):
-                reviews.accepted(self.c, PROJECT, key)
+                self.include(self.target, key)
         with self.assertRaises(ValueError):
-            reviews.accepted(self.c, "Other", tid)
+            self.include(self.other, tid)
+        self.include(self.target, tid)
+        saved = self.c.execute(
+            "SELECT snapshot FROM task_references WHERE task=?", (self.target,)
+        ).fetchone()[0]
+        self.assertEqual(json.loads(saved), item)
 
     def test_fork_boundary_and_read_only_findings(self):
         tid = self.task(parent=12, edit=False, commit="")
@@ -107,14 +130,15 @@ class Reviews(unittest.TestCase):
         self.event(tid, "report", "PRIVATE inherited")
         self.event(tid, "accepted")
         self.event(tid, "fork")
-        self.assertEqual(list(reviews.candidates(self.c, PROJECT)), [])
+        self.assertEqual(self.results(), [])
         self.receipt(
             tid, commit="", patches=[], tests=[{"pass": False}], passed=False, diff=""
         )
         self.event(tid, "report", "Invalid flags accepted.")
         self.event(tid, "findings")
         self.event(tid, "accepted")
-        item = reviews.accepted(self.c, PROJECT, tid)
+        (item,) = self.results()
+        self.include(self.target, tid)
         self.assertIn("0/1 checks passed", item["text"])
         self.assertIn("Invalid flags accepted.", item["text"])
         self.assertNotIn("PRIVATE", str(item))
@@ -148,7 +172,7 @@ class Reviews(unittest.TestCase):
                     self.receipt(tid)
                 else:
                     self.event(tid, kind)
-        self.assertEqual(list(reviews.candidates(self.c, PROJECT)), [])
+        self.assertEqual(self.results(), [])
 
     def test_newest_accepted_first_and_bounded_unicode(self):
         ids = [self.task(title="長文" * 110) for _ in range(2)]
@@ -156,7 +180,7 @@ class Reviews(unittest.TestCase):
             self.receipt(tid)
             self.event(tid, "report", "✅" * 1000)
             self.event(tid, "accepted")
-        results = list(reviews.candidates(self.c, PROJECT))
+        results = self.results()
         self.assertEqual([r["id"] for r in results], ids)
         self.assertLessEqual(len(results[0]["text"].encode()), 640)
         self.assertIn("✅", results[0]["text"])

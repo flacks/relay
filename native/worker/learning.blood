@@ -127,7 +127,7 @@ priv fn repeated_guides(mut db: bsqlite.Database, lesson: i64)
 priv struct LessonReview { skill: ProjectSkill, usage: Vec<GuideUsage> }
 
 @derive(std.Json)
-priv struct LearningView { skills: Vec<ProjectSkill>, related: std.json.Value }
+priv struct LearningView { skills: Vec<ProjectSkill>, related: std.json.Value, guideFeedback: Vec<std.Map<str,std.json.Value>> }
 
 fn learning_view(path: str, raw: str) -> str needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
     let req = std.json.decode<LearningQuery>(raw) catch { _ => return action_error("Invalid lesson request.") }
@@ -145,7 +145,7 @@ fn learning_view(path: str, raw: str) -> str needs { std.sys.Fs,std.sys.Clock } 
     let related = if req.compare { related_view(mut db)? } else {
         std.json.decode<std.json.Value>(r#"{"state":"disabled","pairs":[]}"#) catch { _ => fail bsqlite.Error.Mismatch }
     }
-    std.json.encode(LearningView { skills,related })
+    std.json.encode(LearningView { skills,related, guideFeedback:recent_feedback(mut db)? })
 }
 
 priv fn current_evidence(req: LearningQuery, skills: Vec<ProjectSkill>) -> bool {

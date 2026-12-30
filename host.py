@@ -12,11 +12,9 @@ import sys
 import threading
 from contextlib import contextmanager, suppress
 from functools import lru_cache
-from itertools import batched
 from pathlib import Path
 
 import adapters
-import continuity
 import git_project
 import guides
 import learning
@@ -25,7 +23,6 @@ import project_bundle
 import project_plan
 import provider_http
 import related
-import reviews
 import source_ask
 import web_server
 import worker_pipe
@@ -694,8 +691,23 @@ def init(seed=False, recover=True):
                     OR (mode IN ('saved','fork') AND turns>0 AND thread IS NOT NULL AND turn IS NOT NULL))
             )""")
         project_plan.init(c)
-        reviews.init(c)
-        guides.init(c)
+        c.execute("""CREATE TABLE IF NOT EXISTS task_memories(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS task_guides(
+            task INTEGER REFERENCES tasks(id), skill TEXT, snapshot TEXT NOT NULL,
+            PRIMARY KEY(task,skill))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS task_handoffs(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS task_references(
+                task INTEGER NOT NULL, source INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(task,source))"""
+        )
+        # One mutable choice per attachment. Text stays in its existing snapshot.
+        c.execute("""CREATE TABLE IF NOT EXISTS guide_feedback(
+            seq INTEGER PRIMARY KEY, task INTEGER NOT NULL, skill TEXT NOT NULL,
+            rating TEXT NOT NULL CHECK(rating IN ('helpful','not-useful')),
+            UNIQUE(task,skill), FOREIGN KEY(task,skill) REFERENCES task_guides(task,skill))""")
         learning.init(c, engine)
         related.init(c)
         empty = seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()
@@ -896,7 +908,7 @@ def memory_projects(registered):
 
 def worker_action(command, request):
     args = [require_worker(), DB, command]
-    if command == "learning":
+    if command in ("learning", "context-view"):
         return invoke(args, request)
     # Join the board's write queue. Search and embedding I/O run between calls.
     with WORKER_LOCK:
@@ -949,88 +961,75 @@ def verified_lesson(ref):
 
 
 def find_guides(tid, rev, query=""):
-    if type(tid) is not int or not 0 < tid < 2**63 or type(rev) is not int:
-        raise ValueError("Choose a Ready task.")
     if LIBRARY_EDITOR:
         refresh_library()
-    with transaction() as c:
-        t = task(c, tid)
-        if t["rev"] != rev or t["stage"] != "Ready":
-            raise ValueError("Task changed. Refresh before choosing a skill.")
-        if reviews.slots(c, tid) >= 2:
-            return []
-        ratings = (
-            guides.counts(c, t["project"])
-            if isinstance(query, str) and not query.strip()
-            else []
-        )
-        selected = {r["id"] for r in guides.attached(c, tid)}
-        plan = project_plan.snapshot(c, tid)
-        paths = list(
-            json.loads(
-                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
-            )
-        )
+    view = worker_action(
+        "context-view", {"op": "guides", "id": tid, "rev": rev, "query": query}
+    )
+    if view.get("full"):
+        return []
     return guides.find(
         LIBRARY,
-        t,
-        paths,
-        plan["title"] if plan else "",
-        selected,
+        view["task"],
+        view["paths"],
+        view["milestone"],
+        set(view["selected"]),
         query,
         engine,
-        ratings,
+        view["ratings"],
     )
 
 
 def find_reviews(tid, query=""):
-    if (
-        type(tid) is not int
-        or not 0 < tid < 2**63
-        or not isinstance(query, str)
-        or len(query) > 120
-    ):
-        raise ValueError("Choose a task and search with up to 120 characters.")
-    with transaction() as c:
-        t = task(c, tid)
-        reviews.ready(t)
-        plan = project_plan.snapshot(c, tid)
-        paths = list(
-            json.loads(
-                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
-            )
-        )
-        # Stream only the displayable excerpts to the local Blood ranker.
-        # Stable sorting keeps equal scores in acceptance order across batches.
-        best = []
-        for batch in batched(reviews.candidates(c, t["project"]), 128):
-            scores = engine(
-                "reviews",
-                title=t["title"],
-                query=query,
-                files=paths,
-                milestone=plan["title"] if plan else "",
-                reviews=batch,
-            )
-            best.extend(
-                (score, row) for score, row in zip(scores, batch, strict=True) if score
-            )
-            best.sort(key=lambda entry: entry[0], reverse=True)
-            del best[8:]
-        return [row for _, row in best]
+    return worker_action("context-view", {"op": "reviews", "id": tid, "query": query})
 
 
 def handoff(project=None, tid=None):
-    with transaction() as c:
-        target = None
-        if tid is not None:
-            if type(tid) is not int or not 0 < tid < 2**63 or project is not None:
-                raise ValueError("Choose a Ready task.")
-            target = task(c, tid)
-            project = target["project"]
-        if not any(row["project"] == project for row in registered_projects()):
-            raise ValueError("Choose a registered code project.")
-        return continuity.preview(c, engine, project, target)
+    if tid is not None:
+        if type(tid) is not int or tid <= 0 or project is not None:
+            raise ValueError("Choose a Ready task.")
+        target = {"id": tid}
+    else:
+        target = {"project": project}
+    return worker_action(
+        "context-view",
+        {
+            "op": "handoff",
+            **target,
+            "projects": [r["project"] for r in registered_projects()],
+        },
+    )
+
+
+CONTEXT_EDITS = {
+    "include-review": {"source", "sourceRev"},
+    "remove-review": {"source", "sourceRev"},
+    "include-guide": {"skill", "version", "line"},
+    "remove-guide": {"skill", "version", "line"},
+    "rate-guide": {"skill", "version", "previous", "rating"},
+    "include-handoff": {"version"},
+    "remove-handoff": {"version"},
+}
+
+
+def edit_context(data):
+    # The caller can pick a guide and line, never supply document contents.
+    op = data["op"]
+    if set(data) != {"op", "id", "rev"} | CONTEXT_EDITS[op]:
+        raise ValueError("Choose an item from the preview.")
+    if op != "include-guide":
+        return worker_action("context-edit", data)["task"]
+    # Use the same lock order as a reviewed library commit. A concurrent
+    # edit cannot replace the chosen guide while the worker verifies it.
+    with LIBRARY_LOCK:
+        if LIBRARY_EDITOR:
+            refresh_library_locked()
+        current = LIBRARY
+        if not current or not isinstance(data["skill"], str):
+            raise ValueError("Choose a skill from the library.")
+        body = current.docs.get((data["skill"], "SKILL.md"), "")
+        data = {**data, "revision": current.revision, "body": body}
+        return worker_action("context-edit", data)["task"]
 
 
 def change(data):
@@ -1118,8 +1117,8 @@ def change(data):
     if op in ("skill", "learn"):
         fields = ("op", "id", "rev", "action", "text")
         return worker_action("lesson", {k: data[k] for k in fields if k in data})
-    if op == "include-guide" and LIBRARY_EDITOR:
-        refresh_library()
+    if op in CONTEXT_EDITS:
+        return edit_context(data)
     if op == "assign":
         data = {**data, **adapters.selection(data)}
     if op in BOARD_ACTIONS:
@@ -1157,18 +1156,6 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
-        if op == "rate-guide":
-            guides.rate(c, t, data)
-            return t
-        if op in ("include-guide", "remove-guide"):
-            guides.change(c, t, LIBRARY, data, engine)
-            return apply(c, t, op)["task"]
-        if op in ("include-handoff", "remove-handoff"):
-            continuity.change(c, engine, t, data)
-            return apply(c, t, op)["task"]
-        if op in ("include-review", "remove-review"):
-            reviews.change(c, t, data)
-            return apply(c, t, op, text=str(data["source"]))["task"]
         if op != "memory":
             raise ValueError("Unknown action.")
         return apply(c, t, op)["task"]
@@ -1797,15 +1784,16 @@ def edit_library(path, data):
         return result
 
 
-def refresh_library():
+def refresh_library_locked():
     global LIBRARY
+    if LIBRARY is None or LIBRARY_EDITOR("head", {})["revision"] != LIBRARY.revision:
+        LIBRARY = library.Library(LIBRARY_EDITOR("snapshot", {}))
+        LIBRARY_REVIEWS.clear()
+
+
+def refresh_library():
     with LIBRARY_LOCK:
-        if (
-            LIBRARY is None
-            or LIBRARY_EDITOR("head", {})["revision"] != LIBRARY.revision
-        ):
-            LIBRARY = library.Library(LIBRARY_EDITOR("snapshot", {}))
-            LIBRARY_REVIEWS.clear()
+        refresh_library_locked()
 
 
 def library_request(path, data=None):
@@ -1963,7 +1951,6 @@ def read(path, before=2**63 - 1):
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 **lessons,
                 "memoryProjects": list(memory_projects(registered)),
-                "guideFeedback": guides.recent(c),
                 "library": {
                     "revision": LIBRARY.revision,
                     "count": len(LIBRARY.catalog["skills"]),
@@ -2037,8 +2024,7 @@ def cli_request(data):
             return {"state": "disabled", "pairs": []}
         return worker_action("learning", {"op": "related"})
     if data == ["feedback"]:
-        with transaction() as c:
-            return guides.recent(c)
+        return worker_action("context-view", {"op": "feedback"})
     if data == ["projects"]:
         return registered_projects()
     if data == ["scopes"]:

@@ -96,6 +96,24 @@ The same transaction links learning evidence to the accepted review and
 queues eligible corrections for local comparison if configured. Enabling
 a suggested skill, exporting a patch and merging remain separate actions.
 
+## Selecting task context
+
+Blood reads each project handoff and review search from one board snapshot.
+It checks the latest run, fork boundary, final report and Git receipt before
+using an approval. Review search processes 128 approval events at a time
+and keeps the eight best matches. A handoff keeps up to six candidates per section so a
+burst of new tasks cannot crowd out decisions or failures.
+
+The host supplies the skill catalog in batches and tokenizes Unicode with
+Python case folding. Blood ranks the guides, selects an exact passage and
+binds its preview to the task and library revisions. Only feedback from
+approved work in the same project can break a tie. Manual search ignores it.
+
+The worker rechecks the selected item under the write lock. All four
+context types share two slots. The snapshot, task revision and activity
+entry commit together. A stale preview leaves all three untouched.
+No source search starts a model or writes to shared memory.
+
 ## Learning and evidence
 
 The Blood worker builds the Learning list from accepted tasks, counting

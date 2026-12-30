@@ -142,13 +142,15 @@ test "feedback is a bounded tie break requiring a majority" {
     assert ranks[2].reason.contains("1 helpful") && ranks[2].reason.contains("1 not useful")
 }
 
+fn guide_preference(pair: GuideRatings) -> GuidePreference {
+    let order:u64=if pair.helpful>pair.missed {2}else if pair.helpful<pair.missed {0}else{1}
+    let reason="This project · ${pair.helpful} helpful, ${pair.missed} not useful"
+    GuidePreference {order,reason}
+}
+
 fn guide_preferences(input: GuideVotes) -> Vec<GuidePreference> {
     let result=Vec.new<GuidePreference>()
-    for pair in input.rows {
-        let order:u64=if pair.helpful>pair.missed {2}else if pair.helpful<pair.missed {0}else{1}
-        let reason="This project · ${pair.helpful} helpful, ${pair.missed} not useful"
-        result.push(GuidePreference{order,reason})
-    }
+    for pair in input.rows { result.push(guide_preference(pair)) }
     result
 }
 
@@ -244,4 +246,248 @@ test "guide line numbers skip metadata and fenced blocks until the full closing 
     assert rows.len()==2
     assert rows[0].first==5 && rows[0].end==6 && rows[0].heading==4
     assert rows[1].first==11 && rows[1].heading==4
+}
+
+// The catalog is read in bounded batches. Name uniqueness is relative to
+// the entire catalog, even when a guide is already attached to the task.
+@derive(std.Json)
+struct GuideHeading {
+    id: str
+    category: Vec<str>
+    meta: GuideMeta
+    tasks: u64 = 0
+    corrected: u64 = 0
+}
+
+@derive(std.Json)
+struct GuideCatalog {
+    signals: Vec<Signal>
+    rows: Vec<GuideHeading>
+    manual: bool
+}
+
+@derive(std.Json)
+struct GuideCandidate {
+    id: str
+    tasks: u64
+    tier: u64
+    hits: u64
+    reasons: Vec<str>
+    required: Vec<str> = []
+    focus: Vec<str> = []
+}
+
+fn guide_rank(input: GuideCatalog) -> Vec<GuideCandidate> {
+    let words = std.Set.new<str>()
+    for signal in input.signals {
+        for word in signal.words { let _ = words.insert(word.clone()) }
+    }
+    let terms = words.items_view().to_vec()
+    terms.sort()
+    let topic_label = "Topic · ${std.text.join(terms.slice(0,std.num.min(4u64,terms.len())),", ")}"
+    let filler = " and is not by at in use to with for from the we check after or how new an file add this that on please main default md src readme rs js ts py "
+    let result = Vec.new<GuideCandidate>()
+    for row in input.rows {
+        let hit = if terms.is_empty() { GuideMatch{} } else { select_guide(input.signals,row.meta,input.manual) }
+        if input.manual {
+            if terms.is_empty() { continue }
+        } else if hit.tier == 0 && row.tasks == 0 { continue }
+        let choice = GuideCandidate { id:row.id.clone(), tasks:row.tasks, tier:hit.tier,
+            hits:hit.hits.len(), reasons:hit.reasons.clone() }
+        for term in terms {
+            if input.manual && !hit.hits.contains(term) { choice.required.push(term.clone()) }
+            if !row.meta.name.contains(term) && !row.category.contains(term) && !filler.contains(" $term ") {
+                choice.focus.push(term.clone())
+            }
+        }
+        if !choice.required.is_empty() { choice.reasons = [topic_label.clone()] }
+        if row.tasks > 0 {
+            if hit.tier == 0 {
+                choice.hits = 0
+                choice.reasons.clear()
+            }
+            let kind = if row.corrected == row.tasks { "corrected" } else { "accepted" }
+            choice.reasons.push("Used on ${row.tasks} $kind tasks")
+        }
+        result.push(choice)
+    }
+    result
+}
+
+@derive(std.Json)
+struct GuideDocument {
+    rank: GuideCandidate
+    body: str
+    terms: str
+    votes: std.Map<str,GuideRatings>
+}
+
+@derive(std.Json)
+struct GuideChoice {
+    id: str
+    reasons: Vec<str>
+    tier: u64
+    hits: u64
+    order: u64 = 1
+    line: u64 = 0
+    end: u64 = 0
+    text: str = ""
+    included: bool = false
+    version: str = ""
+}
+
+@derive(std.Json)
+struct GuideBatch {
+    bodies: Vec<GuideDocument>
+    rows: Vec<GuideChoice>
+    manual: bool
+    rated: bool
+    rule: Option<str> = .None
+    taskId: u64 = 0
+    taskRev: u64 = 0
+    revision: str = ""
+}
+
+@derive(std.Json)
+struct GuideResults {
+    rows: Vec<GuideChoice>
+    done: bool = false
+    error: str = ""
+}
+
+priv fn heading_signpost(raw: str) -> bool {
+    let title = guide_trim(raw)
+    let i:u64 = 0
+    while i < title.len() && (title.byte(i)==35 || title.byte(i)==32) { i+=1 }
+    let lower = std.text.ascii_lower_str(guide_trim(title[i..title.len()]))
+    lower == "when to use" || lower == "overview" || lower == "description" ||
+        lower == "project paths" || lower == "when to use this skill" || lower.ends_with(" skill")
+}
+
+priv fn text_signpost(text: str) -> bool {
+    let at:u64 = 0
+    while at < text.len() && (text.byte(at)==45 || text.byte(at)==42 || text.byte(at)==32) { at+=1 }
+    let start = text[at..text.len()]
+    start.starts_with("[") || start.starts_with("`references/") || start.starts_with("See `references/") ||
+        text.starts_with("Use this skill") || text.starts_with("Use when") || text.starts_with("Expert guidance") ||
+        guide_trim(text).char_count() < 25
+}
+
+// Preserve source order on a tie. Match every missing search word in one
+// passage and its heading. A rating cannot make another passage qualify.
+priv fn best_guide(doc: GuideDocument, mut choice: GuideChoice) -> bool {
+    let lines = doc.body.split("\n")
+    let terms = doc.terms.split("\n")
+    if lines.len() != terms.len() { return false }
+    let best = Vec.new<u64>()
+    let reason = ""
+    let previous:u64 = 0
+    let signpost = false
+    let named = std.Set.new<str>()
+    for span in guide_passages(doc.body) {
+        if span.heading != previous {
+            previous = span.heading
+            signpost = heading_signpost(lines[previous-1])
+            named = std.Set.new<str>()
+            for term in terms[previous-1].split(" ") { let _ = named.insert(term.clone()) }
+        }
+        let local = std.Set.new<str>()
+        for i in span.first-1..span.end {
+            for term in terms[i].split(" ") { let _ = local.insert(term.clone()) }
+        }
+        for word in doc.rank.required { if !local.contains(word) && !named.contains(word) { break } } else {
+            let text = std.text.join(lines.slice(span.first-1,span.end),"\n")
+            let body_hits:u64 = 0
+            let title_hits:u64 = 0
+            for word in doc.rank.focus {
+                if local.contains(word) || named.contains(word) { body_hits+=1 }
+                if named.contains(word) { title_hits+=1 }
+            }
+            let vote = if doc.votes.get_cloned(text) is .Some(v) { guide_preference(v) }
+                else { GuidePreference {order:1,reason:""} }
+            let score:Vec<u64> = [if signpost || text_signpost(text) {0}else{1},body_hits,title_hits,
+                vote.order,if text.char_count() >= 60 {1}else{0}]
+            if best.is_empty() || score.cmp(best) is .Greater {
+                best = score
+                choice.line = span.first
+                choice.end = span.end
+                choice.text = text
+                choice.order = vote.order
+                reason = vote.reason
+            }
+        }
+    }
+    if !reason.is_empty() { choice.reasons.push(reason) }
+    !best.is_empty()
+}
+
+// Both the preview and the transactional recheck use the original
+// spaced UTF-8 JSON binding, so pre-upgrade selections remain valid.
+fn guide_version(id: u64, rev: u64, name: str, pin: str, line: u64, end: u64, text: str) -> str {
+    let skill = std.json.encode(name)
+    let revision = std.json.encode(pin)
+    let encoded = std.json.encode(text)
+    let binding = "[$id, $rev, {\"id\": $skill, \"revision\": $revision, \"path\": \"SKILL.md\", \"line\": $line, \"end\": $end, \"text\": $encoded}]"
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(binding)))
+}
+
+// Input is already ordered by guide strength. Carry only the leading rows
+// across batches, and inspect later ties only when feedback can break one.
+fn guide_select(input: GuideBatch) -> GuideResults {
+    let limit:u64 = if input.manual {8} else {3}
+    let out = GuideResults { rows:input.rows.clone() }
+    for doc in input.bodies {
+        let rank = doc.rank
+        if out.rows.len() >= limit {
+            let last = out.rows[limit-1]
+            if rank.tier != last.tier || rank.hits != last.hits { out.done=true; break }
+        }
+        let choice = GuideChoice { id:rank.id.clone(), tier:rank.tier, hits:rank.hits, reasons:rank.reasons.clone() }
+        if (input.rule.is_none() || !rank.required.is_empty()) && !best_guide(doc,mut choice) { continue }
+        if input.rule is .Some(rule) {
+            let draft = lesson_draft(LessonInput { body:doc.body.clone(),rule:rule.clone(),check_only:true })
+            if !draft.error.is_empty() { out.error=draft.error; break }
+            choice.included = draft.included
+        } else {
+            choice.version = guide_version(input.taskId,input.taskRev,choice.id,input.revision,choice.line,choice.end,choice.text)
+        }
+        out.rows.push(choice)
+        if out.rows.len() == limit && (input.manual || !input.rated) { out.done=true; break }
+    }
+    if input.rated {
+        out.rows.sort_by { a,b =>
+            if a.tier != b.tier { b.tier.cmp(a.tier) }
+            else if a.hits != b.hits { b.hits.cmp(a.hits) }
+            else { b.order.cmp(a.order) }
+        }
+    }
+    if out.rows.len() > limit { out.rows = out.rows.slice(0,limit) }
+    out
+}
+
+test "one matching section must contain every missing term, even with positive feedback" {
+    let rank = GuideCandidate { id:"test/clock", tasks:0, tier:0, hits:1, reasons:[],
+        focus:["clock","date"], required:["clock","date"] }
+    let votes = std.Map.new<str,GuideRatings>()
+    votes.insert("Verify the clock before a release.", GuideRatings {helpful:3,missed:0})
+    let doc = GuideDocument { rank, votes,
+        body:"## Setup\nVerify the clock before a release.\n## Clock\nVerify the date before a release.",
+        terms:"setup\nverify the clock before release\nclock\nverify the date before release" }
+    let page = guide_select(GuideBatch {bodies:[doc],rows:[],manual:true,rated:true})
+    assert page.rows.len() == 1 && page.rows[0].line == 4 && page.rows[0].reasons.is_empty()
+}
+
+test "recurring use can recommend a destination with no passage" {
+    let catalog = GuideCatalog { signals:[],manual:false,rows:[
+        GuideHeading { id:"test/clock", category:["test"],tasks:2,corrected:1,
+            meta:GuideMeta {name:["clock"],description:[],distinct:["clock"]} }
+    ] }
+    let rank = guide_rank(catalog)[0].clone()
+    let doc = GuideDocument {rank,body:"# Clock",terms:"",votes:std.Map.new<str,GuideRatings>()}
+    let request = GuideBatch {bodies:[doc],rows:[],manual:false,rated:false}
+    assert guide_select(request).rows.is_empty()
+    request.rule = .Some("Check the clock.")
+    let page = guide_select(request)
+    assert page.rows.len() == 1 && page.rows[0].reasons == ["Used on 2 accepted tasks"]
+    assert !page.rows[0].included
 }

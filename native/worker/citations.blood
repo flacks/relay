@@ -1,0 +1,255 @@
+namespace relay
+
+struct AcceptedRun {
+    job: Task
+    milestone: str
+    files: Vec<str>
+    report: str
+    total: u64
+    passed: u64
+    ok: bool
+}
+
+fn context_code(job: Task) -> bool {
+    job.project == "Relay code" || job.scope == "subq-routing" || selected_scope(job.scope)
+}
+
+// Match Python's split/join before clipping UTF-8 bytes, including ASCII
+// information separators and Unicode whitespace. Never split a scalar.
+fn context_excerpt(value: str, limit: u64) -> str {
+    let out = ""
+    let space = false
+    for c in value.chars() {
+        if std.text.is_whitespace(c) || (c >= 28 && c <= 31) {
+            space = !out.is_empty()
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        out.push(std.text.from_scalar(c))
+        if out.len() > limit { break }
+    }
+    clip(out,limit)
+}
+
+priv fn citation_pin(value: str) -> bool {
+    if value.len() != 40 { return false }
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct CitationPatch { path: str }
+
+@derive(std.Json)
+priv struct CitationCheck { pass: bool }
+
+@derive(std.Json)
+priv struct CitationReceipt {
+    base: str
+    commit: str
+    patches: Vec<CitationPatch>
+    tests: Vec<CitationCheck>
+    passed: bool
+}
+
+// Fetch one receipt at a time. Patch bodies, test samples and command output
+// never accumulate in a project-sized result set or appear in citations.
+priv fn accepted_receipt(mut db: bsqlite.Database, job: Task, milestone: str, run: i64, seq: i64)
+    -> Option<AcceptedRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT r.result,e.text FROM git_reviews r
+        JOIN events e ON e.seq=? AND e.task=? WHERE r.run=?"#,[.Int(seq),.Int(job.id.to_i64()),.Int(run)])?
+    if rows.len() != 1 { return .None }
+    let .Some(raw) = rows.rows[0].vals[0].as_str() else { return .None }
+    let .Some(text) = rows.rows[0].vals[1].as_str() else { return .None }
+    let receipt = std.json.decode<CitationReceipt>(raw) catch { _ => return .None }
+    if receipt.base != job.base || receipt.commit != job.commit { return .None }
+    let report = context_excerpt(text,640)
+    if report.is_empty() { return .None }
+    let files = Vec.new<str>()
+    for patch in receipt.patches { files.push(patch.path.clone()) }
+    let passed: u64 = 0
+    for check in receipt.tests { if check.pass { passed += 1 } }
+    .Some(AcceptedRun { job: job.clone(), milestone: milestone.clone(), files, report,
+        passed, total: receipt.tests.len(), ok: receipt.passed })
+}
+
+// Forked tasks copy event history. Require a new start after the last fork
+// and use only the last report, including any repair, before approval.
+priv fn accepted_run(mut db: bsqlite.Database, project: str, task: i64, approval: i64) -> Option<AcceptedRun>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT t.data,coalesce(p.title,''),
+        max(CASE WHEN e.kind='fork' THEN e.seq END),
+        max(CASE WHEN e.kind='started' THEN e.seq END),
+        max(CASE WHEN e.kind='report' THEN e.seq END),
+        max(CASE WHEN e.kind='accepted' THEN e.seq END)
+        FROM tasks t JOIN events e ON e.task=t.id LEFT JOIN task_plans p ON p.task=t.id
+        WHERE t.id=? AND e.kind IN ('fork','started','report','accepted')
+        GROUP BY t.id"#,[.Int(task)])?
+    if rows.len() == 0 { return .None }
+    let row = rows.rows[0].vals
+    let .Some(raw) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(milestone) = row[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let fork = row[2].as_i64() ?? 0
+    let .Some(run) = row[3].as_i64() else { return .None }
+    let .Some(report) = row[4].as_i64() else { return .None }
+    let .Some(accepted) = row[5].as_i64() else { return .None }
+    if (approval != 0 && accepted != approval) || fork >= run || run >= report || report >= accepted { return .None }
+    let job = stored_task(raw)?
+    if job.id == 0 { job.id = task.to_u64() }
+    if job.id != task.to_u64() || job.project != project || job.stage != "Done" ||
+        (job.parent > 0 && fork == 0) || !context_code(job) || job.base.is_empty() ||
+        !citation_pin(job.sourceRev) || job.edit != !job.commit.is_empty() { return .None }
+    accepted_receipt(mut db,job,milestone,run,report)?
+}
+
+struct ApprovalPage { runs: Vec<AcceptedRun> = [], before: i64 = 0 }
+
+// Walk the approval sequence backwards on the caller's read snapshot.
+// An entire page can be inherited fork history. Advance past those events
+// even when none qualify, and keep only the latest acceptance per task.
+fn accepted_page(mut db: bsqlite.Database, project: str, before: i64) -> ApprovalPage
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ceiling = if before == 0 { 9223372036854775807i64 } else { before-1 }
+    let rows = db.query_params(r#"SELECT e.task,e.seq FROM events e JOIN tasks t ON t.id=e.task
+        WHERE e.seq<=? AND e.kind='accepted' AND json_extract(t.data,'$.project')=?
+        AND json_extract(t.data,'$.stage')='Done' ORDER BY e.seq DESC LIMIT 128"#,
+        [.Int(ceiling),bsqlite.OwnedVal.text(project)])?
+    let page = ApprovalPage {}
+    let more = rows.len() == 128
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(seq) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+        if seq <= 0 || seq > ceiling { fail bsqlite.Error.Mismatch }
+        if more { page.before = seq }
+        if id <= 0 { continue }
+        if accepted_run(mut db,project,id,seq)? is .Some(run) { page.runs.push(run) }
+    }
+    page
+}
+
+@derive(std.Json)
+priv struct Citation {
+    id: u64
+    rev: u64
+    title: str
+    milestone: str
+    revision: str
+    commit: str
+    files: Vec<str>
+    text: str
+}
+
+priv fn citation(run: AcceptedRun) -> Citation {
+    let job = run.job
+    let header = "#${job.id} ${context_excerpt(job.title,112)} · source ${job.sourceRev[0..9]}\n"
+    if !run.milestone.is_empty() { header.push("Milestone · ${context_excerpt(run.milestone,80)}\n") }
+    if !run.files.is_empty() {
+        let files = std.text.join(run.files,", ")
+        header.push("Changed · ${context_excerpt(files,104)}\n")
+    }
+    let mode = if job.commit.is_empty() { "Read only" } else { "Patch ${first_chars(job.commit,9)}" }
+    header.push("$mode · ${run.passed}/${run.total} checks passed\nReport · ")
+    header.push(clip(run.report,640-header.len()))
+    Citation { id: job.id, rev: job.rev, title: job.title.clone(), milestone: run.milestone.clone(),
+        revision: job.sourceRev.clone(), commit: job.commit.clone(), files: run.files.clone(), text: header }
+}
+
+fn review_snapshot(mut db: bsqlite.Database, job: Task, source: i64, rev: i64) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if source <= 0 || rev < 0 { return "" }
+    let .Some(run) = accepted_run(mut db,job.project,source,0)? else { return "" }
+    if run.job.rev != rev.to_u64() { return "" }
+    std.json.encode(citation(run))
+}
+
+priv struct RankedCitation { score: u64, order: u64, item: Citation }
+
+fn find_reviews(mut db: bsqlite.Database, job: Task, paths: Vec<str>, milestone: str, query: str) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let best = Vec.new<RankedCitation>()
+    let start: u64 = 0
+    let before: i64 = 0
+    loop {
+        let page = accepted_page(mut db,job.project,before)?
+        let batch = ReviewSearch { title: job.title.clone(), files: paths.clone(),
+            milestone: milestone.clone(), query: query.clone(), reviews: [] }
+        for run in page.runs {
+            let item = citation(run)
+            batch.reviews.push(PriorReview { id: item.id, title: item.title, text: item.text,
+                milestone: item.milestone, files: item.files })
+        }
+        let scores = review_scores(batch)
+        for i in 0..scores.len() {
+            if scores[i] == 0 || (best.len() == 8 && scores[i] <= best[7].score) { continue }
+            best.push(RankedCitation { score: scores[i], order: start+i, item:citation(page.runs[i]) })
+            best.sort_by { a,b => if a.score == b.score { a.order.cmp(b.order) } else { b.score.cmp(a.score) } }
+            if best.len() > 8 { let _ = best.pop() catch { _ => fail bsqlite.Error.Mismatch } }
+        }
+        if page.before == 0 { break }
+        before = page.before
+        start += page.runs.len()
+    }
+    let items = Vec.new<Citation>()
+    for hit in best { items.push(hit.item.clone()) }
+    std.json.encode(items)
+}
+
+test "context excerpts normalize whitespace before the UTF-8 byte cutoff" {
+    assert context_excerpt(" \tA\u{1c}\u{85}B\u{2007} C\u{3000}\n",5) == "A B C"
+    assert context_excerpt(" 🟩 🟩",9) == "🟩 🟩"
+    assert context_excerpt("  🟩🟩🟩",8) == "🟩…"
+    assert context_excerpt("  🟩🟩🟩",6) == "…"
+    assert context_excerpt("go \n \u{2028}",3) == "go"
+}
+
+test "citations bind the latest report to its accepted run and exclude inherited or stale receipts" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")?
+        let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT,text TEXT)")?
+        let _ = db.exec("CREATE TABLE git_reviews(run INTEGER PRIMARY KEY,result TEXT)")?
+        let _ = db.exec("CREATE TABLE task_plans(task INTEGER PRIMARY KEY,title TEXT)")?
+        let _ = db.exec("INSERT INTO task_plans VALUES(1,'Keep compatibility')")?
+        let job = Task { id: 1, project: "Workshop", scope: "files-1234567890abcdef", title: "Read a line",
+            sourceRev: std.text.repeat("b",40), edit: true, commit: std.text.repeat("c",40),
+            base: "base", stage: "Done", parent: 8, rev: 3, brief: "PRIVATE" }
+        let _ = db.exec_params("INSERT INTO tasks VALUES(1,?)",[bsqlite.OwnedVal.text(std.json.encode(job))])?
+        let _ = db.exec(r#"INSERT INTO events VALUES(1,1,'started',''),(2,1,'report','PRIVATE inherited'),
+            (3,1,'accepted',''),(4,1,'fork','')"#)?
+        let receipt = r#"{"base":"base","commit":"cccccccccccccccccccccccccccccccccccccccc",
+            "diff":"PRIVATE","tests":[{"pass":true,"detail":"PRIVATE"}],"passed":true,
+            "patches":[{"path":"a.blood","diff":"PRIVATE"}]}"#
+        let _ = db.exec_params("INSERT INTO git_reviews VALUES(1,?),(5,?)",
+            [bsqlite.OwnedVal.text(receipt),bsqlite.OwnedVal.text(receipt)])?
+        let target = Task { id: 20, project: "Workshop", title: "Read a line" }
+        assert review_snapshot(mut db,target,1,3)? == ""
+        let _ = db.exec(r#"INSERT INTO events VALUES(5,1,'started',''),(6,1,'report','PRIVATE stale'),
+            (7,1,'repair',''),(8,1,'report','  Blank  lines count. '),(9,1,'accepted',''),(10,1,'note','PRIVATE')"#)?
+        let raw = review_snapshot(mut db,target,1,3)?
+        assert !raw.is_empty() && !raw.contains("PRIVATE")
+        let item = std.json.decode<Citation>(raw)?
+        assert item.files == ["a.blood"] && item.rev == 3
+        assert item.text == "#1 Read a line · source bbbbbbbbb\nMilestone · Keep compatibility\nChanged · a.blood\nPatch ccccccccc · 1/1 checks passed\nReport · Blank lines count."
+        assert find_reviews(mut db,target,[],"","blank")? == "[$raw]"
+        assert find_reviews(mut db,target,[],"","private")? == "[]"
+        assert review_snapshot(mut db,target,1,2)? == ""
+        assert review_snapshot(mut db,Task { project: "Other" },1,3)? == ""
+        // A legacy read-only card omitted its own ID and stored null effort.
+        let _ = db.exec(r#"INSERT INTO tasks VALUES(2,'{"project":"Workshop","title":"Old","worker":"openai",
+            "effort":null,"sourceRev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"base",
+            "scope":"subq-routing","stage":"Done","edit":false,"commit":"","rev":8}')"#)?
+        let _ = db.exec(r#"INSERT INTO events VALUES(11,2,'started',''),(12,2,'report','Found a problem.'),
+            (13,2,'accepted','')"#)?
+        let _ = db.exec(r#"INSERT INTO git_reviews VALUES(11,'{"base":"base","commit":"","passed":false,
+            "tests":[{"pass":false}],"patches":[]}')"#)?
+        let runs = accepted_page(mut db,"Workshop",0)?.runs
+        assert runs.len() == 2 && runs[0].job.id == 2 && !runs[0].ok && runs[0].job.effort == "medium"
+        assert review_snapshot(mut db,target,2,8)?.contains("Read only · 0/1 checks passed")
+        let _ = db.exec("INSERT INTO events VALUES(14,1,'started','')")?
+        assert review_snapshot(mut db,target,1,3)? == ""
+    }
+}

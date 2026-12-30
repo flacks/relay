@@ -1,10 +1,10 @@
 namespace relay
 
 @derive(std.Json)
-priv struct Milestone { id: i64, title: str, total: i64, done: i64 }
+struct Milestone { id: i64, title: str, total: i64, done: i64 }
 
 @derive(std.Json)
-priv struct ProjectPlan {
+struct ProjectPlan {
     project: str
     rev: i64 = 0
     brief: str = ""
@@ -14,7 +14,7 @@ priv struct ProjectPlan {
 
 // Keep the project overview and its task counts on the same snapshot as
 // the change. The extended milestone summary stays with the review reader.
-priv fn load_plan(mut db: bsqlite.Database, project: str) -> ProjectPlan
+fn load_plan(mut db: bsqlite.Database, project: str) -> ProjectPlan
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let plan = ProjectPlan { project: project.clone() }
     let data = db.query_params("SELECT rev,brief FROM project_plans WHERE project=?",

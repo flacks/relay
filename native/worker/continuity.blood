@@ -1,0 +1,253 @@
+namespace relay
+
+priv struct HandoffFact {
+    item: HandoffItem
+    title: str
+    priority: bool
+    score: u64
+}
+
+priv struct HandoffOrder {
+    search: ReviewSearch
+    sections: Vec<Vec<HandoffFact>> = [[],[],[],[]]
+}
+
+priv fn rank_fact(mut order: HandoffOrder, job: Task, kind: str, text: str, milestone: str,
+    files: Vec<str>, priority: bool) {
+    let section: u64 = match kind {
+        "Checkpoint" => 0,
+        "Failed" | "Blocked" => 1,
+        "Accepted" | "Findings" => 2,
+        "Next" | "Review" | "Working" | "Paused" => 3,
+        _ => return
+    }
+    let excerpt = context_excerpt(text,640)
+    order.search.reviews.push(PriorReview { id: job.id, title: job.title.clone(), text: excerpt.clone(),
+        milestone: milestone.clone(), files: files.clone() })
+    let score = review_scores(order.search)[0]
+    order.search.reviews.clear()
+    let item = HandoffItem { id: job.id, kind: kind.clone(), text: excerpt, revision: job.sourceRev.clone() }
+    let fact = HandoffFact { item, title: job.title.clone(), priority, score }
+    // Ties keep SQL arrival order. A burst of open work cannot displace
+    // decisions, risks or accepted reviews from their own six candidates.
+    order.sections[section].insert_top_k(move fact,6,|a: HandoffFact, b: HandoffFact| -> bool {
+        if a.priority != b.priority { a.priority } else { a.score > b.score }
+    })
+}
+
+@derive(std.Json)
+priv struct HandoffCheck { name: str, pass: bool, skipped: bool = false }
+@derive(std.Json)
+priv struct PendingReview {
+    base: str
+    commit: str
+    passed: bool
+    tests: Vec<HandoffCheck>
+}
+
+priv fn failed_checks(job: Task, raw: str) -> str {
+    let eligible = job.stage == "Review" || job.stage == "Ready" || (job.stage == "Blocked" && !job.paused)
+    if !eligible || raw.is_empty() { return "" }
+    let result = std.json.decode<PendingReview>(raw) catch { _ => return "" }
+    if result.passed || result.base != job.base || result.commit != job.commit { return "" }
+    let names = Vec.new<str>()
+    for check in result.tests {
+        if !check.pass && !check.skipped { names.push(check.name.clone()) }
+    }
+    std.text.join(names,", ")
+}
+
+priv fn rank_open(mut order: HandoffOrder, job: Task, milestone: str, failures: str) {
+    let kind = if job.stage == "Blocked" && job.paused { "Paused" }
+        else if job.stage == "Ready" { "Next" } else { job.stage.clone() }
+    let text = job.title.clone()
+    if !failures.is_empty() {
+        text = "$failures · $text"
+        kind = "Failed"
+    }
+    if !job.brief.is_empty() {
+        if kind == "Failed" || kind == "Blocked" || kind == "Paused" {
+            text = "${context_excerpt(text,44)} · Checkpoint · ${job.brief}"
+        } else {
+            text = "$kind · ${job.brief}"
+            kind = "Checkpoint"
+        }
+    }
+    rank_fact(mut order,job,kind,text,milestone,[],job.priority)
+}
+
+priv fn rank_review(mut order: HandoffOrder, run: AcceptedRun) {
+    let kind = if run.ok { "Accepted" } else { "Findings" }
+    let text = "${run.passed}/${run.total} checks · ${run.report}"
+    if !run.job.brief.is_empty() {
+        let limit: u64 = if run.ok { 320 } else { 44 }
+        text = "${context_excerpt(text,limit)} · Checkpoint · ${run.job.brief}"
+    }
+    rank_fact(mut order,run.job,kind,text,run.milestone,run.files,false)
+}
+
+priv fn project_history(mut db: bsqlite.Database, project: str, exclude: Vec<u64>, mut order: HandoffOrder)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Sort only task and event IDs. Read one card and its latest receipt at
+    // a time so a history of large logs and diffs cannot fill the preview.
+    let tasks = db.query_params(r#"SELECT t.id,
+        coalesce(max(CASE WHEN e.kind='started' THEN e.seq END),0),
+        max(CASE WHEN e.kind='checkpoint' THEN e.seq END) AS recent
+        FROM tasks t LEFT JOIN events e ON e.task=t.id AND e.kind IN ('started','checkpoint')
+        WHERE json_extract(t.data,'$.project')=? AND json_extract(t.data,'$.stage')!='Done'
+        GROUP BY t.id ORDER BY recent DESC,t.id DESC"#, [bsqlite.OwnedVal.text(project)])?
+    for row in tasks.rows {
+        let .Some(id) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        if exclude.contains(id.to_u64()) { continue }
+        let .Some(run) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+        let card = db.query_params(r#"SELECT t.data,coalesce(p.title,''),r.result
+            FROM tasks t LEFT JOIN task_plans p ON p.task=t.id
+            LEFT JOIN git_reviews r ON r.run=? WHERE t.id=?"#, [.Int(run),.Int(id)])?
+        if card.len() != 1 { fail bsqlite.Error.Mismatch }
+        let values = card.rows[0].vals
+        let .Some(data) = values[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let job = stored_task(data)?
+        if job.id == 0 { job.id = id.to_u64() }
+        if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
+        if !context_code(job) { continue }
+        let milestone = values[1].as_str() ?? ""
+        let names = failed_checks(job,values[2].as_str() ?? "")
+        rank_open(mut order,job,milestone,names)
+    }
+    let before: i64 = 0
+    loop {
+        let page = accepted_page(mut db,project,before)?
+        for run in page.runs {
+            if !exclude.contains(run.job.id) { rank_review(mut order,run) }
+        }
+        if page.before == 0 { break }
+        before = page.before
+    }
+}
+
+// Keep the original Python json.dumps separators, field order and Unicode
+// for snapshots an operator may already have previewed before an upgrade.
+priv fn handoff_packet(project: str, target: u64, label: str, order: HandoffOrder) -> str {
+    let input = Handoff { milestone: label.clone(), items: [] }
+    let sources = std.Map.new<u64,str>()
+    for section in order.sections {
+        for fact in section {
+            let item = fact.item
+            let source = "{\"id\": ${item.id}, \"title\": ${std.json.encode(fact.title)}, "
+            source.push("\"revision\": ${std.json.encode(item.revision)}, \"kind\": ${std.json.encode(item.kind)}}")
+            sources.insert(item.id,source)
+            input.items.push(item.clone())
+        }
+    }
+    let built = handoff(input)
+    let chosen = Vec.new<str>()
+    for id in built.ids {
+        if sources.get_cloned(id) is .Some(source) { chosen.push(source) }
+    }
+    let ids = std.text.join(chosen,", ")
+    let fields = "\"project\": ${std.json.encode(project)}, \"text\": ${std.json.encode(built.text)}, \"sources\": [$ids]"
+    let subject = if target == 0 { "null" } else { "$target" }
+    let binding = "[$subject, {$fields}]"
+    let version = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(binding)))
+    "{$fields, \"version\": \"$version\"}"
+}
+
+fn handoff_preview(mut db: bsqlite.Database, project: str, target: Option<Task>, paths: Vec<str>, milestone: str)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = load_plan(mut db,project)?
+    let focus = ""
+    let label = ""
+    if plan.current is .Some(current) {
+        focus = current.title.clone()
+        label = "${current.done}/${current.total} accepted · $focus"
+    } else if !plan.history.is_empty() {
+        let last = plan.history[0]
+        label = "Closed · ${last.done}/${last.total} accepted · ${last.title}"
+    }
+    let title = ""
+    let id: u64 = 0
+    let exclude = Vec.new<u64>()
+    if target is .Some(task) {
+        id = task.id
+        title = task.title.clone()
+        exclude.push(id)
+        let linked = db.query_params("SELECT source FROM task_references WHERE task=?", [.Int(id.to_i64())])?
+        for row in linked.rows {
+            let .Some(source) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+            exclude.push(source.to_u64())
+        }
+        // An attached brief can predate the project's first milestone.
+        if !milestone.is_empty() ||
+            db.query_params("SELECT 1 FROM task_plans WHERE task=?", [.Int(id.to_i64())])?.len() != 0 {
+            if plan.current.is_some() && focus == milestone { label = "" }
+            focus = milestone.clone()
+        }
+    }
+    let search = ReviewSearch { title, files: paths.clone(), milestone: focus, reviews: [] }
+    let order = HandoffOrder { search }
+    project_history(mut db,project,exclude,mut order)?
+    handoff_packet(project,id,label,order)
+}
+
+test "handoff versions match spaced Unicode JSON with and without a target" {
+    let order = HandoffOrder { search: ReviewSearch { title: "", reviews: [] } }
+    let task = Task { id: 8, title: "Δ \"clock\"", sourceRev: "abcd" }
+    rank_open(mut order,task,"","")
+    assert handoff_packet("P",0,"",order).contains("da48adb14530589d87c0920fd11437ca0f257a697cf1465711ce9d12c6978e79")
+    assert handoff_packet("P",7,"",order).contains("f73cb608fa67c8c7b45427621c07478cb1d7ec0354a518663008c921ffef2408")
+}
+
+test "handoff ranking preserves ties and reserves space for each section" {
+    let order = HandoffOrder { search: ReviewSearch { title: "Layout", reviews: [], files: ["ui"] } }
+    for id in 1..12 { rank_open(mut order,Task { id, title: "Other" },"","") }
+    rank_open(mut order,Task { id: 12, title: "Layout" },"","")
+    rank_open(mut order,Task { id: 13, title: "Pinned", priority: true },"","")
+    rank_open(mut order,Task { id: 14, title: "Decide", brief: "One choice" },"","")
+    rank_open(mut order,Task { id: 15, title: "Investigate" },"","Failed test")
+    let run = AcceptedRun { job: Task { id: 16 }, milestone: "", files: ["ui"],
+        passed: 1, total: 2, report: "Check first", ok: false }
+    rank_review(mut order,run)
+    let open = order.sections[3]
+    assert open.len() == 6 && open[0].item.id == 13 && open[1].item.id == 12
+    assert open[2].item.id == 1 && open[5].item.id == 4
+    let packet = handoff_packet("P",0,"",order)
+    assert packet.contains("Checkpoint #14") && packet.contains("Failed #15")
+    assert packet.contains("Findings #16 · 1/2 checks") && packet.contains("Next #13")
+}
+
+test "handoffs use current failures only and omit target, linked tasks and private logs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")?
+        let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT,text TEXT)")?
+        let _ = db.exec("CREATE TABLE git_reviews(run INTEGER PRIMARY KEY,result TEXT)")?
+        let _ = db.exec("CREATE TABLE task_references(task INTEGER,source INTEGER)")?
+        let _ = db.exec("CREATE TABLE project_plans(project TEXT,rev INTEGER,brief TEXT)")?
+        let _ = db.exec("CREATE TABLE task_plans(task INTEGER PRIMARY KEY,milestone INTEGER,title TEXT)")?
+        let _ = db.exec("CREATE TABLE milestones(id INTEGER PRIMARY KEY,project TEXT,title TEXT,closed INTEGER)")?
+        let _ = db.exec("INSERT INTO milestones VALUES(1,'P','Current',0)")?
+        let _ = db.exec("INSERT INTO task_plans VALUES(1,1,'Current')")?
+        let _ = db.exec("INSERT INTO task_references VALUES(1,2)")?
+        let _ = db.exec(r#"INSERT INTO tasks VALUES
+            (1,'{"project":"P","stage":"Ready","title":"PRIVATE target","scope":"subq-routing"}'),
+            (2,'{"project":"P","stage":"Ready","title":"PRIVATE link","scope":"subq-routing"}'),
+            (3,'{"project":"P","stage":"Blocked","title":"Wait","scope":"subq-routing","paused":true}'),
+            (4,'{"project":"P","stage":"Review","title":"Fix","scope":"subq-routing","base":"base"}'),
+            (5,'{"project":"Other","stage":"Ready","title":"PRIVATE foreign","scope":"subq-routing"}')"#)?
+        let _ = db.exec(r#"INSERT INTO events VALUES(1,4,'started',''),(2,4,'report','PRIVATE report')"#)?
+        let _ = db.exec(r#"INSERT INTO git_reviews VALUES(1,'{"base":"base","commit":"","passed":false,
+            "tests":[{"name":"Parse","pass":false,"detail":"PRIVATE log"},
+                     {"name":"PRIVATE skipped","pass":false,"skipped":true}]}')"#)?
+        let target = Task { id: 1, title: "PRIVATE target" }
+        let packet = handoff_preview(mut db,"P",.Some(target.clone()),[],"Current")?
+        assert packet.contains("Failed #4 · Parse · Fix") && packet.contains("Paused #3")
+        assert !packet.contains("PRIVATE") && !packet.contains("Current")
+        let _ = db.exec("INSERT INTO events VALUES(3,4,'started','')")?
+        let next = handoff_preview(mut db,"P",.Some(target.clone()),[],"Current")?
+        assert next.contains("Review #4") && !next.contains("Parse")
+        let _ = db.exec(r#"INSERT INTO git_reviews VALUES(3,'{"base":"stale"}')"#)?
+        assert handoff_preview(mut db,"P",.Some(target),[],"Current")? == next
+        assert handoff_preview(mut db,"P",.None,[],"")?.contains("0/1 accepted · Current")
+    }
+}

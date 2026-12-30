@@ -264,7 +264,12 @@ class ProjectMemory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.find(picked)
             with host.transaction() as c:
-                self.assertEqual(host.reviews.slots(c, card["id"]), 1)
+                self.assertEqual(
+                    c.execute(
+                        "SELECT count(*) FROM task_memories WHERE task=?", (card["id"],)
+                    ).fetchone()[0],
+                    1,
+                )
         with self.assertRaises(ValueError):
             action(picked, "remove-memory", version="old")
         host.cli_request(

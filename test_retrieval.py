@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import host
-import reviews
 
 PROJECT = "Workshop"
 
@@ -194,21 +193,31 @@ class Retrieval(unittest.TestCase):
     def test_bounded_search_across_batches(self):
         target = self.new()
 
-        def candidates(_db, project):
-            self.assertEqual(project, PROJECT)
-            for i in range(265):
-                yield {
-                    "id": 500 - i,
-                    "title": "Rollover" if i == 264 else "General",
-                    "text": "Older result",
-                    "files": [],
-                }
-
-        with patch.object(reviews, "candidates", side_effect=candidates):
-            self.assertEqual(
-                [r["id"] for r in host.find_reviews(target["id"])],
-                list(range(500, 492, -1)),
-            )
-            self.assertEqual(
-                [r["id"] for r in host.find_reviews(target["id"], "rollover")], [236]
-            )
+        source = self.accept(self.new("Rollover"), "Older result")
+        with host.transaction(True) as db:
+            row = db.execute(
+                "SELECT result FROM git_reviews WHERE run=?",
+                (host.last_start(db, source["id"]),),
+            ).fetchone()
+            for tid in range(237, 501):
+                copy = dict(source, id=tid, title="General")
+                db.execute(
+                    "INSERT INTO tasks(id,data,files) VALUES(?,?,'{}')",
+                    (tid, json.dumps(copy)),
+                )
+                run = host.event(db, tid, "started", "")
+                db.execute("INSERT INTO git_reviews VALUES(?,?)", (run, row[0]))
+                host.event(db, tid, "report", "Older result")
+                host.event(db, tid, "accepted", "")
+            # Force a whole page of ineligible copied acceptances between
+            # the newest result and the remaining 264 reviews.
+            for _ in range(257):
+                host.event(db, 500, "accepted", "")
+        self.assertEqual(
+            [r["id"] for r in host.find_reviews(target["id"])],
+            list(range(500, 492, -1)),
+        )
+        self.assertEqual(
+            [r["id"] for r in host.find_reviews(target["id"], "rollover")],
+            [source["id"]],
+        )

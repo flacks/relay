@@ -43,11 +43,6 @@ priv fn memory_hit(id: i64, rev: i64, project: str, text: str) -> MemoryHit {
 
 priv fn save_memory(mut db: bsqlite.Database, job: Task, op: str, snapshot: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let d = act(Input { op: op.clone(), task: job.clone(), rev: job.rev })
-    if !d.error.is_empty() { return memory_error(d.error) }
-    if d.kind != "reference" || d.task.id != job.id || d.task.rev != job.rev + 1 ||
-        d.task.stage != "Ready" || !d.alert.is_empty() || !d.launch.is_empty() ||
-        !d.effect.is_empty() || !d.following.is_empty() || d.uncertainTurn { fail bsqlite.Error.Mismatch }
     let id = job.id.to_i64()
     let changed = if op == "include-memory" {
         db.exec_params("INSERT INTO task_memories(task,snapshot) VALUES(?,?)",
@@ -55,12 +50,8 @@ priv fn save_memory(mut db: bsqlite.Database, job: Task, op: str, snapshot: str)
     } else {
         db.exec_params("DELETE FROM task_memories WHERE task=?", [.Int(id)])?
     }
-    let data = std.json.encode(d.task)
-    if changed != 1 || db.exec_params("UPDATE tasks SET data=? WHERE id=?",
-        [bsqlite.OwnedVal.text(data),.Int(id)])? != 1 { fail bsqlite.Error.Mismatch }
-    append_observation(mut db,id,d.kind,d.text)?
-    let _ = db.exec("COMMIT")?
-    "{\"task\":$data}"
+    if changed != 1 { fail bsqlite.Error.Mismatch }
+    commit_reference(mut db,job,op)?
 }
 
 fn memory_action(path: str, raw: str) -> str
@@ -83,15 +74,12 @@ fn memory_action(path: str, raw: str) -> str
         return memory_error("Use a search phrase of 3 to 160 bytes.")
     }
 
-    // A single SELECT gives each read a consistent snapshot. No database
-    // handle survives a lookup. Recheck the same predicates under the write lock.
+    // No database handle survives a lookup. Recheck the task and shared
+    // slot count under the write lock when the selected text comes back.
     let write = remove || (!find && a.matches.is_some())
     let db = if write { begin_write(path,a.id.to_u64())? } else { begin_read(path)? }
     defer bsqlite.Database.close(move db)
-    let rows = db.query_params(r#"SELECT t.data,m.snapshot,
-        (SELECT count(*) FROM task_references WHERE task=?1)
-        + (SELECT count(*) FROM task_handoffs WHERE task=?1)
-        + (SELECT count(*) FROM task_guides WHERE task=?1)
+    let rows = db.query_params(r#"SELECT t.data,m.snapshot
         FROM tasks t LEFT JOIN task_memories m ON m.task=t.id WHERE t.id=?1"#, [.Int(a.id)])?
     if rows.len() != 1 { return memory_error("Unknown task") }
     let row = rows.rows[0].vals
@@ -112,8 +100,7 @@ fn memory_action(path: str, raw: str) -> str
     }
     let project = a.projects.get_cloned(job.project) ?? ""
     if !memory_key(project) { return memory_error("Project memory is unavailable.") }
-    let .Some(slots) = row[2].as_i64() else { fail bsqlite.Error.Mismatch }
-    if saved.is_some() || slots >= 2 { return memory_error("Free a context slot before searching.") }
+    if saved.is_some() || context_slots(mut db,a.id)? >= 2 { return memory_error("Free a context slot before searching.") }
     let .Some(matches) = a.matches else {
         let lookup = MemoryLookup { project, query }
         return "{\"lookup\":${std.json.encode(lookup)}}"

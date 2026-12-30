@@ -1,6 +1,8 @@
 """Private library suggestions on a disposable board and simulated worker."""
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
 
 import guides
@@ -30,7 +32,13 @@ def snapshot(rev="a", body=RULE):
 
 def passages(body):
     (spans,) = host.engine("guide-spans", bodies=[body])
-    return list(guides.passages(body, spans))
+    lines = body.split("\n")
+    result = []
+    for span in spans:
+        first, end, title = span["first"], span["end"], span["heading"]
+        heading = lines[title - 1].strip().lstrip("# ").strip() if title else ""
+        result.append((first, end, "\n".join(lines[first - 1 : end]), heading))
+    return result
 
 
 def find(card, query=""):
@@ -56,6 +64,43 @@ def rate(card, row, rating, previous=""):
 
 def feedback():
     return host.read("/api/settings")["guideFeedback"]
+
+
+class Selection(unittest.TestCase):
+    def test_votes_break_ties_across_batches_without_changing_excerpt_versions(self):
+        text = '  Read the clock "verbatim" in Zürich.  \nKeep the café test.'
+        docs = [
+            {"path": f"dev-{i:02d}/clock/SKILL.md", "text": "## Dates\n" + text}
+            for i in range(13)
+        ]
+        lib = library.Library({"revision": "c" * 40, "files": docs})
+        task = {
+            "id": 13,
+            "rev": 7,
+            "stage": "Ready",
+            "project": "Trial",
+            "title": "Clock tests",
+            "brief": "",
+        }
+        votes = [{"skill": "dev-12/clock", "passage": text, "helpful": 2, "missed": 1}]
+        with patch.object(host, "engine", wraps=host.engine) as engine:
+            rows = guides.find(lib, task, [], "", set(), "", engine, votes)
+        self.assertEqual(
+            [r["id"] for r in rows], ["dev-12/clock", "dev-00/clock", "dev-01/clock"]
+        )
+        self.assertEqual(
+            [c.args[0] for c in engine.call_args_list],
+            ["guide-rank", "guide-select", "guide-select"],
+        )
+        self.assertEqual(
+            rows[0]["reasons"],
+            ["Task · clock", "This project · 2 helpful, 1 not useful"],
+        )
+        self.assertEqual(rows[0]["text"], text)
+        self.assertEqual(
+            rows[0]["version"],
+            "32d26ca1ae8728022e402eb8495644399d3000018b0f091de299b1e67a5a83b7",
+        )
 
 
 class Guides(unittest.TestCase):
@@ -133,6 +178,53 @@ class Guides(unittest.TestCase):
         with self.assertRaises(ValueError):
             find(card)
         self.assertEqual(find(self.new("Check project changes")), [])
+
+    def test_competing_clients_cannot_take_the_same_last_slot(self):
+        first = self.accept(self.new("First"), "Earlier review.")
+        second = self.accept(self.new("Second"), "Later review.")
+        ready = link(self.new(TITLE), first)
+        hit = find(ready)[0]
+        request = {"id": ready["id"], "rev": ready["rev"]}
+        guide = {
+            **request,
+            "op": "include-guide",
+            "skill": hit["id"],
+            "version": hit["version"],
+            "line": hit["line"],
+            "revision": host.LIBRARY.revision,
+            "body": host.LIBRARY.docs[hit["id"], "SKILL.md"],
+        }
+        # These two fields belong exclusively to the local library adapter.
+        with self.assertRaises(ValueError):
+            host.change(guide)
+        review = {
+            **request,
+            "op": "include-review",
+            "source": second["id"],
+            "sourceRev": second["rev"],
+        }
+        # Simulate independent hosts. Bypass the shared process lock so the
+        # revision comparison must happen inside each worker transaction.
+        gate = Barrier(2)
+
+        def submit(data):
+            gate.wait(timeout=5)
+            try:
+                return host.invoke(
+                    [host.require_worker(), host.DB, "context-edit"], data
+                )["task"]
+            except ValueError as err:
+                self.assertIn("changed", str(err))
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, (guide, review)))
+        (winner,) = [r for r in results if r]
+        self.assertEqual(winner["rev"], ready["rev"] + 1)
+        after = view(ready)
+        self.assertEqual(after["task"], winner)
+        self.assertEqual(len(after["references"]) + len(after["guides"]), 2)
+        self.assertEqual(sum(e["kind"] == "reference" for e in after["events"]), 2)
 
     def test_combined_context_budget(self):
         accepted = self.accept(self.new("Earlier"), "First result.")
@@ -297,7 +389,7 @@ class Guides(unittest.TestCase):
             batches = [
                 len(call.kwargs["bodies"])
                 for call in engine.call_args_list
-                if call.args and call.args[0] == "guide-spans"
+                if call.args and call.args[0] == "guide-select"
             ]
             self.assertEqual(batches, [12, 12, 1])
             self.assertEqual(hit["id"], "dev/guide-24")

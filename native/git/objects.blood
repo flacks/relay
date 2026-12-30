@@ -81,7 +81,15 @@ priv fn checked_diff(repo: str, receipt: ReviewReceipt, target: str) -> str
     diff
 }
 
-priv fn publish_review(repo: str, reference: str, req: ObjectRequest) -> str
+priv fn tested_edit(req: ObjectRequest) -> bool {
+    req.task.id > 0 && req.run > 0 && req.task.edit && req.result.passed &&
+        oid(req.task.base) && req.task.base == req.result.base && oid(req.result.tree) &&
+        !req.result.diff.is_empty()
+}
+
+// Creating an unreachable object can be expensive. Leave the board writable
+// until the caller has a tested commit and can recheck the current run.
+priv fn prepare_commit(repo: str, req: ObjectRequest) -> str
     needs { std.sys.Process } fails { GitError } {
     let title = commit_title(req.task.title)
     if title.is_empty() || title.contains("\u{0}") { fail GitError.Failed }
@@ -90,10 +98,23 @@ priv fn publish_review(repo: str, reference: str, req: ObjectRequest) -> str
     let _ = checked_diff(repo,req.result,req.result.tree)?
     let commit = git_commit(repo,req.result.tree,req.task.base,title)?.trim().clone()
     if !oid(commit) { fail GitError.Failed }
-    // Compare and create in a single Git operation, never following a symbolic ref.
-    let _ = git(repo,["update-ref","--no-deref",reference.clone(),commit.clone(),
-        "0000000000000000000000000000000000000000"])?
     commit
+}
+
+pub fn prepare_review(repo: str, raw: str) -> str needs { std.sys.Process } {
+    let req = std.json.decode<ObjectRequest>(raw) catch { _ => return "" }
+    if !repo.starts_with("/") || !tested_edit(req) { return "" }
+    prepare_commit(repo,req) catch { _ => "" }
+}
+
+// Only this create-if-absent operation runs under the worker's write lock.
+// A zero new OID would ask Git to delete a ref instead of creating one.
+pub fn publish_review(repo: str, task: u64, run: i64, commit: str) -> bool needs { std.sys.Process } {
+    let zero = "0000000000000000000000000000000000000000"
+    if !repo.starts_with("/") || task == 0 || run <= 0 || !oid(commit) || commit == zero { return false }
+    let reference = "refs/relay/reviews/$task/$run"
+    let _ = git(repo,["update-ref","--no-deref",reference,commit.clone(),zero]) catch { _ => return false }
+    true
 }
 
 priv fn matches_review(repo: str, reference: str, req: ObjectRequest) -> bool
@@ -112,16 +133,15 @@ fn review_objects(repo: str, action: str, raw: str) -> str needs { std.sys.Proce
         _ => return rejected("Invalid review operation."),
     }
     let req = std.json.decode<ObjectRequest>(raw) catch { _ => return rejected(invalid) }
-    if req.task.id <= 0 || req.run <= 0 || !req.task.edit || !req.result.passed ||
-        !oid(req.task.base) || req.task.base != req.result.base || !oid(req.result.tree) ||
-        req.result.diff.is_empty() || (action == "patch" && req.task.stage != "Done") {
+    if !tested_edit(req) || (action == "patch" && req.task.stage != "Done") {
         return rejected(invalid)
     }
-    let reference = "refs/relay/reviews/${req.task.id}/${req.run}"
     if action == "pin" {
-        let commit = publish_review(repo,reference,req) catch { _ => return rejected(invalid) }
+        let commit = prepare_commit(repo,req) catch { _ => return rejected(invalid) }
+        if !publish_review(repo,req.task.id.to_u64(),req.run,commit) { return rejected(invalid) }
         return "{\"commit\":\"$commit\"}"
     }
+    let reference = "refs/relay/reviews/${req.task.id}/${req.run}"
     if !oid(req.expected) || req.task.commit != req.expected || req.result.commit != req.expected {
         return rejected("Reopen the exact commit before accepting.")
     }

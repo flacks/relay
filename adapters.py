@@ -31,25 +31,6 @@ PROJECTS = {
 }
 
 
-def check(project, files, edit):
-    if set(files) != set(PROJECTS[project]):
-        return False, "File set differs from the registered snapshot."
-    if edit and files == PROJECTS[project]:
-        return False, "No changes to verify."
-    if edit and project == "Sundial":
-        s = files["theme.css"]
-        if "min-width: 0;" not in s or "480px" in s or "color: #131514;" not in s:
-            return False, "Expected a zero minimum width and unchanged clock color."
-    for text in files.values():
-        if not text.strip() or text.count("{") != text.count("}"):
-            return False, "Empty file or unbalanced braces."
-    return True, "Registered files present and nonempty. Braces balanced." + (
-        " Clock minimum width and original color verified."
-        if project == "Sundial" and edit
-        else ""
-    )
-
-
 DEFAULT = {
     "worker": "openai",
     "model": "gpt-6.3-astra",

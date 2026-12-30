@@ -99,21 +99,14 @@ def suggestion(c, tid, project, text, key, reuse):
     return rule
 
 
-def propose(c, engine, event, task, text, run=None, tests=()):
+def propose(c, engine, event, task, text):
+    """Save a manual lesson without attaching worker verification evidence."""
     if not text.strip():
         return
     project, tid = task["project"], task["id"]
     (key,) = engine("rules", rules=[text])
-    rule = suggestion(c, tid, project, text, key, reuse=run is not None)
-    if rule is None:
-        return
-    seq = event(c, tid, "suggestion", text)
-    if run is not None:
-        c.execute(
-            """INSERT OR REPLACE INTO lesson_sources
-                     VALUES(?,?,?,?,?,?,NULL)""",
-            (tid, run, rule, seq, len(tests), sum(check["pass"] for check in tests)),
-        )
+    if suggestion(c, tid, project, text, key, reuse=False) is not None:
+        event(c, tid, "suggestion", text)
 
 
 def limit(origin):

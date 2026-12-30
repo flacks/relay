@@ -1,7 +1,7 @@
 namespace relay
 
 @derive(std.Json)
-priv struct RecoveryAlert {
+priv struct MatrixAlert {
     ID: str
     Project: str
     Reason: str
@@ -25,17 +25,25 @@ priv fn interrupt(mut db: bsqlite.Database, job: Task, projects: Vec<str>)
     if saved != 1 { fail bsqlite.Error.Mismatch }
     append_observation(mut db,id,d.kind,d.text)?
     let event = db.last_insert_rowid()
-    let alert = RecoveryAlert { ID: "relay-$event", Project: job.project.clone(), Reason: d.alert.clone() }
+    let _ = save_alert(mut db,job,d.alert,event,projects.contains(job.project))?
+}
+
+fn save_alert(mut db: bsqlite.Database, job: Task, reason: str, event: i64, eligible_now: bool)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if reason.is_empty() { return false }
+    let id = job.id.to_i64()
+    let alert = MatrixAlert { ID: "relay-$event", Project: job.project.clone(), Reason: reason.clone() }
     let inserted = db.exec_params("INSERT INTO previews(task,channel,data) VALUES(?,'Matrix',?)",
         [.Int(id), bsqlite.OwnedVal.text(std.json.encode(alert))])?
     if inserted != 1 { fail bsqlite.Error.Mismatch }
     let preview = db.last_insert_rowid()
     // Both the original run and the current route must allow delivery.
     let eligible = db.exec_params("DELETE FROM matrix_runs WHERE task=?", [.Int(id)])?
-    if eligible == 1 && projects.contains(job.project) {
+    if eligible == 1 && eligible_now {
         let queued = db.exec_params("INSERT INTO matrix_outbox(preview) VALUES(?)", [.Int(preview)])?
         if queued != 1 { fail bsqlite.Error.Mismatch }
     }
+    eligible == 1 && eligible_now
 }
 
 fn recover(path: str, projects: Vec<str>) -> u64

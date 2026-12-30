@@ -1,0 +1,85 @@
+namespace relay
+
+// Compare by path, since the saved JSON object can use a different key order
+// from the host's registered snapshot.
+priv fn demo_checks(job: Task, files: std.Map<str,str>, originals: std.Map<str,str>) -> (bool,str) {
+    let wrong_files = "File set differs from the registered snapshot."
+    if originals.is_empty() || files.len() != originals.len() { return (false,wrong_files) }
+    let changed = false
+    for i in 0..files.len() {
+        let .Some(before) = originals.get_view(files.keys_view()[i]) else { return (false,wrong_files) }
+        if files.values_view()[i] != before { changed = true }
+    }
+    if job.edit && !changed { return (false,"No changes to verify.") }
+
+    let clock = job.edit && job.project == "Sundial"
+    if clock {
+        let .Some(css) = files.get_view("theme.css") else { return (false,wrong_files) }
+        if !css.contains("min-width: 0;") || css.contains("480px") || !css.contains("color: #131514;") {
+            return (false,"Expected a zero minimum width and unchanged clock color.")
+        }
+    }
+    for text in files.values_view() {
+        let nonempty = false
+        let balance: i64 = 0
+        for c in text.chars() {
+            if !std.text.is_whitespace(c) && !(c >= 28 && c <= 31) { nonempty = true }
+            if c == 123 { balance += 1 }
+            if c == 125 { balance -= 1 }
+        }
+        if !nonempty || balance != 0 { return (false,"Empty file or unbalanced braces.") }
+    }
+    let report = "Registered files present and nonempty. Braces balanced."
+    if clock { report.push(" Clock minimum width and original color verified.") }
+    (true,report)
+}
+
+fn demo_result(job: Task, files: std.Map<str,str>, originals: std.Map<str,str>) -> Decision {
+    let (ok,text) = if job.project == "Relay" {
+        (true,"Read-only review of saved excerpts. No edits or tests ran.")
+    } else { demo_checks(job,files,originals) }
+    act(Input { op: if ok { "passed" } else { "failed" }, task: job.clone(), rev: job.rev, text })
+}
+
+test "Sundial edits need the minimum width fix and the original color" {
+    let job = Task { project: "Sundial", stage: "Working", edit: true, rev: 4 }
+    let original = std.Map.new<str,str>()
+    original.insert("theme.css",".clock { min-width: 480px; color: #131514; }")
+    let unchanged = demo_result(job,original,original)
+    assert unchanged.task.stage == "Blocked" && unchanged.text == "No changes to verify."
+    assert unchanged.uncertainTurn && unchanged.task.rev == 5
+    let reading = demo_result(Task { edit: false, ..job.clone() },original,original)
+    assert reading.task.stage == "Review" && reading.text == "Registered files present and nonempty. Braces balanced."
+    let files = std.Map.new<str,str>()
+    for bad in ["min-width: 0;","min-width: 1px; color: #131514;","min-width: 0; color: #131514; /* 480px */"] {
+        files.insert("theme.css",bad.clone())
+        assert demo_result(job,files,original).text == "Expected a zero minimum width and unchanged clock color."
+    }
+    files.insert("theme.css",".clock { min-width: 0; color: #131514; }")
+    let fixed = demo_result(job,files,original)
+    assert fixed.task.stage == "Review" && fixed.kind == "checks" && fixed.task.rev == 5
+    assert fixed.text.ends_with(" Clock minimum width and original color verified.")
+}
+
+test "demo verification checks all registered paths and keeps saved Relay excerpts read-only" {
+    let job = Task { project: "Fieldnotes", stage: "Working", edit: true }
+    let original = std.Map.new<str,str>()
+    original.insert("a","first")
+    original.insert("b","second")
+    let files = std.Map.new<str,str>()
+    files.insert("b","second")
+    files.insert("a","first")
+    assert demo_result(job,files,original).text == "No changes to verify."
+    for bad in [""," \n\u{1f}\u{a0}","extra {","extra }"] {
+        files.insert("a",bad.clone())
+        assert demo_result(job,files,original).text == "Empty file or unbalanced braces."
+    }
+    files.insert("a","Café {}")
+    assert demo_result(job,files,original).task.stage == "Review"
+    let _ = files.remove("b")
+    assert demo_result(job,files,original).task.stage == "Blocked"
+    files.insert("other","second")
+    assert demo_result(job,files,original).text == "File set differs from the registered snapshot."
+    let review = demo_result(Task { project: "Relay", stage: "Working" },files,std.Map.new<str,str>())
+    assert review.task.stage == "Review" && review.text == "Read-only review of saved excerpts. No edits or tests ran."
+}

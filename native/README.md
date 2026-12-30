@@ -104,6 +104,9 @@ Only the host can confirm a launch or recover interrupted work.
    checkpoint under a write lock. One transaction saves progress, the tool
    event, its evidence, any edits and the new checkpoint. Recall reads up to
    four short excerpts within the current history boundary.
+   On Finish, the worker saves the report, testing event and confirmed
+   checkpoint together. It releases the writer lock before asking the host
+   to run project checks. A repair continues with fresh read permissions.
 3. Before accepting requests, `relay-worker PATH recover` pauses unfinished
    runs in one transaction. A confirmed Codex checkpoint becomes a fork
    point. A session with no confirmed turns is discarded. Alerts enter the
@@ -111,9 +114,10 @@ Only the host can confirm a launch or recover interrupted work.
    again leaves paused tasks alone.
 
 The worker asks for context, a model reply or a host transaction over a
-private pipe. Each exchange has an eight-second deadline and a limit of
-8,000,000 bytes per JSON line. Time spent on inference and Git checks
-between exchanges is separate. The host checks for new guidance before
+private pipe. Each JSON line is limited to 8,000,000 bytes. Exchanges have
+an eight-second deadline except for Git preparation, which gets 30 seconds
+outside the writer queue. A separate exchange admits the final transaction.
+Inference and detached checks take place between exchanges. The host checks for new guidance before
 dispatch and again when Codex opens the thread. A changed prompt can be
 rebuilt for free up to that point. A superseded answer consumes a call.
 
@@ -129,8 +133,9 @@ so concurrent replies do not compete for an exclusive SQLite writer lock.
 The worker waits up to two seconds in backoff before giving up on a busy
 database. It retries only before issuing writes.
 If the process exits without confirming a commit, inspect Activity before
-retrying. The host never replays that reply. It still chooses a trusted test
-suite, checks for new guidance during verification and delivers alerts.
+retrying. The host never replays that reply. It chooses a trusted test
+suite and delivers queued alerts. The worker checks for new guidance when
+verification returns.
 
 ## Project repositories and Git reviews
 
@@ -158,9 +163,16 @@ checks and build suites. Each check runs on the baseline and again
 after staging the edits. An unchanged code snapshot reuses the baseline
 results. An edit with no changes cannot pass.
 
-After checking that the task is still current, the host asks the helper to
-pin a passing edit. Blood verifies the tree and each patch, creates the
-commit and writes a new per-run ref. Approval requires the same commit,
+The worker and CLI share the Blood review package. For a passing edit the
+worker verifies the tree and each patch and prepares an unreferenced commit.
+Under the SQLite write lock it checks the active run, revision, files and
+Codex checkpoint again. It writes the decision, review, lesson evidence and
+any alert before creating the per-run Git ref. A ref conflict rolls back
+those writes. Git and SQLite have separate durability guarantees. A crash
+after ref creation but before SQLite commits can leave a ref without a
+review. A ref alone never authorizes approval or download.
+
+Approval requires the same commit,
 parent and tree. Download regenerates the diff from Git and compares the
 full patch and every file with the review. These operations never advance
 the project's main branch or push to a remote.
@@ -196,7 +208,7 @@ BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-wo
 (cd native/runner && blood check && blood test && blood build --release -o ../../build/relay-runner)
 python3 native/check.py build/relay-peek
 python3 -m unittest test_runner test_isolated_build test_source_build test_subq_checks
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review test_project_bundle
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review test_completion test_project_bundle
 ```
 
 Build the Git helper with the fourth output path above so it can use

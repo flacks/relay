@@ -2,5 +2,8 @@ Package {
     name: "relay"
     src: "."
     entry: "relay.main"
-    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }]
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "review", caps: [.Process] }
+    ]
 }

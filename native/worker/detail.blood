@@ -113,7 +113,7 @@ priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRow
 // needs project attachments to validate sources and provide tool context.
 enum BoardRead {
     Public(str)
-    Preparing { frame: str, history: TaskHistory }
+    Preparing { frame: str, history: TaskHistory, files: str }
     Stopped
 }
 
@@ -144,7 +144,8 @@ priv fn read_snapshot(path: str, req: ViewRequest, search: bool, run: i64)
     let head = optional_row(mut db, r#"SELECT json_object('task',task,'mode',mode,'model',model,
         'turns',turns,'thread',thread,'turn',turn) FROM codex_sessions WHERE task=?"#,id)?
     let history = task_history(mut db, job)?
-    .Preparing { frame: std.json.encode(PrepareFrame { packet, head }), history }
+    let snapshot = packet.files.clone()
+    .Preparing { frame: std.json.encode(PrepareFrame { packet, head }), history, files: snapshot }
 }
 
 priv fn read_retry(path: str, req: ViewRequest, search: bool, run: i64)

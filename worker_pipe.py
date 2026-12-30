@@ -88,8 +88,10 @@ def exchange(proc, payload, timeout=None):
     return reply
 
 
-def connect(worker, database):
-    return channel([worker, database, "drive"], {"LANG": "C.UTF-8"})
+def connect(worker, database, git_env=None):
+    # Only the run driver needs Git. Callers supply the same restricted
+    # environment as the detached checkout helper, never the parent environ.
+    return channel([worker, database, "drive"], git_env or {"LANG": "C.UTF-8"})
 
 
 @contextmanager
@@ -109,10 +111,13 @@ def channel(command, env, *, timeout=None):
         try:
             os.set_blocking(proc.stdin.fileno(), False)
             os.set_blocking(proc.stdout.fileno(), False)
-            if timeout is None:
-                yield lambda payload: exchange(proc, payload)
-            else:
-                yield lambda payload: exchange(proc, payload, timeout)
+
+            def send(payload, *, timeout=timeout):
+                if timeout is None:
+                    return exchange(proc, payload)
+                return exchange(proc, payload, timeout)
+
+            yield send
         finally:
             # A stopped run or failed model call can end between exchanges.
             if proc.poll() is None:

@@ -19,6 +19,8 @@ struct AnswerFrame {
     turn: str = ""
     snapshots: Vec<Snapshot> = []
     events: Vec<Event> = []
+    notify: bool = false
+    originals: std.Map<str,str> = std.Map.new<str,str>()
 }
 
 @derive(std.Json)
@@ -32,7 +34,7 @@ struct HostCommit {
 @derive(std.Json)
 struct Receipt { state: str }
 
-priv fn read_frame() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
+fn read_frame() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < 8000000 {
         let n = std.sys.Stdio.read_in_max(mut bytes,8000000-bytes.len()) catch { _ => fail bsqlite.Error.Mismatch }
@@ -44,7 +46,7 @@ priv fn read_frame() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
     fail bsqlite.Error.Mismatch
 }
 
-priv fn send_frame(text: str) needs { std.sys.Stdio } fails { bsqlite.Error } {
+fn send_frame(text: str) needs { std.sys.Stdio } fails { bsqlite.Error } {
     if text.len() >= 8000000 { fail bsqlite.Error.Mismatch }
     std.sys.Stdio.write_out("$text\n") catch { _ => fail bsqlite.Error.Mismatch }
 }
@@ -61,8 +63,8 @@ priv fn allowed_head(job: Task, head: Checkpoint) -> bool {
     job.worker == "openai" && !head.model.is_empty() && head.model == job.model
 }
 
-priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants: Grants, move frame: AnswerFrame)
-    -> TurnResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants: Grants, files: str, move frame: AnswerFrame)
+    -> TurnResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bsqlite.Error } {
     if frame.state == "stale" { return TurnResult { state: "stale" } }
     if frame.state != "answer" || head.mode.is_empty() != frame.thread.is_empty() ||
         head.mode.is_empty() != frame.turn.is_empty() {
@@ -72,7 +74,11 @@ priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants:
     let checkpoint = Checkpoint { newThread: frame.thread, newTurn: frame.turn, ..head.clone() }
     let input = Input { op: "worker", task: job.clone(), rev: job.rev, text: frame.text,
         snapshots: frame.snapshots, events: frame.events }
-    resolve_turn(path,WorkerTurn { request: input, run, checkpoint })?
+    let result = resolve_turn(path,WorkerTurn { request: input, run, checkpoint: checkpoint.clone() })?
+    if result.state == "host" && result.decision.effect == "check" {
+        return complete(path,run,job,checkpoint,files,result.decision,frame.originals,frame.notify)?
+    }
+    result
 }
 
 // No SQLite handle survives a pipe exchange. The host acknowledges any
@@ -92,22 +98,18 @@ priv fn advance(mut grants: Grants, move result: TurnResult) -> bool
     if receipt.state == "stop" { return false }
     if receipt.state == "redirect" { return true }
     if !host { fail bsqlite.Error.Mismatch }
-    if receipt.state == "repair" && effect == "check" {
-        reset_after_check(mut grants)
-        return true
-    }
     if receipt.state != "applied" { fail bsqlite.Error.Mismatch }
     effect == "retry" || effect == "history"
 }
 
-fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let key = std.json.decode<RunKey>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
     if key.task == 0 || key.run <= 0 { fail bsqlite.Error.Mismatch }
     let grants = Grants {}
     let next: u64 = 0
     let rev: u64 = 0
     loop {
-        let .Preparing { frame: pending, history } = prepare_frame(path,key)? else { break }
+        let .Preparing { frame: pending, history, files } = prepare_frame(path,key)? else { break }
         send_frame(pending)?
         let prep = std.json.decode<Preparation>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
         prep.packet.events = history.events
@@ -128,8 +130,15 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { b
             next = job.turn
             continue
         }
-        let result = resolve_answer(path,key.run,job,prep.head,grants,move frame)?
-        if !advance(mut grants,move result)? { break }
+        let result = resolve_answer(path,key.run,job,prep.head,grants,files,move frame)?
+        if result.state == "notify" {
+            send_frame(r#"{"op":"done","notify":true}"#)?
+            return
+        }
+        if result.state == "finished" { break }
+        if result.state == "repair" {
+            reset_after_check(mut grants)
+        } else if !advance(mut grants,move result)? { break }
         next = job.turn + 1
     }
     send_frame(r#"{"op":"done"}"#)?

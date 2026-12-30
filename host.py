@@ -31,7 +31,6 @@ import web_server
 import worker_pipe
 from adapters import (
     PROJECTS,
-    check,
     completion,
     matrix_preview,
     memory_preview,
@@ -1188,8 +1187,8 @@ def pause_launch(c, tid, run_id):
     )["task"]
 
 
-def suggest(c, t, text, run=None, tests=()):
-    learning.propose(c, engine, event, t, text, run, tests)
+def suggest(c, t, text):
+    learning.propose(c, engine, event, t, text)
 
 
 def last_start(c, tid):
@@ -1209,47 +1208,6 @@ def markdown_checks(wt):
         for name in git_project.DOC_PATHS
     ]
     return engine("docs", snapshots=docs)
-
-
-def verify_checkout(t, run_id, files, lesson):
-    # Run the host's fixed suite outside the DB lock. Stop and steering must
-    # still work here, and a result can only be pinned for this exact run.
-    result = git_project.verify(DB.parent, t, files, markdown_checks)
-    with transaction(True) as c:
-        current = task(c, t["id"])
-        if current["stage"] != "Working" or last_start(c, t["id"]) != run_id:
-            return
-        if current["rev"] != t["rev"]:
-            apply(
-                c,
-                current,
-                "failed",
-                text="Direction changed during testing. Review the edits before retrying.",
-            )
-            return
-        if result["passed"] and t["edit"]:
-            git_project.pin(DB.parent, t, run_id, result)
-        decision = apply(
-            c,
-            t,
-            "checkout",
-            oid=result["commit"],
-            verification={
-                "passed": result["passed"],
-                "changed": bool(result["diff"]),
-                "summary": result["summary"],
-                "before": result["before"],
-                "tests": result["tests"],
-            },
-        )
-        result["summary"] = decision["summary"]
-        if decision["effect"] == "retry":
-            return True
-        c.execute(
-            "INSERT INTO git_reviews(run,result) VALUES(?,?)", (run_id, dump(result))
-        )
-        if result["passed"]:
-            suggest(c, t, lesson, run_id, result["tests"])
 
 
 def check_files(t, files):
@@ -1453,10 +1411,24 @@ class Run:
                 "turn": self.turn,
                 "snapshots": tool_inputs(c, t, self.files),
                 "events": recent_tools(c, self.tid),
+                "originals": PROJECTS.get(t["project"], {}) if not t["base"] else {},
+                "notify": t["project"] in matrix_projects(),
             }
 
+    def verify(self, frame):
+        # The worker has committed the report and released SQLite. Run only
+        # this task's registered checks, outside the writer queue.
+        t = frame["task"]
+        if not t["base"] or t != {**self.task, "rev": self.task["rev"] + 1}:
+            raise ValueError("Unexpected verification snapshot.")
+        return {
+            "repo": str(git_project.task_repository(DB.parent, t).absolute()),
+            "result": git_project.verify(DB.parent, t, self.files, markdown_checks),
+            "notify": t["project"] in matrix_projects(),
+        }
+
     def commit(self, frame):
-        # Scope, review and Git effects need host resources. Save a Codex
+        # Scope requests and history need host resources. Save a Codex
         # checkpoint with the matching action or discard both on redirection.
         with transaction(True) as c:
             t = task(c, self.tid)
@@ -1474,34 +1446,15 @@ class Run:
                     (self.thread, self.turn, self.tid),
                 )
             d = record(c, t, "worker", frame["decision"], frame["inspected"])
-            t, lesson = d["task"], d["step"]["lesson"]
             if d["effect"] == "history":
-                apply(c, t, "observed", text=commit_summary(t))
-            if d["effect"] != "check":
-                return "applied"
-            if not t["base"]:
-                if t["project"] == "Relay":
-                    apply(
-                        c,
-                        t,
-                        "passed",
-                        text="Read-only review of saved excerpts. No edits or tests ran.",
-                    )
-                else:
-                    ok, report = check(t["project"], self.files, t["edit"])
-                    apply(c, t, "passed" if ok else "failed", text=report)
-                    if ok:
-                        suggest(c, t, lesson)
-                return "applied"
-        if verify_checkout(t, self.run, self.files, lesson):
-            return "repair"
-        return "applied"
+                apply(c, d["task"], "observed", text=commit_summary(d["task"]))
+            return "applied"
 
 
 def work(tid, run_id):
     host = Run(tid, run_id)
     try:
-        with worker_pipe.connect(require_worker(), DB) as exchange:
+        with worker_pipe.connect(require_worker(), DB, git_project.GIT_ENV) as exchange:
             frame = exchange({"task": tid, "run": run_id})
             while frame["op"] == "prepare":
                 prompt = exchange(host.prepare(frame))
@@ -1515,10 +1468,20 @@ def work(tid, run_id):
                 # project checks stay parallel, each on its own worker pipe.
                 with WORKER_LOCK:
                     frame = exchange(answer)
+                if frame["op"] == "verify":
+                    # Preparing a large Git diff can take longer than a board
+                    # transaction. Keep Stop and Guide available until publication.
+                    ready = exchange(host.verify(frame), timeout=30)
+                    if ready != {"op": "finalize"}:
+                        raise ValueError("Unexpected review preparation response.")
+                    with WORKER_LOCK:
+                        frame = exchange({"state": "ready"})
                 if frame["op"] == "commit":
                     frame = exchange({"state": host.commit(frame)})
             if frame["op"] != "done":
                 raise ValueError("Unexpected worker response.")
+        if frame.get("notify"):
+            ALERTS.set()
         # Process exit alone cannot confirm a completed task. A mismatched
         # worker must never leave this run waiting for a restart to recover.
         with transaction() as c:

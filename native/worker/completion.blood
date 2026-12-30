@@ -1,0 +1,160 @@
+namespace relay
+
+// Only the trusted host can answer a verification request. Preserve the
+// complete patch set and nested test samples for approval and export.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckedTree {
+    repo: str
+    result: std.Map<str,std.json.Value>
+    notify: bool
+}
+
+@derive(std.Json)
+priv struct ReviewFields {
+    base: str
+    commit: str
+    passed: bool
+    diff: str
+    summary: str
+    before: Vec<VerificationCheck>
+    tests: Vec<VerificationCheck>
+}
+
+priv fn record_step(mut db: bsqlite.Database, job: Task, d: Decision, notify: bool)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !d.error.is_empty() || d.kind.is_empty() || d.task.id != job.id || d.task.rev != job.rev + 1 {
+        fail bsqlite.Error.Mismatch
+    }
+    let id = job.id.to_i64()
+    if d.uncertainTurn {
+        let _ = db.exec_params("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", [.Int(id)])?
+        if d.task.stage != "Working" {
+            let _ = db.exec_params("DELETE FROM codex_sessions WHERE task=? AND turns=0", [.Int(id)])?
+        }
+    }
+    let n = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(d.task)),.Int(id)])?
+    if n != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,d.kind,d.text)?
+    let event = db.last_insert_rowid()
+    for extra in d.following { append_observation(mut db,id,extra.kind,extra.text)? }
+    save_alert(mut db,job,d.alert,event,notify)?
+}
+
+priv fn finished(queued: bool) -> TurnResult {
+    TurnResult { state: if queued { "notify" } else { "finished" } }
+}
+
+// The report and its confirmed session cutoff become visible together.
+// A detached checkout starts only after this transaction has closed.
+priv fn save_report(path: str, run: i64, job: Task, head: Checkpoint, files: str,
+    report: Decision, originals: std.Map<str,str>, notify: bool)
+    -> TurnResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if report.kind != "report" || !report.alert.is_empty() || report.task.stage != "Working" {
+        fail bsqlite.Error.Mismatch
+    }
+    let db = begin_write(path,job.id)?
+    defer bsqlite.Database.close(move db)
+    if !still_current(mut db,job,run,head)? { return TurnResult { state: "stale" } }
+    if !files_match(mut db,job.id.to_i64(),files)? { fail bsqlite.Error.Mismatch }
+    save_checkpoint(mut db,job.id.to_i64(),head)?
+    let _ = record_step(mut db,job,report,false)?
+    if !job.base.is_empty() {
+        let _ = db.exec("COMMIT")?
+        return TurnResult { state: "verify" }
+    }
+    let snapshot = std.json.decode<std.Map<str,str>>(files) catch { _ => fail bsqlite.Error.Mismatch }
+    let outcome = demo_result(report.task,snapshot,originals)
+    let queued = record_step(mut db,report.task,outcome,notify)?
+    if job.project != "Relay" && outcome.kind == "checks" {
+        propose_lesson(mut db,report.task,report.step.lesson,0,[])?
+    }
+    let _ = db.exec("COMMIT")?
+    finished(queued)
+}
+
+priv fn saved_head(head: Checkpoint) -> Checkpoint {
+    if head.mode.is_empty() { return Checkpoint {} }
+    Checkpoint { model: head.model.clone(), mode: "saved", turns: head.turns+1,
+        thread: head.newThread.clone(), turn: head.newTurn.clone() }
+}
+
+priv fn review_facts(job: Task, raw: str) -> Verification fails { bsqlite.Error } {
+    let data = std.json.decode<ReviewFields>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+    if data.base != job.base || data.base.is_empty() || !data.commit.is_empty() || data.tests.is_empty() {
+        fail bsqlite.Error.Mismatch
+    }
+    let changed = !data.diff.is_empty()
+    let passed = job.edit == changed
+    for check in data.tests {
+        if !check.pass || check.skipped { passed = false }
+    }
+    if passed != data.passed { fail bsqlite.Error.Mismatch }
+    Verification { passed, changed, summary: data.summary, before: data.before, tests: data.tests }
+}
+
+priv fn finish_review(path: str, run: i64, job: Task, head: Checkpoint, files: str,
+    lesson: str, move checked: CheckedTree)
+    -> TurnResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let raw = std.json.encode(checked.result)
+    let facts = review_facts(job,raw)?
+    let commit = ""
+    if job.edit && facts.passed {
+        // Validate the patch and prepare an unreferenced object outside SQLite.
+        // The task ref is created only after all database writes have succeeded.
+        let request = "{\"task\":${std.json.encode(job)},\"run\":$run,\"result\":$raw,\"expected\":\"\"}"
+        commit = review.prepare_review(checked.repo,request)
+        if commit.len() != 40 { fail bsqlite.Error.Mismatch }
+    }
+    // Git preparation has its own deadline outside the host writer queue.
+    // Acquire a fresh exchange before taking the SQLite write lock.
+    send_frame(r#"{"op":"finalize"}"#)?
+    let ready = std.json.decode<Receipt>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    if ready.state != "ready" { fail bsqlite.Error.Mismatch }
+    let id = job.id.to_i64()
+    let db = begin_write(path,job.id)?
+    defer bsqlite.Database.close(move db)
+    // Prevent a stopped worker from publishing an edit. A replacement
+    // run keeps its own state, but new guidance pauses this same run.
+    let .Some(current) = active_task(mut db,id,run)? else { return finished(false) }
+    if current.rev != job.rev {
+        let stopped = act(Input { op: "failed", task: current.clone(), rev: current.rev,
+            text: "Direction changed during testing. Review the edits before retrying." })
+        let queued = record_step(mut db,current,stopped,checked.notify)?
+        let _ = db.exec("COMMIT")?
+        return finished(queued)
+    }
+    if !matches_turn(mut db,current,job,head)? || !files_match(mut db,id,files)? {
+        fail bsqlite.Error.Mismatch
+    }
+    let d = act(Input { op: "checkout", task: job.clone(), rev: job.rev,
+        verification: facts.clone(), oid: commit.clone() })
+    let queued = record_step(mut db,job,d,checked.notify)?
+    if d.effect == "retry" {
+        if queued || !commit.is_empty() || facts.passed { fail bsqlite.Error.Mismatch }
+        let _ = db.exec("COMMIT")?
+        return TurnResult { state: "repair" }
+    }
+    checked.result.insert("summary",.Str { value: d.summary.clone() })
+    checked.result.insert("commit",.Str { value: commit.clone() })
+    let inserted = db.exec_params("INSERT INTO git_reviews(run,result) VALUES(?,?)",
+        [.Int(run),bsqlite.OwnedVal.text(std.json.encode(checked.result))])?
+    if inserted != 1 { fail bsqlite.Error.Mismatch }
+    if facts.passed { propose_lesson(mut db,job,lesson,run,facts.tests)? }
+    if !commit.is_empty() && !review.publish_review(checked.repo,job.id,run,commit) {
+        fail bsqlite.Error.Mismatch
+    }
+    let _ = db.exec("COMMIT")?
+    finished(queued)
+}
+
+fn complete(path: str, run: i64, job: Task, head: Checkpoint, files: str,
+    report: Decision, originals: std.Map<str,str>, notify: bool)
+    -> TurnResult needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let first = save_report(path,run,job,head,files,report,originals,notify)?
+    if first.state != "verify" { return first }
+    send_frame("{\"op\":\"verify\",\"task\":${std.json.encode(report.task)}}")?
+    let checked = std.json.decode<CheckedTree>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    finish_review(path,run,report.task,saved_head(head),files,report.step.lesson,move checked)?
+}

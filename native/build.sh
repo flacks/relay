@@ -28,10 +28,14 @@ if [[ -n "$web" ]]; then
     mkdir "$stage/pkg/web"
     cp "$here"/web/*.blood "$stage/pkg/web/"
 fi
-if [[ -n "$review" ]]; then
+if [[ -n "$worker" || -n "$review" ]]; then
     cp -R "$src/pkg/toml" "$stage/pkg/"
     mkdir "$stage/pkg/review"
     cp "$here"/git/*.blood "$stage/pkg/review/"
+fi
+if [[ -n "$review" ]]; then
+    mkdir "$stage/pkg/review_cli"
+    cp "$here"/git/cli/*.blood "$stage/pkg/review_cli/"
 fi
 chmod -R u+w "$stage"
 members='"std", "pkg/verify", "pkg/bsqlite", "pkg/peek"'
@@ -39,7 +43,8 @@ if [[ -n "$worker" ]]; then members+=', "pkg/relay"'; fi
 if [[ -n "$web" ]]; then
     members+=', "pkg/html", "pkg/schedule", "pkg/tls", "pkg/tls/io", "pkg/http", "pkg/web"'
 fi
-if [[ -n "$review" ]]; then members+=', "pkg/toml", "pkg/review"'; fi
+if [[ -n "$worker" || -n "$review" ]]; then members+=', "pkg/toml", "pkg/review"'; fi
+if [[ -n "$review" ]]; then members+=', "pkg/review_cli"'; fi
 echo "Workspace { members: [$members] }" > "$stage/workspace.blood"
 (
     cd "$stage"
@@ -48,6 +53,10 @@ echo "Workspace { members: [$members] }" > "$stage/workspace.blood"
     blood --db db check peek
     blood --db db test peek
     blood --db db build peek.main --release -o relay-peek
+    if [[ -n "$worker" || -n "$review" ]]; then
+        blood --db db check review
+        blood --db db test review
+    fi
     if [[ -n "$worker" ]]; then
         blood --db db check relay
         blood --db db test relay
@@ -59,9 +68,8 @@ echo "Workspace { members: [$members] }" > "$stage/workspace.blood"
         blood --db db build web.main --release -o relay-web
     fi
     if [[ -n "$review" ]]; then
-        blood --db db check review
-        blood --db db test review
-        blood --db db build review.main --release -o relay-git
+        blood --db db check review_cli
+        blood --db db build review_cli.main --release -o relay-git
     fi
 )
 install -Dm755 "$stage/relay-peek" "$out"

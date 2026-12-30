@@ -28,7 +28,9 @@ priv fn run_git(repo: str, args: Vec<str>, message: str) -> str
     let cmd = std.sys.command("git")
     cmd.args = ["--no-pager","--no-replace-objects","--no-lazy-fetch","-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "-C", repo.clone()]
     for arg in args { cmd.args.push(arg.clone()) }
-    cmd.timeout_ns = 10_000_000_000
+    // Publishing runs in the board's final write transaction. Keep it well
+    // inside the worker pipe deadline even when a Git lock is unavailable.
+    cmd.timeout_ns = if !args.is_empty() && args[0] == "update-ref" { 2_000_000_000 } else { 10_000_000_000 }
     let pipes = std.sys.SpawnOptions.piped()
     if message.is_empty() { pipes.stdin = .Null }
     pipes.stderr = .Null

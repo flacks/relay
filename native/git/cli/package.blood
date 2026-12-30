@@ -1,0 +1,6 @@
+Package {
+    name: "review_cli"
+    src: "."
+    entry: "review_cli.main"
+    deps: [Dep { name: "review", caps: [.Fs, .Stdio, .Process] }]
+}

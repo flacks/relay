@@ -1059,19 +1059,19 @@ const assert = require("node:assert/strict");
         });
       }
       await button("Browse").click();
-      await p.locator("#query").fill("git_project.pin");
+      await p.locator("#query").fill("review.publish_review");
       await p.locator(".result").first().click();
       await p.locator("#source .target mark").waitFor();
       assert.equal(
         await p.locator("#source .target mark").textContent(),
-        "git_project.pin",
+        "review.publish_review",
       );
       assert.equal(seen.filter(([, u]) => u.endsWith("/api/source")).length, 1);
       assert.ok(
         seen.every(
           ([method, url]) =>
             method === "GET" &&
-            !url.includes("git_project.pin") &&
+            !url.includes("review.publish_review") &&
             new URL(url).origin === new URL(p.url()).origin,
         ),
       );
@@ -1127,14 +1127,14 @@ const assert = require("node:assert/strict");
           .slice(ref.first - 1, ref.last)
           .join("\n");
         return (
-          source.includes("git_project.pin(") &&
-          source.includes("last_start(c, t[") &&
-          source.includes('!= "Working"')
+          source.includes("begin_write(path,job.id)") &&
+          source.includes("active_task(mut db,id,run)") &&
+          source.includes("current.rev != job.rev")
         );
       });
       assert.ok(
         checked,
-        "Retrieved the commit guard, not just the Stop button",
+        "Retrieved the run and revision checks under the write lock",
       );
       const firstPoint = p.locator("#ask-result section p").first();
       await firstPoint.waitFor();

@@ -203,7 +203,7 @@ class Relay(unittest.TestCase):
             self.run_worker()
         (proc,) = processes
         self.assertIsNotNone(proc.poll())
-        self.assertEqual(answers, ["prepare", "commit"])
+        self.assertEqual(answers, ["prepare", "done"])
         self.assertEqual(provider.call_count, 2)
         self.assertEqual(models, [call.args[1] for call in provider.call_args_list])
         self.assertNotIn("480px", models[0]["messages"][0]["content"])
@@ -212,7 +212,7 @@ class Relay(unittest.TestCase):
             call.args[0] if call.args else call.kwargs.get("op")
             for call in engine.call_args_list
         }
-        self.assertFalse(ops & {"request", "worker", "observed"})
+        self.assertFalse(ops & {"request", "worker", "observed", "checkout", "passed"})
         v = self.view()
         t = v["task"]
         self.assertEqual((t["stage"], t["rev"], t["turn"]), ("Review", 5, 2))

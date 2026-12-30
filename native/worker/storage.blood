@@ -59,17 +59,28 @@ fn stored_task(data: str) -> Task fails { bsqlite.Error } {
     current
 }
 
-priv fn still_current(mut db: bsqlite.Database, job: Task, run: i64, head: Checkpoint) -> bool
+fn active_task(mut db: bsqlite.Database, id: i64, run: i64) -> Option<Task>
     needs { std.sys.Fs } fails { bsqlite.Error } {
-    let id = job.id.to_i64()
-    let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(id)])?
-    if rows.len() != 1 { return false }
+    let rows = db.query_params(r#"SELECT data,(SELECT max(seq) FROM events
+        WHERE task=?1 AND kind='started') FROM tasks WHERE id=?1"#,[.Int(id)])?
+    if rows.len() != 1 || rows.rows[0].vals[1].as_i64() != .Some(run) { return .None }
     let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
     let current = stored_task(data)?
-    if current.stage != "Working" || std.json.encode(current) != std.json.encode(job) { return false }
-    let starts = db.query_params("SELECT seq FROM events WHERE task=? AND kind='started' ORDER BY seq DESC LIMIT 1", [.Int(id)])?
-    if starts.len() != 1 || starts.rows[0].vals[0].as_i64() != .Some(run) { return false }
+    if current.id.to_i64() != id { fail bsqlite.Error.Mismatch }
+    if current.stage != "Working" { return .None }
+    .Some(current)
+}
 
+fn still_current(mut db: bsqlite.Database, job: Task, run: i64, head: Checkpoint) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(current) = active_task(mut db,job.id.to_i64(),run)? else { return false }
+    matches_turn(mut db,current,job,head)?
+}
+
+fn matches_turn(mut db: bsqlite.Database, current: Task, job: Task, head: Checkpoint) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if std.json.encode(current) != std.json.encode(job) { return false }
+    let id = job.id.to_i64()
     let heads = db.query_params("SELECT model,mode,turns,coalesce(thread,''),coalesce(turn,'') FROM codex_sessions WHERE task=?", [.Int(id)])?
     if head.mode.is_empty() { return heads.len() == 0 }
     if heads.len() != 1 { return false }
@@ -141,7 +152,7 @@ priv fn plan_files(snapshots: Vec<Snapshot>, changes: Vec<Snapshot>) -> FileUpda
     FileUpdate { before, after: std.json.encode(files) }
 }
 
-priv fn files_match(mut db: bsqlite.Database, id: i64, expected: str) -> bool
+fn files_match(mut db: bsqlite.Database, id: i64, expected: str) -> bool
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT files FROM tasks WHERE id=?", [.Int(id)])?
     if rows.len() != 1 { return false }
@@ -151,6 +162,16 @@ priv fn files_match(mut db: bsqlite.Database, id: i64, expected: str) -> bool
     // so a stale or ambiguous snapshot cannot silently overwrite newer data.
     let stored = std.json.decode<std.json.Value>(raw) catch { _ => fail bsqlite.Error.Mismatch }
     std.json.encode(stored) == expected
+}
+
+fn save_checkpoint(mut db: bsqlite.Database, id: i64, checkpoint: Checkpoint)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !checkpoint.mode.is_empty() {
+        if checkpoint.newThread.is_empty() || checkpoint.newTurn.is_empty() { fail bsqlite.Error.Mismatch }
+        let saved = db.exec_params("UPDATE codex_sessions SET mode='saved',thread=?,turn=?,turns=turns+1 WHERE task=?",
+            [bsqlite.OwnedVal.text(checkpoint.newThread), bsqlite.OwnedVal.text(checkpoint.newTurn), .Int(id)])?
+        if saved != 1 { fail bsqlite.Error.Mismatch }
+    }
 }
 
 fn save_observation(path: str, input: Input, run: i64, checkpoint: Checkpoint, mut decision: Decision) -> bool
@@ -163,9 +184,6 @@ fn save_observation(path: str, input: Input, run: i64, checkpoint: Checkpoint, m
     let db = begin_write(path, job.id)?
     defer bsqlite.Database.close(move db)
     if !still_current(mut db, job, run, checkpoint)? { return false }
-    if !checkpoint.mode.is_empty() && (checkpoint.newThread.is_empty() || checkpoint.newTurn.is_empty()) {
-        fail bsqlite.Error.Mismatch
-    }
     if decision.effect == "recall" {
         decision.following[0].text = recall_evidence(mut db,job,decision.step.path)?
     }
@@ -180,11 +198,7 @@ fn save_observation(path: str, input: Input, run: i64, checkpoint: Checkpoint, m
         .None => db.exec_params("UPDATE tasks SET data=? WHERE id=?", [data, .Int(id)])?
     }
     if n != 1 { fail bsqlite.Error.Mismatch }
-    if !checkpoint.mode.is_empty() {
-        let saved = db.exec_params("UPDATE codex_sessions SET mode='saved',thread=?,turn=?,turns=turns+1 WHERE task=?",
-            [bsqlite.OwnedVal.text(checkpoint.newThread), bsqlite.OwnedVal.text(checkpoint.newTurn), .Int(id)])?
-        if saved != 1 { fail bsqlite.Error.Mismatch }
-    }
+    save_checkpoint(mut db,id,checkpoint)?
     append_observation(mut db, id, decision.kind, decision.text)?
     append_observation(mut db, id, "evidence", decision.following[0].text)?
     let _ = db.exec("COMMIT")?

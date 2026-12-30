@@ -1,0 +1,93 @@
+namespace relay
+
+// Edited and dismissed keys stay reserved. Only the current wording of a
+// pending proposal can collect evidence from another review or correction.
+fn suggestion(mut db: bsqlite.Database, task: Task, text: str, key: str, reuse: bool)
+    -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query_params(r#"SELECT k.id,k.current,l.state FROM lesson_keys k
+        JOIN lessons l ON l.id=k.lesson WHERE k.project=? AND k.key=?"#,
+        [bsqlite.OwnedVal.text(task.project), bsqlite.OwnedVal.text(key)])?
+    if found.len() > 0 {
+        let row = found.rows[0].vals
+        if !reuse || row[1].as_i64() != .Some(1) || row[2].as_str() != .Some("Suggested") { return .None }
+        return row[0].as_i64()
+    }
+    let saved = db.exec_params("INSERT INTO lessons(task,project,state,text) VALUES(?,?,'Suggested',?)",
+        [.Int(task.id.to_i64()), bsqlite.OwnedVal.text(task.project), bsqlite.OwnedVal.text(text)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    let lesson = db.last_insert_rowid()
+    let keyed = db.exec_params("INSERT INTO lesson_keys(project,key,lesson) VALUES(?,?,?)",
+        [bsqlite.OwnedVal.text(task.project), bsqlite.OwnedVal.text(key), .Int(lesson)])?
+    if keyed != 1 { fail bsqlite.Error.Mismatch }
+    .Some(db.last_insert_rowid())
+}
+
+// Called in the completion transaction. A reviewed run links the exact event
+// and test counts now, but only later approval can mark that evidence accepted.
+fn propose_lesson(mut db: bsqlite.Database, task: Task, text: str, run: i64, tests: Vec<VerificationCheck>)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if run < 0 { fail bsqlite.Error.Mismatch }
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) && !(c >= 28 && c <= 31) { break }
+    } else { return }
+    let .Some(rule) = suggestion(mut db,task,text,rule_key(text),run > 0)? else { return }
+    let id = task.id.to_i64()
+    append_observation(mut db,id,"suggestion",text)?
+    if run == 0 { return }
+    let seq = db.last_insert_rowid()
+    let passed: i64 = 0
+    for check in tests { if check.pass { passed += 1 } }
+    let saved = db.exec_params(r#"INSERT OR REPLACE INTO lesson_sources
+        (task,run,rule,suggestion,checks,passed,accepted) VALUES(?,?,?,?,?,?,NULL)"#,
+        [.Int(id), .Int(run), .Int(rule), .Int(seq), .Int(tests.len().to_i64()), .Int(passed)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+}
+
+test "suggestions share checked wording without enabling it or inheriting approval" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE lessons(id INTEGER PRIMARY KEY,task INTEGER,project TEXT,state TEXT,text TEXT)")?
+        let _ = db.exec(r#"CREATE TABLE lesson_keys(id INTEGER PRIMARY KEY,project TEXT,key TEXT,
+            lesson INTEGER,current INTEGER DEFAULT 1,UNIQUE(project,key))"#)?
+        let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT,text TEXT)")?
+        let _ = db.exec(r#"CREATE TABLE lesson_sources(task INTEGER PRIMARY KEY,run INTEGER,rule INTEGER,
+            suggestion INTEGER,checks INTEGER,passed INTEGER,accepted INTEGER)"#)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let first = Task { id: 1, project: "A" }
+        let next = Task { id: 2, project: "A" }
+        let text = "Use a fixed clock."
+        let variant = "use  a fixed clock"
+        propose_lesson(mut db,first,"\u{a0}\u{1c}\n",0,[])?
+        propose_lesson(mut db,first,text,0,[])?
+        propose_lesson(mut db,next,variant,0,[])?
+        assert db.query("SELECT seq FROM events")?.len() == 1
+        assert db.query("SELECT task FROM lesson_sources")?.len() == 0
+
+        propose_lesson(mut db,next,text,10,[])?
+        assert db.exec_params("UPDATE lesson_sources SET accepted=? WHERE task=2 AND run=10",[.Int(90)])? == 1
+        propose_lesson(mut db,next,variant,11,[VerificationCheck { name: "A", pass: true },
+            VerificationCheck { name: "B", pass: false }])?
+        assert db.query("SELECT id FROM lessons")?.len() == 1
+        let linked = db.query(r#"SELECT l.text,e.text FROM lesson_sources s
+            JOIN events e ON e.seq=s.suggestion AND e.task=s.task
+            JOIN lesson_keys k ON k.id=s.rule JOIN lessons l ON l.id=k.lesson
+            WHERE s.task=2 AND s.run=11 AND s.checks=2 AND s.passed=1 AND s.accepted IS NULL
+            AND e.kind='suggestion' AND l.task=1 AND l.state='Suggested'"#)?
+        assert linked.len() == 1
+        assert linked.rows[0].vals[0].as_str() == .Some(text.clone())
+        assert linked.rows[0].vals[1].as_str() == .Some(variant)
+
+        let _ = db.exec("UPDATE lesson_keys SET current=0")?
+        propose_lesson(mut db,next,text,12,[])?
+        let _ = db.exec("UPDATE lesson_keys SET current=1")?
+        let _ = db.exec("UPDATE lessons SET state='Dismissed'")?
+        propose_lesson(mut db,next,text,13,[])?
+        assert db.query("SELECT seq FROM events")?.len() == 3
+        propose_lesson(mut db,Task { id: 3, project: "B" },text,0,[])?
+        assert db.query("SELECT id FROM lessons")?.len() == 2
+        let _ = db.exec("ROLLBACK")?
+        assert db.query("SELECT task FROM lesson_sources")?.len() == 0
+        assert db.query("SELECT id FROM lessons")?.len() == 0
+    }
+}

@@ -194,3 +194,150 @@ fn related_reasons(batch:RuleBatch) -> Vec<str> {
     }
     out
 }
+
+// Routing is pure. The host supplies only enabled routes and the operator's
+// current Codex offers. No prompt, endpoint, account or credential is needed.
+@derive(std.Json)
+struct ProviderChoice {
+    worker: str = "openai"
+    model: str = "gpt-6.3-astra"
+    effort: str = "medium"
+    speed: str = "standard"
+}
+
+@derive(std.Json)
+struct ProviderModel {
+    worker: str
+    model: str
+    label: str = ""
+    live: bool
+    efforts: Vec<str> = []
+    speeds: Vec<str> = ["standard"]
+}
+
+@derive(std.Json)
+struct ProviderCatalog {
+    default: ProviderChoice = ProviderChoice {}
+    models: Vec<ProviderModel> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProviderQuery {
+    op: str
+    openai: bool = false
+    strata: bool = false
+    subq: bool = false
+    models: Vec<ProviderModel> = []
+    worker: str = ""
+    model: str = ""
+    effort: Option<str> = .None
+    speed: str = "standard"
+    expectedLive: std.json.Value = .Bool { value:false }
+}
+
+priv fn provider_catalog(q: ProviderQuery) -> ProviderCatalog {
+    let catalog = ProviderCatalog {}
+    let efforts:Vec<str> = ["low","medium","high","xhigh","max","ultra"]
+    for name in ["gpt-6.3-astra","gpt-6.2-astra"] {
+        let newer = name == "gpt-6.3-astra"
+        let label = if newer { "GPT-6.3 Astra" } else { "GPT-6.2 Astra" }
+        let row = ProviderModel { worker:"openai",model:name.clone(),label,live:q.openai }
+        if q.openai {
+            // A configured but unavailable socket is never a simulation.
+            // The live account may advertise a different tier on either model.
+            for offer in q.models {
+                if offer.worker!="openai" || !offer.live || offer.model!=name { continue }
+                if !offer.speeds.contains("standard") { continue }
+                for effort in efforts {
+                    if offer.efforts.contains(effort) { row.efforts.push(effort.clone()) }
+                }
+                for speed in ["fast","ultrafast"] {
+                    if offer.speeds.contains(speed) { row.speeds.push(speed.clone()) }
+                }
+                break
+            }
+            if row.efforts.is_empty() { continue }
+        } else {
+            row.efforts = efforts.clone()
+            row.speeds.push("fast")
+            if !newer { row.speeds.push("ultrafast") }
+        }
+        catalog.models.push(row)
+    }
+    let strata = "qwen4-35b-a3b"
+    catalog.models.push(ProviderModel { worker:"strata",model:strata.clone(),label:"Strata · $strata",live:q.strata })
+    catalog.models.push(ProviderModel { worker:"subq",model:"subq-savant-1.5",label:"SubQ Savant 1.5",live:q.subq })
+    catalog
+}
+
+@derive(std.Json)
+priv struct ProviderDecision { selected: ProviderChoice, transport: str }
+
+fn provider_policy(q: ProviderQuery) -> str {
+    if q.op == "catalog" { return std.json.encode(provider_catalog(q)) }
+    let invalid = r#"{"error":"Invalid provider model."}"#
+    let live = match q.worker {
+        "openai" => q.openai,
+        "strata" => q.strata,
+        "subq" => q.subq,
+        _ => return invalid
+    }
+    if q.op == "check" {
+        if q.expectedLive.as_bool() != .Some(live) {
+            return r#"{"error":"Provider changed. Refresh and check the destination."}"#
+        }
+        return "{}"
+    }
+    if q.op != "select" { return invalid }
+    let effort = q.effort ?? if q.worker == "openai" { "medium" } else { "" }
+    let unavailable = r#"{"error":"Model or mode unavailable. Refresh and choose another."}"#
+    for row in provider_catalog(q).models {
+        if row.worker != q.worker || row.model != q.model { continue }
+        let allowed = if row.efforts.is_empty() { effort.is_empty() } else { row.efforts.contains(effort) }
+        if !allowed || !row.speeds.contains(q.speed) { return unavailable }
+        let selected = ProviderChoice {worker:q.worker.clone(),model:q.model.clone(),effort:effort.clone(),speed:q.speed.clone()}
+        let transport = if !live { "simulate" } else if q.worker=="openai" { "codex" } else { "http" }
+        return std.json.encode(ProviderDecision { selected,transport })
+    }
+    if q.openai && q.worker == "openai" && (q.model=="gpt-6.3-astra" || q.model=="gpt-6.2-astra") {
+        return unavailable
+    }
+    invalid
+}
+
+test "offline picker and model defaults do not grant a live route" {
+    let rows = provider_catalog(ProviderQuery {op:"catalog"}).models
+    assert rows.len() == 4 && rows[0].model=="gpt-6.3-astra" && rows[1].model=="gpt-6.2-astra"
+    assert !rows[0].speeds.contains("ultrafast") && rows[1].speeds.contains("ultrafast")
+    for row in rows {
+        let request = ProviderQuery {op:"select",worker:row.worker.clone(),model:row.model.clone()}
+        let answer = std.json.decode<ProviderDecision>(provider_policy(request))?
+        assert !row.live && answer.transport == "simulate"
+        assert answer.selected.speed == "standard"
+        assert answer.selected.effort == (if row.worker=="openai" {"medium"} else {""})
+        if row.worker != "openai" {
+            assert provider_policy(ProviderQuery {speed:"fast",..request.clone()}).contains("unavailable")
+            assert provider_policy(ProviderQuery {effort:.Some("medium"),..request.clone()}).contains("unavailable")
+        }
+    }
+}
+
+test "live selection requires this account's exact model, reasoning effort and tier" {
+    let q = ProviderQuery {op:"select",openai:true,worker:"openai",model:"gpt-6.3-astra"}
+    assert provider_policy(q).contains("unavailable")
+    let row = ProviderModel {worker:"openai",model:q.model.clone(),live:true,efforts:["ultra"],speeds:["standard","fast"]}
+    q.models.push(row)
+    assert provider_policy(q).contains("unavailable")
+    q.effort = .Some("ultra")
+    q.speed = "fast"
+    assert std.json.decode<ProviderDecision>(provider_policy(q))?.transport == "codex"
+    q.speed = "ultrafast"
+    assert provider_policy(q).contains("unavailable")
+    q.models[0].speeds.push("ultrafast")
+    assert std.json.decode<ProviderDecision>(provider_policy(q))?.selected.speed == "ultrafast"
+    q.models[0].live = false
+    assert provider_policy(q).contains("unavailable")
+    q.worker = "subq"
+    assert provider_policy(q).contains("Invalid provider model")
+}

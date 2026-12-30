@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 
 
@@ -44,7 +45,7 @@ class TaskDetail(unittest.TestCase):
                 [(7, 2, 15), (6, 0, 0), (5, 1, None)],
             )
             for i in range(61):
-                host.event(db, 1, "note", f"entry {i}")
+                board.event(db, 1, "note", f"entry {i}")
             data, files = db.execute(
                 "SELECT data,files FROM tasks WHERE id=1"
             ).fetchone()
@@ -110,9 +111,9 @@ class TaskDetail(unittest.TestCase):
             # incorrectly mix the new event into the original page or prompt.
             with closing(sqlite3.connect(host.DB, timeout=0)) as writer:
                 writer.execute("BEGIN EXCLUSIVE")
-                host.event(writer, 1, "note", concurrent)
+                board.event(writer, 1, "note", concurrent)
                 writer.commit()
-            return {}, [decision]
+            return [decision]
 
         with patch.object(host, "memory_search", side_effect=resolve) as search:
             plain = host.read("/api/task/1")
@@ -132,10 +133,10 @@ class TaskDetail(unittest.TestCase):
     def test_search_is_scoped_and_uses_character_offsets(self):
         with host.transaction(True) as db:
             for i in range(22):
-                host.event(db, 1, "note", f"Δ❄ Clock {i}")
+                board.event(db, 1, "note", f"Δ❄ Clock {i}")
             for kind in ("skill", "reference", "recall", "suggestion"):
-                host.event(db, 1, kind, "clock private")
-            host.event(db, 2, "note", "clock elsewhere")
+                board.event(db, 1, kind, "clock private")
+            board.event(db, 2, "note", "clock elsewhere")
         found = host.matches(1, "  CLOCK ")
         self.assertEqual(
             [e["text"] for e in found], [f"Δ❄ Clock {i}" for i in range(21, 1, -1)]
@@ -147,8 +148,8 @@ class TaskDetail(unittest.TestCase):
 
     def test_worker_keeps_history_local_until_model_request(self):
         with host.transaction(True) as db:
-            host.event(db, 1, "note", "preserve this decision")
-            host.apply(db, host.task(db, 1), "start", confirm=True)
+            board.event(db, 1, "note", "preserve this decision")
+            board.apply(db, host.task(db, 1), "start", confirm=True)
             run = host.last_start(db, 1)
             data, files = db.execute(
                 "SELECT data,files FROM tasks WHERE id=1"

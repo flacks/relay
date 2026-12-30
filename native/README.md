@@ -79,6 +79,9 @@ saves the confirmed Codex turn. Only an explicit start contacts the
 provider. A new card can pin a project plan by revision. A concurrent
 plan edit cancels the entire creation.
 `plan` handles changes to the brief and open milestone.
+`plan-view` loads registered plans together from a single read snapshot.
+Milestone summaries count all attached tasks and read only the Git receipts
+needed for the visible reviews.
 
 `seed` adds the demo cards as one batch only on an empty board. For
 `import`, the host sends one JSON header line followed by the original
@@ -127,6 +130,15 @@ revision and evidence count under a SQLite write reservation. It keeps
 the reservation through the reviewed Git edit and releases it when the
 host replies or disconnects. The database receives no draft or diff.
 
+## Provider selection
+
+`relay engine providers` builds the picker, checks the selected model,
+reasoning effort and speed, and chooses the transport. The host supplies
+only connection availability and the account's advertised modes. It caches
+these decisions separately from prompts, credentials and endpoints.
+The worker still requires explicit confirmation before starting a live run.
+An unavailable configured Codex login cannot silently select a simulation.
+
 ## Worker transactions
 
 The host sends private requests to `relay-worker PATH` over standard input.
@@ -136,8 +148,10 @@ Only the host can confirm a launch or recover interrupted work.
    revision and the current session under the same lock. It saves the start
    event, session choice and Matrix eligibility together. A receipt links
    each task to its most recent start. The host starts a thread only after
-   commit. If the reply is lost or the thread fails to start, the host
-   pauses only the matching run for explicit resume.
+   commit. For a lost reply, thread failure or crashed worker, `interrupt`
+   checks the receipt or run before changing the task. Retrying cannot pause
+   a replacement run. The host keeps a read-only file descriptor for recovery
+   if a rebuild removes the worker binary during launch.
 2. The host starts one `relay-worker PATH drive` process for the run. Blood
    builds prompts, decides when to continue or stop and tracks file access.
    It plans each local tool before opening the database. For read, list,
@@ -145,6 +159,10 @@ Only the host can confirm a launch or recover interrupted work.
    checkpoint under a write lock. One transaction saves progress, the tool
    event, its evidence, any edits and the new checkpoint. Recall reads up to
    four short excerpts within the current history boundary.
+   For Git history and scope requests, Blood asks the host for a result
+   outside the writer lock. It checks the run, files and checkpoint again
+   before saving. A new direction discards both the result and the
+   unconfirmed turn. Scope requests can only name files inspected in this run.
    On Finish, the worker saves the report, testing event and confirmed
    checkpoint together. It releases the writer lock before asking the host
    to run project checks. A repair continues with fresh read permissions.
@@ -154,8 +172,8 @@ Only the host can confirm a launch or recover interrupted work.
    outbox only if both the original and current routes allow them. Restarting
    again leaves paused tasks alone.
 
-The worker asks for context, a model reply or a host transaction over a
-private pipe. Each JSON line is limited to 8,000,000 bytes. Exchanges have
+The worker requests context, inference and project checks over a private
+pipe. Each JSON line is limited to 8,000,000 bytes. Exchanges have
 an eight-second deadline except for Git preparation, which gets 30 seconds
 outside the writer queue. A separate exchange admits the final transaction.
 Inference and detached checks take place between exchanges. The host checks for new guidance before

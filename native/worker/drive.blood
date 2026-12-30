@@ -20,17 +20,8 @@ struct AnswerFrame {
     thread: str = ""
     turn: str = ""
     snapshots: Vec<Snapshot> = []
-    events: Vec<Event> = []
     notify: bool = false
     originals: std.Map<str,str> = std.Map.new<str,str>()
-}
-
-@derive(std.Json)
-struct HostCommit {
-    op: str = "commit"
-    state: str
-    decision: Decision
-    inspected: Vec<str>
 }
 
 @derive(std.Json)
@@ -65,9 +56,11 @@ priv fn allowed_head(job: Task, head: Checkpoint) -> bool {
     job.worker == "openai" && !head.model.is_empty() && head.model == job.model
 }
 
-priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants: Grants, files: str, move frame: AnswerFrame)
+priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants: Grants, files: str, move tools: Vec<Event>, move frame: AnswerFrame)
     -> TurnResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bsqlite.Error } {
-    if frame.state == "stale" { return TurnResult { state: "stale" } }
+    if frame.state == "stale" {
+        return settle(path,run,job,head,files,grants,TurnResult { state: "stale" },frame.notify)?
+    }
     if frame.state != "answer" || head.mode.is_empty() != frame.thread.is_empty() ||
         head.mode.is_empty() != frame.turn.is_empty() {
         fail bsqlite.Error.Mismatch
@@ -75,33 +68,15 @@ priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants:
     apply_grants(grants,job,mut frame.snapshots)
     let checkpoint = Checkpoint { newThread: frame.thread, newTurn: frame.turn, ..head.clone() }
     let input = Input { op: "worker", task: job.clone(), rev: job.rev, text: frame.text,
-        snapshots: frame.snapshots, events: frame.events }
+        snapshots: frame.snapshots, events: tools }
     let result = resolve_turn(path,WorkerTurn { request: input, run, checkpoint: checkpoint.clone() })?
     if result.state == "host" && result.decision.effect == "check" {
-        return complete(path,run,job,checkpoint,files,result.decision,frame.originals,frame.notify)?
+        result = complete(path,run,job,checkpoint,files,result.decision,frame.originals,frame.notify)?
+    }
+    if result.state == "stale" || result.state == "host" {
+        return settle(path,run,job,checkpoint,files,grants,move result,frame.notify)?
     }
     result
-}
-
-// No SQLite handle survives a pipe exchange. The host acknowledges any
-// external action, including guidance superseding an in-flight answer.
-priv fn advance(mut grants: Grants, move result: TurnResult) -> bool
-    needs { std.sys.Stdio } fails { bsqlite.Error } {
-    if result.state == "saved" {
-        remember(mut grants,result.decision)
-        return true
-    }
-    if !result.decision.error.is_empty() { fail bsqlite.Error.Mismatch }
-    let effect = result.decision.effect.clone()
-    let host = result.state == "host"
-    send_frame(std.json.encode(HostCommit { state: result.state, decision: result.decision,
-        inspected: grants.inspected.clone() }))?
-    let receipt = std.json.decode<Receipt>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
-    if receipt.state == "stop" { return false }
-    if receipt.state == "redirect" { return true }
-    if !host { fail bsqlite.Error.Mismatch }
-    if receipt.state != "applied" { fail bsqlite.Error.Mismatch }
-    effect == "retry" || effect == "history"
 }
 
 fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
@@ -111,7 +86,7 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
     let next: u64 = 0
     let rev: u64 = 0
     loop {
-        let .Preparing { frame: pending, history, packet } = prepare_frame(path,key)? else { break }
+        let .Preparing { frame: pending, history, packet, tools } = prepare_frame(path,key)? else { break }
         send_frame(pending)?
         let prep = std.json.decode<Preparation>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
         let (input,_) = task_packet(packet,move history,prep.fixed,move prep.memory)?
@@ -130,7 +105,7 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
             next = job.turn
             continue
         }
-        let result = resolve_answer(path,key.run,job,prep.head,grants,packet.files,move frame)?
+        let result = resolve_answer(path,key.run,job,prep.head,grants,packet.files,move tools,move frame)?
         if result.state == "notify" {
             send_frame(r#"{"op":"done","notify":true}"#)?
             return
@@ -138,7 +113,9 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
         if result.state == "finished" { break }
         if result.state == "repair" {
             reset_after_check(mut grants)
-        } else if !advance(mut grants,move result)? { break }
+        } else if result.state == "saved" {
+            remember(mut grants,result.decision)
+        } else if result.state != "continue" { fail bsqlite.Error.Mismatch }
         next = job.turn + 1
     }
     send_frame(r#"{"op":"done"}"#)?

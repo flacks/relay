@@ -68,6 +68,8 @@ priv fn dispatch(path: str, action: str, raw: str) -> str
     if action == "related" { return related_action(path,raw)? }
     if action == "action" { return board_action(path,raw)? }
     if action == "search" { return search_view(path,raw)? }
+    if action == "plan-view" { return plan_view(path,raw)? }
+    if action == "interrupt" { return interrupt_run(path,raw)? }
     if action == "launch" {
         let launch = std.json.decode<Launch>(raw) catch { _ => return "" }
         return std.json.encode(start_run(path,launch)?)
@@ -98,7 +100,7 @@ fn run_worker() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cl
     let action = if args.len() == 2 {
         match args[1] {
             "create" | "import" | "seed" | "scope" | "plan" | "launch" | "recover" | "action" | "search" |
-            "context-view" | "context-edit" | "memory" | "lesson" | "learning" | "related" => args[1].clone(),
+            "plan-view" | "interrupt" | "context-view" | "context-edit" | "memory" | "lesson" | "learning" | "related" => args[1].clone(),
             _ => return 2
         }
     } else { "turn" }

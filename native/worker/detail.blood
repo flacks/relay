@@ -109,7 +109,7 @@ priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRow
 enum BoardRead {
     Public(str)
     Inspecting(Inspection)
-    Preparing { frame: str, history: TaskHistory, packet: PacketRows }
+    Preparing { frame: str, history: TaskHistory, packet: PacketRows, tools: Vec<Event> }
     Stopped
 }
 
@@ -141,7 +141,7 @@ priv fn read_snapshot(path: str, req: ViewRequest, search: bool, run: i64)
         'turns',turns,'thread',thread,'turn',turn) FROM codex_sessions WHERE task=?"#,id)?
     let history = task_history(mut db, job)?
     let frame = PrepareFrame { data: packet.data.clone(), files: packet.files.clone(), head }
-    .Preparing { frame: std.json.encode(frame), history, packet }
+    .Preparing { frame: std.json.encode(frame), history, packet, tools: recent_tools(mut db,id,run)? }
 }
 
 priv fn read_retry(path: str, req: ViewRequest, search: bool, run: i64)

@@ -5,12 +5,11 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
 import host
-import project_plan as plan
 
 
 class ProjectPlan(unittest.TestCase):
@@ -30,6 +29,20 @@ class ProjectPlan(unittest.TestCase):
             "brief": "Check aliases",
             "title": "Route requests",
         }
+
+    def read(self, project=None):
+        return host.worker_action(
+            "plan-view",
+            {"op": "plan", "project": self.project if project is None else project},
+        )
+
+    def summary(self, project, mid):
+        return host.worker_action(
+            "plan-view", {"op": "milestone", "project": project, "id": mid}
+        )
+
+    def snapshot(self, tid):
+        return host.task_view(tid, 2**63 - 1)["plan"]
 
     def save(self, **fields):
         return host.invoke(
@@ -66,12 +79,19 @@ class ProjectPlan(unittest.TestCase):
         self.c.execute(
             "INSERT INTO project_plans VALUES(?,1,'Pending')", (self.project,)
         )
-        plan.init(self.c)
-        self.assertEqual(plan.read(self.c, self.project)["rev"], 1)
+        # Exercise schema setup on a caller-owned transaction. The worker
+        # uses its own connection, so check the pending write locally.
+        with patch.object(host, "transaction", return_value=nullcontext(self.c)):
+            host.init(recover=False)
+        self.assertTrue(self.c.in_transaction)
+        row = self.c.execute(
+            "SELECT rev FROM project_plans WHERE project=?", (self.project,)
+        ).fetchone()
+        self.assertEqual(row["rev"], 1)
         self.c.rollback()
-        plan.init(self.c)
+        host.init(recover=False)
         self.assertEqual(
-            plan.read(self.c, self.project),
+            self.read(),
             {
                 "project": self.project,
                 "rev": 0,
@@ -81,25 +101,42 @@ class ProjectPlan(unittest.TestCase):
             },
         )
 
+    def test_batch_reads_and_current_milestone(self):
+        saved = self.save()
+        other = self.save(project="Other", title="One more")
+        projects = [self.project, "Other", self.project]
+        self.assertEqual(
+            host.worker_action("plan-view", {"op": "plans", "projects": projects}),
+            [saved, other, saved],
+        )
+        current = {"op": "milestone", "project": self.project}
+        self.assertEqual(
+            host.worker_action("plan-view", current),
+            self.summary(self.project, saved["current"]["id"]),
+        )
+        self.close(1)
+        with self.assertRaisesRegex(ValueError, "No current milestone"):
+            host.worker_action("plan-view", current)
+
     def test_failed_revision_rolls_back_milestone_rename(self):
         saved = self.save()
-        self.assertEqual(plan.read(self.c, self.project), saved)
+        self.assertEqual(self.read(), saved)
         self.c.execute("""CREATE TRIGGER reject_revision BEFORE UPDATE ON project_plans
             BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
             self.save(rev=1, title="Renamed")
-        self.assertEqual(plan.read(self.c, self.project), saved)
+        self.assertEqual(self.read(), saved)
 
     def test_summary_counts_all_but_shows_work_first_and_recent_acceptances(self):
         c = self.c
         mid = self.save()["current"]["id"]
-        self.assertEqual(plan.summary(c, self.project, mid)["tasks"], [])
-        for wrong in [True, -1, 0, 2**63, 1.0, "1", mid + 1]:
+        self.assertEqual(self.summary(self.project, mid)["tasks"], [])
+        for wrong in [True, -1, 0, 2**63, 1.0, "1", None, mid + 1]:
             with self.assertRaises(ValueError):
-                plan.summary(c, self.project, wrong)
+                self.summary(self.project, wrong)
         for project in [None, [], "Other", ""]:
             with self.assertRaises(ValueError):
-                plan.summary(c, project, mid)
+                self.summary(project, mid)
 
         def attach(stage, pinned=False):
             return self.task(title="Selected", stage=stage, priority=pinned)
@@ -113,9 +150,9 @@ class ProjectPlan(unittest.TestCase):
         self.close(1)
         self.save(rev=2)
         self.task(rev=3, title="New goal")
-        before = c.total_changes
-        result = plan.summary(c, self.project, mid)
-        self.assertEqual(c.total_changes, before)
+        before = c.execute("PRAGMA data_version").fetchone()[0]
+        result = self.summary(self.project, mid)
+        self.assertEqual(c.execute("PRAGMA data_version").fetchone()[0], before)
         self.assertTrue(result["closed"])
         self.assertEqual(
             (result["total"], result["done"], result["omitted"]), (20, 15, 8)
@@ -132,7 +169,7 @@ class ProjectPlan(unittest.TestCase):
         mid = self.save()["current"]["id"]
         paused = self.task(stage="Blocked", paused=True, progress="Private result")
         blocked = self.task(stage="Blocked")
-        summary = plan.summary(self.c, self.project, mid)
+        summary = self.summary(self.project, mid)
         self.assertEqual(summary["counts"], {"Paused": 1, "Blocked": 1})
         self.assertEqual(
             {row["id"]: row["stage"] for row in summary["tasks"]},
@@ -173,7 +210,7 @@ class ProjectPlan(unittest.TestCase):
             report(stage)
         report(commit="different")
         report(base="different")
-        result = plan.summary(c, self.project, mid)
+        result = self.summary(self.project, mid)
         self.assertNotIn("private", json.dumps(result))
         self.assertNotIn("Check aliases", json.dumps(result))
         tasks = {t["id"]: t for t in result["tasks"]}
@@ -197,10 +234,10 @@ class ProjectPlan(unittest.TestCase):
         c.execute(
             "UPDATE tasks SET data=json_set(data,'$.stage','Done') WHERE id=?", (a,)
         )
-        self.assertEqual(plan.read(c, self.project)["current"]["done"], 1)
+        self.assertEqual(self.read()["current"]["done"], 1)
         b = self.task(rev=2)
         closed = self.close(2)
-        self.assertEqual(closed, plan.read(c, self.project))
+        self.assertEqual(closed, self.read())
         self.assertEqual(
             (closed["current"], closed["brief"], closed["rev"]), (None, "Latest", 3)
         )
@@ -216,26 +253,29 @@ class ProjectPlan(unittest.TestCase):
             self.close(4)["history"], [second, {**closed["history"][0], "done": 2}]
         )
         self.assertEqual(
-            plan.snapshot(c, a),
+            self.snapshot(a),
             {"rev": 1, "brief": "Check aliases", "title": "Route requests"},
         )
         self.assertEqual(
-            plan.snapshot(c, b), {"rev": 2, "brief": "Latest", "title": "Routing"}
+            self.snapshot(b), {"rev": 2, "brief": "Latest", "title": "Routing"}
         )
 
     def test_brief_only_and_project_boundaries(self):
         c = self.c
-        self.assertIsNone(plan.snapshot(c, self.task(rev=None)))
-        for invalid in (True, 0, 2**63):
-            with self.assertRaises(ValueError):
-                plan.snapshot(c, invalid)
+        self.assertIsNone(self.snapshot(self.task(rev=None)))
+        with self.assertRaisesRegex(ValueError, "Unknown task"):
+            self.snapshot(0)
+        # Non-integer or out-of-range IDs cannot form a worker detail frame.
+        for invalid in (True, 2**63):
+            with self.assertRaises(host.BoardUnavailable):
+                self.snapshot(invalid)
         self.save(title="")
         self.save(project="Other")
         a = self.task()
         self.assertEqual(
-            plan.snapshot(c, a), {"rev": 1, "brief": "Check aliases", "title": ""}
+            self.snapshot(a), {"rev": 1, "brief": "Check aliases", "title": ""}
         )
-        self.assertEqual(plan.read(c, "Other")["current"]["total"], 0)
+        self.assertEqual(self.read("Other")["current"]["total"], 0)
         current = self.save(rev=1, brief="")["current"]
         self.assertEqual(current["total"], 0)
         for project, rev in [
@@ -246,7 +286,7 @@ class ProjectPlan(unittest.TestCase):
         ]:
             with self.subTest(project=project, rev=rev), self.assertRaises(ValueError):
                 self.task(rev=rev, project=project)
-        self.assertEqual(plan.read(c, self.project)["current"], current)
+        self.assertEqual(self.read()["current"], current)
         self.close(2)
         with self.assertRaises(ValueError):
             self.task(rev=3)
@@ -278,7 +318,7 @@ class ProjectPlan(unittest.TestCase):
                 self.save(**{"rev": 1, **change})
         with self.assertRaises(ValueError):
             self.close(0)
-        self.assertEqual(plan.read(self.c, self.project), saved)
+        self.assertEqual(self.read(), saved)
 
     def test_plan_text_limits_precede_unicode_trimming(self):
         saved = self.save(brief="\x1f\nBrief\nnotes\u3000", title="\t Clock \r\n")
@@ -286,4 +326,4 @@ class ProjectPlan(unittest.TestCase):
         self.assertEqual(saved["current"]["title"], "Clock")
         with self.assertRaises(ValueError):
             self.save(rev=1, title=" " + "🍎" * 40)
-        self.assertEqual(plan.read(self.c, self.project), saved)
+        self.assertEqual(self.read(), saved)

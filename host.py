@@ -1,5 +1,6 @@
 """Single-operator loopback host. Run the Blood engine on each state transition."""
 
+import atexit
 import gzip
 import hashlib
 import json
@@ -20,7 +21,6 @@ import guides
 import learning
 import library
 import project_bundle
-import project_plan
 import provider_http
 import related
 import source_ask
@@ -29,7 +29,6 @@ import worker_pipe
 from adapters import (
     PROJECTS,
     completion,
-    matrix_preview,
     memory_search,
 )
 from adapters import (
@@ -102,7 +101,16 @@ def load_source(path):
     return data
 
 
-BOARD_ACTIONS = {"note", "checkpoint", "priority", "assign", "revise", "stop", "guide"}
+BOARD_ACTIONS = {
+    "memory",
+    "note",
+    "checkpoint",
+    "priority",
+    "assign",
+    "revise",
+    "stop",
+    "guide",
+}
 
 
 def dump(x):
@@ -117,10 +125,11 @@ def engine(*mode, **data):
     return invoke([ROOT / "relay", "engine", *mode], data)
 
 
-def invoke(command, data):
+def invoke(command, data, *, pass_fds=()):
     out = subprocess.run(
         command,
         input=dump(data),
+        pass_fds=pass_fds,
         capture_output=True,
         text=True,
         env={"LANG": "C.UTF-8"},
@@ -162,12 +171,6 @@ def decode_task(raw):
         record["effort"] = "medium"
     record.setdefault("speed", "standard")
     return record
-
-
-def event(c, tid, kind, text):
-    return c.execute(
-        "INSERT INTO events(task,kind,text) VALUES(?,?,?)", (tid, kind, text)
-    ).lastrowid
 
 
 def matches(tid, phrase):
@@ -637,9 +640,19 @@ def require_worker():
     return WORKER
 
 
+@lru_cache(maxsize=1)
+def recovery_fd():
+    # One read-only handle for the board lifetime. An interrupted development
+    # rebuild can remove the executable between launch and thread startup.
+    fd = os.open(require_worker(), os.O_RDONLY)
+    atexit.register(os.close, fd)
+    return fd
+
+
 def init(seed=False, recover=True):
     if recover:
         require_worker()
+        recovery_fd()
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with transaction(True) as c:
         c.execute(
@@ -690,7 +703,17 @@ def init(seed=False, recover=True):
                 CHECK ((mode='starting' AND turns=0 AND thread IS NULL AND turn IS NULL)
                     OR (mode IN ('saved','fork') AND turns>0 AND thread IS NOT NULL AND turn IS NOT NULL))
             )""")
-        project_plan.init(c)
+        c.execute("""CREATE TABLE IF NOT EXISTS project_plans(
+            project TEXT PRIMARY KEY, rev INTEGER NOT NULL, brief TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS milestones(
+            id INTEGER PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL,
+            closed INTEGER NOT NULL DEFAULT 0)""")
+        c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS current_milestone
+            ON milestones(project) WHERE closed=0""")
+        c.execute("""CREATE TABLE IF NOT EXISTS task_plans(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), milestone INTEGER REFERENCES milestones(id),
+            rev INTEGER NOT NULL, brief TEXT NOT NULL, title TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS milestone_tasks ON task_plans(milestone)")
         c.execute("""CREATE TABLE IF NOT EXISTS task_memories(
             task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS task_guides(
@@ -739,84 +762,6 @@ def session_head(c, tid):
         (tid,),
     ).fetchone()
     return dict(row) if row else None
-
-
-def abandon_turn(c, tid, *, stopped):
-    # The provider may have persisted a reply we cannot accept. Keep the
-    # last confirmed cutoff, but never append to an uncertain thread head.
-    c.execute("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", (tid,))
-    if stopped:
-        c.execute("DELETE FROM codex_sessions WHERE task=? AND turns=0", (tid,))
-
-
-def recent_tools(c, tid):
-    rows = c.execute(
-        """SELECT kind, CASE WHEN kind IN ('read','edit') THEN substr(text,1,96)
-                              ELSE '' END AS text FROM events
-           WHERE task=? AND seq>? AND kind IN ('list','read','search','recall','history','edit')
-           ORDER BY seq DESC LIMIT 24""",
-        (tid, last_start(c, tid)),
-    )
-    return [dict(row) for row in rows]
-
-
-def apply(c, t, op, **kw):
-    if op in ("observed", "redirect"):
-        kw["events"] = recent_tools(c, t["id"])
-    d = engine(op=op, task=t, rev=t["rev"], **kw)
-    return record(c, t, op, d)
-
-
-def record(c, t, op, d, inspected=()):
-    tid = t["id"]
-    if d["effect"] == "scope-request":
-        step = d["step"]
-        try:
-            if not set(step["paths"]) <= set(inspected):
-                raise ValueError(
-                    "Read each additional target during this run before requesting it."
-                )
-            files = json.loads(
-                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
-            )
-            preview, _ = expansion(
-                t, files, saved_repository(c, t), step["paths"], step["summary"]
-            )
-        except ValueError as exc:
-            return apply(c, t, "failed", text=str(exc))
-        d["task"]["pendingScope"] = preview["version"]
-        c.execute("INSERT INTO scope_requests VALUES(?,?)", (tid, dump(preview)))
-    if d["uncertainTurn"]:
-        abandon_turn(c, tid, stopped=d["task"]["stage"] != "Working")
-    c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(d["task"]), tid))
-    seq = event(c, tid, d["kind"], d["text"])
-    for extra in d["following"]:
-        event(c, tid, extra["kind"], extra["text"])
-    if op == "memory" and d["task"]["recall"]:
-        req, _ = memory_search(t["project"], t["title"])
-        c.execute(
-            "INSERT INTO previews(task,channel,data) VALUES(?,'memory-mcp',?)",
-            (tid, dump(req)),
-        )
-    # Capture the route at start. Recovery can run under different settings
-    # and must never promote an interrupted simulation to a live alert.
-    if d["launch"]:
-        if d["kind"] != "started" or op not in ("start", "resume"):
-            raise ValueError("Unexpected worker launch.")
-        d["runId"] = seq
-        if t["project"] in matrix_projects() and adapters.live(t["worker"]):
-            c.execute("INSERT INTO matrix_runs VALUES(?)", (tid,))
-    if d["alert"]:
-        a = matrix_preview(t["project"], d["alert"], f"relay-{seq}")
-        preview = c.execute(
-            "INSERT INTO previews(task,channel,data) VALUES(?,'Matrix',?)",
-            (tid, dump(a)),
-        ).lastrowid
-        eligible = c.execute("DELETE FROM matrix_runs WHERE task=?", (tid,)).rowcount
-        if eligible and t["project"] in matrix_projects():
-            c.execute("INSERT INTO matrix_outbox(preview) VALUES(?)", (preview,))
-            ALERTS.set()
-    return d
 
 
 def matrix_projects():
@@ -908,7 +853,7 @@ def memory_projects(registered):
 
 def worker_action(command, request):
     args = [require_worker(), DB, command]
-    if command in ("learning", "context-view"):
+    if command in ("learning", "context-view", "plan-view"):
         return invoke(args, request)
     # Join the board's write queue. Search and embedding I/O run between calls.
     with WORKER_LOCK:
@@ -1151,14 +1096,44 @@ def change(data):
         adapters.selection(current)
         adapters.check_route(current["worker"], data)
         return schedule(data, current)
-    with transaction(True) as c:
-        tid = data["id"]
-        t = task(c, tid)
-        if data["rev"] != t["rev"]:
-            raise ValueError("Task changed. Refresh and try again.")
-        if op != "memory":
-            raise ValueError("Unknown action.")
-        return apply(c, t, op)["task"]
+    raise ValueError("Unknown action.")
+
+
+def recover_interruption(request):
+    # A lost reply can be retried. The worker checks the launch identity and
+    # active run under the same lock that records the interruption.
+    try:
+        return worker_action("interrupt", request)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 75:
+            raise
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    # Only interruption recovery can use this handle. A missing worker
+    # still prevents all new launches and inference.
+    fd = recovery_fd()
+    with WORKER_LOCK:
+        return invoke([f"/proc/self/fd/{fd}", DB, "interrupt"], request, pass_fds=(fd,))
+
+
+def interrupt_run(op, tid, **fields):
+    request = {"op": op, "task": tid, "projects": matrix_projects(), **fields}
+    try:
+        # The worker waits up to two seconds for write admission. Keep at
+        # least the old eight-second window and yield the queue between tries.
+        for attempt in range(5):
+            try:
+                result = recover_interruption(request)
+                break
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 75 or attempt == 4:
+                    raise
+    finally:
+        # The original run or the first interruption may already have queued
+        # the alert before its reply was lost. Recheck even on a no-op retry.
+        if request["projects"]:
+            ALERTS.set()
+    return None if result.get("missing") else result["task"]
 
 
 def schedule(data, current):
@@ -1189,31 +1164,16 @@ def schedule(data, current):
         if type(d["runId"]) is not int or d["runId"] <= 0 or d["task"]["id"] != tid:
             raise ValueError("Invalid launch reply.")
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        with transaction(True) as c:
-            row = c.execute(
-                "SELECT run FROM worker_launches WHERE task=? AND receipt=?",
-                (tid, receipt),
-            ).fetchone()
-            if not row:
-                raise
-            return pause_launch(c, tid, row[0])
+        paused = interrupt_run("lost", tid, receipt=receipt)
+        if paused is None:
+            raise
+        return paused
     run_id = d["runId"]
     try:
         threading.Thread(target=work, args=(tid, run_id), daemon=True).start()
     except (OSError, RuntimeError):
-        with transaction(True) as c:
-            return pause_launch(c, tid, run_id)
+        return interrupt_run("pause", tid, run=run_id)
     return d["task"]
-
-
-def pause_launch(c, tid, run_id):
-    # Never pause a replacement run if the operator already stopped and resumed.
-    active = task(c, tid)
-    if active["stage"] != "Working" or last_start(c, tid) != run_id:
-        return active
-    return apply(
-        c, active, "interrupted", text="Worker could not start. Resume to try again."
-    )["task"]
 
 
 def last_start(c, tid):
@@ -1248,7 +1208,7 @@ def resolve_project(frame):
     # policy. Only opted-in recall may contact the memory adapter.
     t, files = decode_task(frame["data"]), json.loads(frame["files"])
     check_files(t, files)
-    memory = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
+    memory = memory_search(t["project"], t["title"]) if t.get("recall") else []
     fixed = git_project.READ_ONLY.get(t["project"], {})
     return t, files, {"fixed": fixed, "memory": memory}
 
@@ -1389,14 +1349,13 @@ class Run:
             return {"state": "refresh"}
         with transaction() as c:
             if task(c, self.tid) != t or last_start(c, self.tid) != self.run:
-                return {"state": "stale"}
+                return {"state": "stale", "notify": t["project"] in matrix_projects()}
             return {
                 "state": "answer",
                 "text": raw,
                 "thread": self.thread,
                 "turn": self.turn,
                 "snapshots": tool_inputs(c, t, self.files),
-                "events": recent_tools(c, self.tid),
                 "originals": PROJECTS.get(t["project"], {}) if not t["base"] else {},
                 "notify": t["project"] in matrix_projects(),
             }
@@ -1413,28 +1372,20 @@ class Run:
             "notify": t["project"] in matrix_projects(),
         }
 
-    def commit(self, frame):
-        # Scope requests and history need host resources. Save a Codex
-        # checkpoint with the matching action or discard both on redirection.
-        with transaction(True) as c:
-            t = task(c, self.tid)
-            if t["stage"] != "Working" or last_start(c, self.tid) != self.run:
-                return "stop"
-            if t["rev"] != self.task["rev"]:
-                apply(c, t, "redirect")
-                return "redirect"
-            if frame["state"] != "host" or session_head(c, self.tid) != self.head:
-                raise ValueError("Worker checkpoint changed.")
-            if self.head:
-                c.execute(
-                    """UPDATE codex_sessions SET mode='saved',thread=?,turn=?,
-                          turns=turns+1 WHERE task=?""",
-                    (self.thread, self.turn, self.tid),
-                )
-            d = record(c, t, "worker", frame["decision"], frame["inspected"])
-            if d["effect"] == "history":
-                apply(c, d["task"], "observed", text=commit_summary(d["task"]))
-            return "applied"
+    def observation(self, frame):
+        # Only the worker can commit a step. Give it the Git history or the
+        # preview bound to this registration, without holding a writer lock.
+        if frame["op"] == "history":
+            return {"history": commit_summary(self.task)}
+        try:
+            with transaction() as c:
+                refs = saved_repository(c, self.task)
+            preview, _ = expansion(
+                self.task, self.files, refs, frame["paths"], frame["reason"]
+            )
+        except ValueError as exc:
+            return {"failure": str(exc)}
+        return {"preview": dump(preview)}
 
 
 def work(tid, run_id):
@@ -1462,8 +1413,10 @@ def work(tid, run_id):
                         raise ValueError("Unexpected review preparation response.")
                     with WORKER_LOCK:
                         frame = exchange({"state": "ready"})
-                if frame["op"] == "commit":
-                    frame = exchange({"state": host.commit(frame)})
+                if frame["op"] in ("history", "scope-request"):
+                    observation = host.observation(frame)
+                    with WORKER_LOCK:
+                        frame = exchange(observation)
             if frame["op"] != "done":
                 raise ValueError("Unexpected worker response.")
         if frame.get("notify"):
@@ -1474,17 +1427,7 @@ def work(tid, run_id):
             if task(c, tid)["stage"] == "Working" and last_start(c, tid) == run_id:
                 raise ValueError("Worker ended before committing a result.")
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
-        with transaction(True) as c:
-            t = task(c, tid)
-            if t["stage"] == "Working" and last_start(c, tid) == run_id:
-                apply(
-                    c,
-                    t,
-                    "failed",
-                    text="Worker stopped ("
-                    + type(error).__name__
-                    + "). Review before retrying.",
-                )
+        interrupt_run("failed", tid, run=run_id, error=type(error).__name__)
 
 
 def cli(args):
@@ -1681,19 +1624,23 @@ def download(tid, expected):
     with transaction() as c:
         t = task(c, tid)
         run = last_start(c, tid)
-        return git_project.approved_patch(DB.parent, t, run, receipt(c, run), expected)
+        review = receipt(c, run)
+    return git_project.approved_patch(DB.parent, t, run, review, expected)
+
+
+def commits(tid):
+    with transaction() as c:
+        snapshot = task(c, tid)
+    return git_project.history(DB.parent, snapshot)
 
 
 def milestone(project, mid=None):
     if not any(row["project"] == project for row in registered_projects()):
         raise ValueError("Choose a registered code project.")
-    with transaction() as c:
-        if mid is None:
-            current = project_plan.read(c, project)["current"]
-            if not current:
-                raise ValueError("No current milestone.")
-            mid = current["id"]
-        return project_plan.summary(c, project, mid)
+    request = {"op": "milestone", "project": project}
+    if mid is not None:
+        request["id"] = mid
+    return worker_action("plan-view", request)
 
 
 def lesson_guides(data, draft=False):
@@ -1916,52 +1863,50 @@ def read(path, before=2**63 - 1):
         lessons = worker_action(
             "learning", {"op": "learning", "compare": related.enabled()}
         )
-    with transaction() as c:
-        if path == "/api/board":
+        registered = registered_projects()
+        pinned = {row["project"]: row["revision"] for row in registered}
+        if pinned_snapshot(git_project.DOCS):
+            pinned[git_project.DOCS] = SOURCE["revision"]
+        scopes = next(
+            (row["scopes"] for row in registered if row["project"] == git_project.CODE),
+            [],
+        )
+        return {
+            "providers": providers,
+            "peek": (PEEK / "surface.wasm").is_file(),
+            "projects": list(PROJECTS) + list(pinned),
+            "matrixProjects": matrix_projects(),
+            "docs": pinned.get(git_project.DOCS),
+            "code": pinned.get(git_project.CODE),
+            "scopes": scopes,
+            "registered": registered,
+            "plans": worker_action(
+                "plan-view",
+                {"op": "plans", "projects": [row["project"] for row in registered]},
+            ),
+            "source": SOURCE["revision"] if SOURCE else None,
+            "live": os.environ.get("RELAY_STRATA") == "live",
+            **lessons,
+            "memoryProjects": list(memory_projects(registered)),
+            "library": {
+                "revision": LIBRARY.revision,
+                "count": len(LIBRARY.catalog["skills"]),
+                **({"editable": True} if LIBRARY_EDITOR else {}),
+            }
+            if LIBRARY
+            else ({"count": "…"} if LIBRARY_EDITOR else None),
+        }
+    if path.startswith("/api/commits/"):
+        return commits(int(path.split("/")[-1]))
+    if path == "/api/board":
+        with transaction() as c:
             return [
                 decode_task(r[0])
                 for r in c.execute(
                     "SELECT data FROM tasks ORDER BY json_extract(data,'$.priority') DESC,id"
                 )
             ]
-        if path == "/api/settings":
-            registered = registered_projects()
-            pinned = {row["project"]: row["revision"] for row in registered}
-            if pinned_snapshot(git_project.DOCS):
-                pinned[git_project.DOCS] = SOURCE["revision"]
-            scopes = next(
-                (
-                    row["scopes"]
-                    for row in registered
-                    if row["project"] == git_project.CODE
-                ),
-                [],
-            )
-            return {
-                "providers": providers,
-                "peek": (PEEK / "surface.wasm").is_file(),
-                "projects": list(PROJECTS) + list(pinned),
-                "matrixProjects": matrix_projects(),
-                "docs": pinned.get(git_project.DOCS),
-                "code": pinned.get(git_project.CODE),
-                "scopes": scopes,
-                "registered": registered,
-                "plans": [project_plan.read(c, row["project"]) for row in registered],
-                "source": SOURCE["revision"] if SOURCE else None,
-                "live": os.environ.get("RELAY_STRATA") == "live",
-                **lessons,
-                "memoryProjects": list(memory_projects(registered)),
-                "library": {
-                    "revision": LIBRARY.revision,
-                    "count": len(LIBRARY.catalog["skills"]),
-                    **({"editable": True} if LIBRARY_EDITOR else {}),
-                }
-                if LIBRARY
-                else ({"count": "…"} if LIBRARY_EDITOR else None),
-            }
-        if path.startswith("/api/commits/"):
-            return git_project.history(DB.parent, task(c, int(path.split("/")[-1])))
-        raise ValueError("Unknown view.")
+    raise ValueError("Unknown view.")
 
 
 PEEK = ROOT / "web" / "peek"
@@ -2010,8 +1955,7 @@ def cli_request(data):
     if op == "plan" and len(data) == 2:
         if not any(r["project"] == data[1] for r in registered_projects()):
             raise ValueError("Choose a registered code project.")
-        with transaction() as c:
-            return project_plan.read(c, data[1])
+        return worker_action("plan-view", {"op": "plan", "project": data[1]})
     if op == "milestone" and len(data) in (2, 3):
         return milestone(data[1], int(data[2]) if len(data) == 3 else None)
     if op == "skills" and len(data) in (1, 2):
@@ -2103,8 +2047,7 @@ def serve_request(
         elif op == "task":
             result = task_view(task_id, before)
         elif op == "commits":
-            with transaction() as c:
-                result = git_project.history(DB.parent, task(c, task_id))
+            result = commits(task_id)
         elif op == "project":
             result = handoff(project=project)
         elif op == "handoff":

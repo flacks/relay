@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 
 PROJECT = "Workshop"
@@ -205,14 +206,14 @@ class Retrieval(unittest.TestCase):
                     "INSERT INTO tasks(id,data,files) VALUES(?,?,'{}')",
                     (tid, json.dumps(copy)),
                 )
-                run = host.event(db, tid, "started", "")
+                run = board.event(db, tid, "started", "")
                 db.execute("INSERT INTO git_reviews VALUES(?,?)", (run, row[0]))
-                host.event(db, tid, "report", "Older result")
-                host.event(db, tid, "accepted", "")
+                board.event(db, tid, "report", "Older result")
+                board.event(db, tid, "accepted", "")
             # Force a whole page of ineligible copied acceptances between
             # the newest result and the remaining 264 reviews.
             for _ in range(257):
-                host.event(db, 500, "accepted", "")
+                board.event(db, 500, "accepted", "")
         self.assertEqual(
             [r["id"] for r in host.find_reviews(target["id"])],
             list(range(500, 492, -1)),

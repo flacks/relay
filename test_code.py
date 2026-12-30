@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import git_project as project
 import host
 import isolated_build
@@ -68,7 +69,7 @@ class SourceTask(unittest.TestCase):
     def worker(self, task, replies, repair=False):
         tid = task["id"]
         with host.transaction(True) as c:
-            host.apply(c, task, "start", edit=True, confirm=True, repair=repair)
+            board.apply(c, task, "start", edit=True, confirm=True, repair=repair)
             run = host.last_start(c, tid)
         with patch.object(
             host, "completion", side_effect=map(json.dumps, replies)
@@ -257,7 +258,7 @@ class SourceTask(unittest.TestCase):
         card = add()
         tid = card["id"]
         with host.transaction(True) as c:
-            host.apply(c, card, "start", confirm=True)
+            board.apply(c, card, "start", confirm=True)
             run = host.last_start(c, tid)
         with patch.object(host, "completion", return_value=json.dumps(FINISH)):
             host.work(tid, run)

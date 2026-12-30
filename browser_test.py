@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import call, patch
 
+import board_fixture as board
 import host
 import library_git
 from git_project import git
@@ -52,18 +53,18 @@ with tempfile.TemporaryDirectory() as tmp:
         host.SOURCE = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
     with host.transaction(True) as c:
         t = host.task(c, 1)
-        t = host.apply(c, t, "start")["task"]
-        host.apply(
+        t = board.apply(c, t, "start")["task"]
+        board.apply(
             c, t, "answer", text=json.dumps({"action": "finish", "summary": "Ready."})
         )
-        checked = host.apply(c, t, "passed", text="Demo.")["task"]
+        checked = board.apply(c, t, "passed", text="Demo.")["task"]
     action(checked, "learn", text="Fit small screens.")
     host.new("Sundial", "Check clock boundary dates")
     archived = host.new("Fieldnotes", "Archived discussion")
     with host.transaction(True) as c:
-        host.event(c, archived["id"], "user", "earliest decision")
+        board.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):
-            host.event(c, archived["id"], "assistant", "Sample text " + str(i))
+            board.event(c, archived["id"], "assistant", "Sample text " + str(i))
     correction = "Check the clock before scheduling reminders."
 
     def request_changes(title):
@@ -74,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def recheck(tid):
         # The first run's edit is still present. Recheck it in a fresh run.
         with host.transaction(True) as c:
-            host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
+            board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
             run = host.last_start(c, tid)
         reply = {
             "action": "finish",

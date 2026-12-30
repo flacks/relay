@@ -1,5 +1,6 @@
 """Native board transactions on disposable SQLite boards, without providers."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 
 
@@ -61,8 +63,49 @@ class Actions(unittest.TestCase):
                 ],
             )
 
+    def test_demo_memory_uses_stored_values_and_rolls_back_on_preview_failure(self):
+        with host.transaction(True) as db:
+            before = host.task(db, 1)
+            db.execute("""CREATE TRIGGER no_preview BEFORE INSERT ON previews
+                BEGIN SELECT RAISE(ABORT,'test'); END""")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.change("memory")
+        with host.transaction(True) as db:
+            self.assertEqual(host.task(db, 1), before)
+            db.execute("DROP TRIGGER no_preview")
+        enabled = self.native("memory", task={"title": "untrusted"})["task"]
+        self.assertTrue(enabled["recall"])
+        self.assertFalse(self.change("memory", 1)["recall"])
+        with host.transaction() as db:
+            rows = db.execute(
+                "SELECT channel,data FROM previews WHERE task=1"
+            ).fetchall()
+        self.assertEqual([r[0] for r in rows], ["memory-mcp"])
+        self.assertEqual(
+            json.loads(rows[0][1]),
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "search_memories",
+                    "arguments": {
+                        "project": before["project"],
+                        "query": before["title"],
+                        "limit": 2,
+                        "include_historical": False,
+                    },
+                },
+            },
+        )
+
     def test_private_entry_point_rejects_internal_actions_and_untrusted_state(self):
-        for op in ("start", "resume", "worker", "passed", "memory"):
+        for op in (
+            "start",
+            "resume",
+            "worker",
+            "passed",
+            "include-memory",
+            "interrupt",
+        ):
             with (
                 self.subTest(op=op),
                 self.assertRaisesRegex(ValueError, "Unknown action"),
@@ -114,7 +157,7 @@ class Actions(unittest.TestCase):
                 "INSERT INTO guide_feedback(task,skill,rating) "
                 "VALUES(1,'clock','helpful')"
             )
-            seq = host.event(c, 1, "guide", "Earlier correction.")
+            seq = board.event(c, 1, "guide", "Earlier correction.")
             c.execute(
                 "INSERT INTO review_corrections(task,guide,project) VALUES(1,?,?)",
                 (seq, task["project"]),

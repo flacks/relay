@@ -48,6 +48,7 @@ fn board_action(path: str, raw: str) -> str
     let kind = match a.op {
         "accept" => "accepted",
         "note" => "note",
+        "memory" => "memory",
         "priority" => "priority",
         "checkpoint" => "checkpoint",
         "assign" => "assigned",
@@ -87,6 +88,15 @@ fn board_action(path: str, raw: str) -> str
     if d.kind == "accepted" {
         let seq = db.last_insert_rowid()
         accept_lessons(mut db,job,a.proof.run,seq,a.compare)?
+    } else if a.op == "memory" && d.task.recall {
+        // This switch is for demos only. Record the simulated lookup without
+        // contacting a memory service or placing the prompt in activity.
+        let saved = db.exec_params(r#"INSERT INTO previews(task,channel,data)
+            VALUES(?,'memory-mcp',json_object('method','tools/call','params',
+                json_object('name','search_memories','arguments',
+                    json_object('project',?,'query',?,'limit',2,'include_historical',json('false')))))"#,
+            [.Int(id), bsqlite.OwnedVal.text(job.project), bsqlite.OwnedVal.text(job.title)])?
+        if saved != 1 { fail bsqlite.Error.Mismatch }
     } else if d.kind == "guide" {
         save_direction(mut db,id,d,a.op == "revise")?
     } else if a.op == "stop" {

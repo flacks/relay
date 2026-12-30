@@ -7,25 +7,79 @@ priv struct MatrixAlert {
     Reason: str
 }
 
-// A restart cannot tell whether a provider already completed the pending
-// turn. Preserve the last confirmed cutoff for a fork, never replay a call.
-priv fn interrupt(mut db: bsqlite.Database, job: Task, projects: Vec<str>)
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let id = job.id.to_i64()
-    let d = act(Input { op: "interrupted", task: job.clone(), rev: job.rev,
-        text: "Service restarted. Check the last saved step before resuming." })
-    if !d.error.is_empty() || !d.task.paused || !d.uncertainTurn || d.kind != "paused" ||
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RunInterruption {
+    op: str
+    task: i64
+    run: i64 = 0
+    receipt: str = ""
+    error: str = ""
+    projects: Vec<str>
+}
+
+@derive(std.Json)
+priv struct InterruptedRun { task: Task, notify: bool = false }
+
+// An interrupted worker may already have completed the provider call.
+// record_step preserves only the last confirmed cutoff for a future fork.
+priv fn interrupt(mut db: bsqlite.Database, job: Task, projects: Vec<str>, text: str, failed: bool)
+    -> InterruptedRun needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let op = if failed { "failed" } else { "interrupted" }
+    let kind = if failed { "blocked" } else { "paused" }
+    let d = act(Input { op, task: job.clone(), rev: job.rev, text: text.clone() })
+    if d.task.paused == failed || !d.uncertainTurn || d.kind != kind ||
         d.task.stage != "Blocked" || d.alert != "Intervention required" {
         fail bsqlite.Error.Mismatch
     }
-    let _ = db.exec_params("UPDATE codex_sessions SET mode='fork' WHERE task=? AND turns>0", [.Int(id)])?
-    let _ = db.exec_params("DELETE FROM codex_sessions WHERE task=? AND turns=0", [.Int(id)])?
-    let saved = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
-        [bsqlite.OwnedVal.text(std.json.encode(d.task)), .Int(id)])?
-    if saved != 1 { fail bsqlite.Error.Mismatch }
-    append_observation(mut db,id,d.kind,d.text)?
-    let event = db.last_insert_rowid()
-    let _ = save_alert(mut db,job,d.alert,event,projects.contains(job.project))?
+    let notify = record_step(mut db,job,d,projects.contains(job.project))?
+    InterruptedRun { task: d.task, notify }
+}
+
+// The host passes only the exception class. Never echo a diagnostic string.
+priv fn error_class(name: str) -> str {
+    if name.is_empty() || name.len() > 80 { return "Exception" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+            i > 0 && c >= 48 && c <= 57) { return "Exception" }
+    }
+    name.clone()
+}
+
+fn interrupt_run(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let a = std.json.decode<RunInterruption>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+    if a.task <= 0 || (a.op != "lost" && a.op != "pause" && a.op != "failed") { fail bsqlite.Error.Mismatch }
+    let db = begin_write(path,a.task.to_u64())?
+    defer bsqlite.Database.close(move db)
+    let run = a.run
+    if a.op == "lost" {
+        // A launch timeout may precede the commit, or belong to a losing
+        // request. Never infer ownership just from a task being active.
+        if run != 0 || a.receipt.len() != 32 { return r#"{"missing":true}"# }
+        let launches = db.query_params("SELECT run FROM worker_launches WHERE task=? AND receipt=?",
+            [.Int(a.task),bsqlite.OwnedVal.text(a.receipt)])?
+        if launches.len() != 1 { return r#"{"missing":true}"# }
+        let .Some(start) = launches.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        run = start
+    }
+    if run <= 0 { fail bsqlite.Error.Mismatch }
+    let .Some(job) = active_task(mut db,a.task,run)? else {
+        // A stop, restart or replacement won the race. Return the current
+        // card without altering its session, launch receipt or alert route.
+        let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(a.task)])?
+        if rows.len() != 1 { fail bsqlite.Error.Mismatch }
+        let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let current = stored_task(data)?
+        if current.id != a.task.to_u64() { fail bsqlite.Error.Mismatch }
+        return std.json.encode(InterruptedRun { task: current })
+    }
+    let failed = a.op == "failed"
+    let text = if failed { "Worker stopped (${error_class(a.error)}). Review before retrying." }
+        else { "Worker could not start. Resume to try again." }
+    let result = interrupt(mut db,job,a.projects,text,failed)?
+    let _ = db.exec("COMMIT")?
+    std.json.encode(result)
 }
 
 fn save_alert(mut db: bsqlite.Database, job: Task, reason: str, event: i64, eligible_now: bool)
@@ -65,10 +119,73 @@ fn recover(path: str, projects: Vec<str>) -> u64
             let job = stored_task(data)?
             if job.stage != "Working" { continue }
             if job.id.to_i64() != id { fail bsqlite.Error.Mismatch }
-            interrupt(mut db,job,projects)?
+            let _ = interrupt(mut db,job,projects,
+                "Service restarted. Check the last saved step before resuming.",false)?
             count += 1
         }
     }
     let _ = db.exec("COMMIT")?
     count
+}
+
+test "interruption matches the launch, preserves the cutoff and commits the alert exactly once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")?
+            let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT,text TEXT)")?
+            let _ = db.exec("CREATE TABLE worker_launches(task INTEGER PRIMARY KEY,run INTEGER,receipt TEXT)")?
+            let _ = db.exec("CREATE TABLE codex_sessions(task INTEGER PRIMARY KEY,turns INTEGER,mode TEXT)")?
+            let _ = db.exec("CREATE TABLE previews(task INTEGER,channel TEXT,data TEXT)")?
+            let _ = db.exec("CREATE TABLE matrix_runs(task INTEGER PRIMARY KEY)")?
+            let _ = db.exec("CREATE TABLE matrix_outbox(preview INTEGER PRIMARY KEY)")?
+            let _ = db.exec(r#"INSERT INTO tasks VALUES
+                (1,'{"id":1,"project":"A","stage":"Working","rev":7,"progress":"Keep this"}'),
+                (2,'{"id":2,"project":"A","stage":"Working"}'),
+                (3,'{"id":3,"project":"A","stage":"Working"}')"#)?
+            let _ = db.exec(r#"INSERT INTO events VALUES(1,1,'started',''),(2,2,'started',''),
+                (3,3,'started',''),(4,1,'started',''),(5,1,'guide','new instruction')"#)?
+            let _ = db.exec("INSERT INTO worker_launches VALUES(1,4,'0123456789abcdef0123456789abcdef')")?
+            let _ = db.exec("INSERT INTO codex_sessions VALUES(1,0,'starting'),(2,3,'saved')")?
+            let _ = db.exec("INSERT INTO matrix_runs VALUES(1),(2)")?
+            // Reject the first enqueue to exercise rollback of the entire interruption.
+            let _ = db.exec("INSERT INTO matrix_outbox VALUES(1)")?
+        }
+        let lost = r#"{"op":"lost","task":1,"receipt":"0123456789abcdef0123456789abcdef","projects":["A"]}"#
+        let wrong = lost.replace("0123456789abcdef","fedcba9876543210")
+        assert interrupt_run("/board",wrong)? == r#"{"missing":true}"#
+        for op in ["pause","failed"] {
+            let stale = "{\"op\":\"$op\",\"task\":1,\"run\":1,\"projects\":[\"A\"]}"
+            let result = std.json.decode<InterruptedRun>(interrupt_run("/board",stale)?)?
+            assert !result.notify && result.task.stage == "Working" && result.task.rev == 7
+        }
+        assert (try interrupt_run("/board",lost)) is .Err(.Constraint)
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            assert db.query("SELECT task FROM codex_sessions WHERE task=1")?.len() == 1
+            assert db.query("SELECT task FROM previews")?.len() == 0
+            let _ = db.exec("DELETE FROM matrix_outbox")?
+        }
+        let paused = std.json.decode<InterruptedRun>(interrupt_run("/board",lost)?)?
+        assert paused.notify && paused.task.paused && paused.task.rev == 8 && paused.task.progress == "Keep this"
+        assert !std.json.decode<InterruptedRun>(interrupt_run("/board",lost)?)?.notify
+        let failed = r#"{"op":"failed","task":2,"run":2,"error":"TimeoutError","projects":[]}"#
+        let blocked = std.json.decode<InterruptedRun>(interrupt_run("/board",failed)?)?
+        assert blocked.task.stage == "Blocked" && !blocked.task.paused && !blocked.notify
+        let pause = r#"{"op":"pause","task":3,"run":3,"projects":["A"]}"#
+        let local = std.json.decode<InterruptedRun>(interrupt_run("/board",pause)?)?
+        assert local.task.paused && !local.notify
+        assert error_class("TimeoutError: private detail") == "Exception"
+        let db = bsqlite.Database.open("/board")?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT task FROM codex_sessions WHERE task=1")?.len() == 0
+        assert db.query("SELECT task FROM codex_sessions WHERE task=2 AND turns=3 AND mode='fork'")?.len() == 1
+        assert db.query("SELECT task FROM matrix_runs")?.len() == 0
+        assert db.query("SELECT preview FROM matrix_outbox")?.len() == 1
+        assert db.query("SELECT task FROM previews")?.len() == 3
+        assert db.query("SELECT seq FROM events WHERE text='Worker could not start. Resume to try again.'")?.len() == 2
+        assert db.query("SELECT seq FROM events WHERE text='Worker stopped (TimeoutError). Review before retrying.'")?.len() == 1
+    }
 }

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import board_fixture as board
 import host
 
 CONTENT = "Private sample · l'été 🪶"
@@ -22,9 +23,9 @@ class WorkerStore(unittest.TestCase):
         self.enterContext(patch.object(host, "DB", root / "worker test.db"))
         host.init(seed=True)
         with host.transaction(True) as c:
-            ready = host.apply(c, host.task(c, 1), "assign", **host.adapters.DEFAULT)
+            ready = board.apply(c, host.task(c, 1), "assign", **host.adapters.DEFAULT)
             start = {"session": "save", "confirm": True, "live": True}
-            t = host.apply(c, ready["task"], "start", **start)["task"]
+            t = board.apply(c, ready["task"], "start", **start)["task"]
             c.execute(
                 "INSERT INTO codex_sessions(task,model) VALUES(1,?)", (t["model"],)
             )
@@ -48,7 +49,9 @@ class WorkerStore(unittest.TestCase):
 
     def launch_request(self):
         with host.transaction(True) as c:
-            assigned = host.apply(c, host.task(c, 2), "assign", **host.adapters.DEFAULT)
+            assigned = board.apply(
+                c, host.task(c, 2), "assign", **host.adapters.DEFAULT
+            )
         task = assigned["task"]
         return {
             "op": "start",
@@ -129,7 +132,7 @@ class WorkerStore(unittest.TestCase):
     def test_launch_rejects_a_stale_ready_revision(self):
         request = self.launch_request()
         with host.transaction(True) as c:
-            host.apply(c, request["task"], "priority")
+            board.apply(c, request["task"], "priority")
         before = self.launch_state()
         with self.assertRaises(ValueError):
             self.launch(request)
@@ -352,10 +355,10 @@ class WorkerStore(unittest.TestCase):
         phrase = "D'après"
         with host.transaction(True) as c:
             for i in range(5):
-                host.event(c, 1, "note", "é" * 240 + phrase + str(i) + "z" * 300)
+                board.event(c, 1, "note", "é" * 240 + phrase + str(i) + "z" * 300)
             for kind in ("reference", "recall", "suggestion", "skill"):
-                host.event(c, 1, kind, phrase + " private")
-            host.event(c, 2, "note", phrase + " another task")
+                board.event(c, 1, kind, phrase + " private")
+            board.event(c, 2, "note", phrase + " another task")
         matches = host.matches(1, phrase)[:4]
         expected = "\n".join(
             f"[#{r['seq']} note] {r['text'][r['idx'] - 100 : r['idx'] + 110]}"
@@ -410,7 +413,7 @@ class WorkerStore(unittest.TestCase):
         for i in range(size):
             t = host.new("Sundial", f"Review {i}", assignment=host.adapters.LOCAL)
             with host.transaction(True) as c:
-                host.apply(c, t, "start")
+                board.apply(c, t, "start")
                 starts.append((t["id"], host.last_start(c, t["id"])))
         together = threading.Barrier(size, timeout=10)
         local = threading.local()

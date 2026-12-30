@@ -1,0 +1,214 @@
+namespace relay
+
+@derive(std.Json)
+priv struct MilestoneTask {
+    id: i64
+    title: str
+    stage: str
+    priority: bool
+    files: Vec<str> = []
+    passed: u64 = 0
+    checks: u64 = 0
+}
+
+@derive(std.Json)
+priv struct MilestoneSummary {
+    id: i64
+    project: str
+    title: str
+    closed: bool
+    counts: std.Map<str,i64>
+    total: i64 = 0
+    done: i64 = 0
+    tasks: Vec<MilestoneTask> = []
+    omitted: i64 = 0
+}
+
+@derive(std.Json)
+priv struct MilestonePatch { path: str }
+@derive(std.Json)
+priv struct MilestoneCheck { pass: bool }
+@derive(std.Json)
+priv struct MilestoneReceipt {
+    base: str
+    commit: str
+    patches: Vec<MilestonePatch>
+    tests: Vec<MilestoneCheck>
+}
+
+// Fetch one receipt at a time, only for visible reviews. A later start
+// without a receipt invalidates the old one even if the commits still match.
+priv fn milestone_checks(mut db: bsqlite.Database, mut item: MilestoneTask, run: i64, base: str, oid: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if base.is_empty() || (item.stage != "Review" && item.stage != "Done") { return }
+    let rows = db.query_params("SELECT result FROM git_reviews WHERE run=?", [.Int(run)])?
+    if rows.len() != 1 { return }
+    let .Some(raw) = rows.rows[0].vals[0].as_str() else { return }
+    let review = std.json.decode<MilestoneReceipt>(raw) catch { _ => return }
+    if review.base != base || review.commit != oid { return }
+    for patch in review.patches { item.files.push(patch.path.clone()) }
+    for check in review.tests { if check.pass { item.passed += 1 } }
+    item.checks = review.tests.len()
+}
+
+priv const MEMBERS: str = r#"SELECT t.id,json_extract(t.data,'$.title') AS title,
+    CASE WHEN json_extract(t.data,'$.stage')='Blocked' AND json_type(t.data,'$.paused')='true'
+         THEN 'Paused' ELSE json_extract(t.data,'$.stage') END AS stage,
+    json_extract(t.data,'$.priority') AS priority,json_extract(t.data,'$.base') AS base,
+    json_extract(t.data,'$.commit') AS oid
+    FROM task_plans a JOIN tasks t ON t.id=a.task
+    WHERE a.milestone=? AND json_extract(t.data,'$.project')=?"#
+
+priv fn milestone_summary(mut db: bsqlite.Database, project: str, requested: Option<i64>) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = if requested is .Some(id) { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+    let rows = db.query_params(r#"SELECT id,title,closed FROM milestones
+        WHERE project=?1 AND (id=?2 OR (?2 IS NULL AND closed=0))"#,
+        [bsqlite.OwnedVal.text(project),key])?
+    if rows.len() == 0 {
+        if requested.is_none() { return plan_error("No current milestone.") }
+        return plan_error("Unknown milestone for this project.")
+    }
+    let fields = rows.rows[0].vals
+    let .Some(id) = fields[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    let .Some(title) = fields[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(closed) = fields[2].as_i64() else { fail bsqlite.Error.Mismatch }
+    let summary = MilestoneSummary { id, project: project.clone(), title, closed: closed != 0,
+        counts: std.Map.new<str,i64>() }
+    let args = [bsqlite.OwnedVal.Int(id),bsqlite.OwnedVal.text(project)]
+    let counts = db.query_params("SELECT stage,count(*) FROM ($MEMBERS) GROUP BY stage ORDER BY stage",args)?
+    for row in counts.rows {
+        let .Some(stage) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(n) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+        summary.total += n
+        if stage == "Done" { summary.done = n }
+        summary.counts.insert(stage,n)
+    }
+
+    // Prioritize ongoing work, then ready cards. Approval order can differ
+    // from task creation order, so use the most recent acceptance for Done.
+    let sql = "WITH members AS ($MEMBERS) "
+    sql.push(r#"SELECT m.id,m.title,m.stage,m.priority,m.base,m.oid,
+        max(CASE WHEN e.kind='started' THEN e.seq END)
+        FROM members m LEFT JOIN events e ON e.task=m.id AND e.kind IN ('accepted','started')
+        GROUP BY m.id ORDER BY m.stage='Done',m.stage='Ready',
+        CASE WHEN m.stage='Done' THEN max(CASE WHEN e.kind='accepted' THEN e.seq END)
+             ELSE m.priority END DESC,m.id DESC LIMIT 12"#)
+    let listed = db.query_params(sql,args)?
+    for row in listed.rows {
+        let .Some(task) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(name) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(stage) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+        let priority = (row.vals[3].as_i64() ?? 0) != 0
+        let item = MilestoneTask { id: task, title: name, stage, priority }
+        if row.vals[6].as_i64() is .Some(run) && row.vals[4].as_str() is .Some(base) &&
+            row.vals[5].as_str() is .Some(oid) {
+            milestone_checks(mut db,mut item,run,base,oid)?
+        }
+        summary.tasks.push(item)
+    }
+    summary.omitted = summary.total - summary.tasks.len().to_i64()
+    std.json.encode(summary)
+}
+
+fn plan_view(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let bad = "Invalid plan request."
+    let data = std.json.decode<std.Map<str,std.json.Value>>(raw) catch { _ => return plan_error(bad) }
+    let op = (data.get_cloned("op") ?? std.json.Value.Null).as_str() ?? ""
+    let db = begin_read(path)?
+    defer bsqlite.Database.close(move db)
+    if op == "plans" && data.len() == 2 {
+        let .Some(names) = data.get_view("projects") else { return plan_error(bad) }
+        let projects = std.json.decode<Vec<str>>(names.encode()) catch { _ => return plan_error("Choose a project.") }
+        let plans = Vec.new<ProjectPlan>()
+        for project in projects {
+            if board_trim(project).is_empty() { return plan_error("Choose a project.") }
+            plans.push(load_plan(mut db,project)?)
+        }
+        return std.json.encode(plans)
+    }
+    let project = (data.get_cloned("project") ?? std.json.Value.Null).as_str() ?? ""
+    if board_trim(project).is_empty() { return plan_error("Choose a project.") }
+    if op == "plan" && data.len() == 2 { return std.json.encode(load_plan(mut db,project)?) }
+    if op != "milestone" || data.len() > 3 { return plan_error(bad) }
+    if data.len() == 2 { return milestone_summary(mut db,project,.None)? }
+    let id = (data.get_cloned("id") ?? std.json.Value.Null).as_i64() ?? 0
+    if id <= 0 { return plan_error("Invalid milestone ID.") }
+    milestone_summary(mut db,project,.Some(id))?
+}
+
+priv fn milestone_fixture(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")?
+    let _ = db.exec("CREATE TABLE project_plans(project TEXT PRIMARY KEY,rev INTEGER,brief TEXT)")?
+    let _ = db.exec("CREATE TABLE milestones(id INTEGER PRIMARY KEY,project TEXT,title TEXT,closed INTEGER)")?
+    let _ = db.exec("CREATE TABLE task_plans(task INTEGER PRIMARY KEY,milestone INTEGER)")?
+    let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT)")?
+    let _ = db.exec("CREATE TABLE git_reviews(run INTEGER PRIMARY KEY,result TEXT)")?
+    let _ = db.exec("INSERT INTO project_plans VALUES('A',5,'Private plan')")?
+    let _ = db.exec("INSERT INTO milestones VALUES(1,'A','First',1),(2,'A','Second',0)")?
+}
+
+test "plan views preserve project order and distinguish missing and invalid milestones" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            milestone_fixture(mut db)?
+        }
+        let one = plan_view("/board",r#"{"op":"plan","project":"A"}"#)?
+        let batch = plan_view("/board",r#"{"op":"plans","projects":["B","A","B"]}"#)?
+        let plans = std.json.decode<Vec<ProjectPlan>>(batch)?
+        assert plans.len() == 3 && plans[0].project == "B" && plans[2].project == "B"
+        assert plans[0].current.is_none() && plans[0].rev == 0 && plans[0].history.is_empty()
+        assert plans[1].rev == 5 && plans[1].history[0].id == 1 && std.json.encode(plans[1]) == one
+        let first = plan_view("/board",r#"{"op":"milestone","project":"A","id":1}"#)?
+        let empty = std.json.decode<MilestoneSummary>(first)?
+        assert empty.closed && empty.total == 0 && empty.tasks.is_empty() && empty.counts.len() == 0
+        assert plan_view("/board",r#"{"op":"milestone","project":"B"}"#)? == plan_error("No current milestone.")
+        assert plan_view("/board",r#"{"op":"milestone","project":"B","id":1}"#)? == plan_error("Unknown milestone for this project.")
+        for id in ["true","-1","0","1.0","\"1\"","null","9223372036854775808"] {
+            let req = "{\"op\":\"milestone\",\"project\":\"A\",\"id\":$id}"
+            assert plan_view("/board",req)? == plan_error("Invalid milestone ID.")
+        }
+        assert plan_view("/board",r#"{"op":"plan","project":"　 "}"#)? == plan_error("Choose a project.")
+    }
+}
+
+test "milestones count all stages, limit cards by approval order and show only matching checks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            milestone_fixture(mut db)?
+            let _ = db.exec(r#"INSERT INTO tasks VALUES
+                (1,'{"project":"A","stage":"Ready","title":"Pinned","priority":true}'),
+                (2,'{"project":"A","stage":"Ready","title":"Queued","priority":false}'),
+                (3,'{"project":"A","stage":"Blocked","title":"Wait","paused":true,"progress":"Private"}'),
+                (4,'{"project":"A","stage":"Review","title":"Current","base":"b","commit":"c","priority":true}'),
+                (5,'{"project":"A","stage":"Blocked","title":"Issue","paused":1}'),
+                (6,'{"project":"B","stage":"Ready","title":"Private task"}'),
+                (7,'{"project":"A","stage":"Review","title":"Stale","base":"b","commit":"c"}')"#)?
+            let _ = db.exec("INSERT INTO events VALUES(1,4,'started'),(2,7,'started'),(3,7,'started')")?
+            let receipt = r#"{"base":"b","commit":"c","patches":[{"path":"demo","diff":"Private"}],
+                              "tests":[{"pass":true,"detail":"Private"},{"pass":false}]}"#
+            let _ = db.exec_params("INSERT INTO git_reviews VALUES(1,?1),(2,?1)",[bsqlite.OwnedVal.text(receipt)])?
+            for i in 8..23 {
+                let _ = db.exec_params(r#"INSERT INTO tasks VALUES(?,
+                    '{"project":"A","stage":"Done","title":"Finished","base":"b","commit":"c"}')"#,[.Int(i.to_i64())])?
+                let _ = db.exec_params("INSERT INTO events(task,kind) VALUES(?,'accepted')",[.Int(30-i.to_i64())])?
+            }
+            let _ = db.exec("INSERT INTO task_plans SELECT id,2 FROM tasks")?
+        }
+        let raw = plan_view("/board",r#"{"op":"milestone","project":"A"}"#)?
+        assert !raw.contains("Private")
+        let summary = std.json.decode<MilestoneSummary>(raw)?
+        assert summary.id == 2 && !summary.closed && summary.total == 21 && summary.done == 15
+        assert summary.omitted == 9 && summary.counts.get("Paused")? == 1 && summary.counts.get("Blocked")? == 1
+        let ids = Vec.new<i64>()
+        for item in summary.tasks { ids.push(item.id) }
+        assert ids == [4,7,5,3,1,2,8,9,10,11,12,13]
+        let first = summary.tasks[0]
+        assert first.priority && first.files == ["demo"] && first.passed == 1 && first.checks == 2
+        assert summary.tasks[1].checks == 0 && summary.tasks[1].files.is_empty()
+    }
+}

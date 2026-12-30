@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import git_project
 import host
 
@@ -39,7 +40,7 @@ def add():
 def review(card, link="peek/README.md"):
     tid = card["id"]
     with host.transaction(True) as c:
-        host.apply(c, card, "start", edit=True, confirm=True)
+        board.apply(c, card, "start", edit=True, confirm=True)
         run = host.last_start(c, tid)
     replies = [
         {
@@ -131,8 +132,8 @@ class Documentation(unittest.TestCase):
         with patch.object(host.adapters, "live", return_value=True):
             demo = host.new("Canopy", "Demo")
             with host.transaction(True) as c:
-                started = host.apply(c, demo, "start", confirm=True)["task"]
-                host.apply(c, started, "failed", text="Not an alert")
+                started = board.apply(c, demo, "start", confirm=True)["task"]
+                board.apply(c, started, "failed", text="Not an alert")
             self.assertIsNone(host.next_alert())
             actual = review(add(), "missing.md")
         self.assertEqual(actual["previews"][0]["delivery"], "queued")
@@ -170,7 +171,7 @@ class Documentation(unittest.TestCase):
     def test_fork_keeps_history_without_replaying_parent_instructions(self):
         original = add()
         with host.transaction(True) as c:
-            host.event(c, original["id"], "guide", "Only touch Peek this time.")
+            board.event(c, original["id"], "guide", "Only touch Peek this time.")
         child = host.change(
             {
                 "op": "fork",
@@ -183,7 +184,7 @@ class Documentation(unittest.TestCase):
         self.assertNotIn("Only touch Peek", view["context"])
         self.assertTrue(any("Only touch Peek" in e["text"] for e in view["events"]))
         with host.transaction(True) as c:
-            host.event(c, child["id"], "guide", "Check the first paragraph.")
+            board.event(c, child["id"], "guide", "Check the first paragraph.")
         self.assertIn(
             "Check the first paragraph",
             host.read(f"/api/task/{child['id']}")["context"],

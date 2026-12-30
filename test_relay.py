@@ -2,11 +2,13 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 from adapters import MODELS, PROJECTS
 
@@ -79,6 +81,26 @@ class Relay(unittest.TestCase):
             thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
         infer.assert_not_called()
         self.assertEqual(self.view()["task"]["stage"], "Blocked")
+
+    def test_recovery_can_use_a_removed_worker_without_a_second_alert(self):
+        executable = host.DB.parent / "temporary-worker"
+        shutil.copy(host.WORKER, executable)
+        with (
+            executable.open("rb") as backup,
+            patch.object(host, "WORKER", executable),
+            patch.object(host, "recovery_fd", return_value=backup.fileno()),
+            patch.object(host.threading, "Thread") as thread,
+            patch.object(host, "completion") as infer,
+        ):
+            self.do("start")
+            executable.unlink()
+            args = thread.call_args.kwargs["args"]
+            host.work(*args)
+            host.work(*args)
+        infer.assert_not_called()
+        view = self.view()
+        self.assertEqual(view["task"]["stage"], "Blocked")
+        self.assertEqual(len(view["previews"]), 1)
 
     def test_premature_worker_completion_cannot_strand_a_task(self):
         # Even a cleanly exited child can speak an incompatible protocol.
@@ -154,9 +176,9 @@ class Relay(unittest.TestCase):
     def test_recall_and_direction(self):
         phrase = "the narrow size"
         with host.transaction(True) as c:
-            host.event(c, 1, "user", "Z" * 2900 + phrase + " is 320px")
+            board.event(c, 1, "user", "Z" * 2900 + phrase + " is 320px")
             for i in range(15):
-                host.event(c, 1, "assistant", "other")
+                board.event(c, 1, "assistant", "other")
         calls = []
 
         def model(worker, request):

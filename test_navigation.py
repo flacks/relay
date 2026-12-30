@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import git_project
 import host
 import parcel
@@ -23,7 +24,7 @@ CHANGES = [
 
 def replay(tid, edits, read="src/"):
     with host.transaction(True) as c:
-        host.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
+        board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
         run = host.last_start(c, tid)
     steps = [
         {"action": "history"},
@@ -86,8 +87,8 @@ class Navigation(unittest.TestCase):
     def test_recover_a_stale_checkout_edit_on_the_last_available_attempt(self):
         tid = self.tid
         with host.transaction(True) as c:
-            host.apply(c, host.task(c, tid), "assign", **host.adapters.LOCAL)
-            host.apply(c, host.task(c, tid), "start", edit=True, repair=True)
+            board.apply(c, host.task(c, tid), "assign", **host.adapters.LOCAL)
+            board.apply(c, host.task(c, tid), "start", edit=True, repair=True)
             run = host.last_start(c, tid)
 
         def replies():

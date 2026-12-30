@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import git_project
 import host
 from test_ask import REQ, SOURCE
@@ -173,7 +174,7 @@ class Cards(unittest.TestCase):
         _, reviewed = self.review()
         card = action(reviewed["task"], "fork", text="Inspect the corrected timer")
         with host.transaction(True) as db:
-            host.apply(db, card, "start", confirm=True)
+            board.apply(db, card, "start", confirm=True)
             run = host.last_start(db, card["id"])
         with patch.object(
             host,

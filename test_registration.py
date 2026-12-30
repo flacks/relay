@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import git_project
 import host
 import isolated_build
@@ -274,7 +275,7 @@ class SelectedFiles(unittest.TestCase):
             host.transaction(True) as c,
         ):
             for card in (a, b):
-                host.apply(c, card, "start", confirm=True)
+                board.apply(c, card, "start", confirm=True)
             c.execute("""CREATE TRIGGER reject_last BEFORE INSERT ON matrix_outbox
                 WHEN (SELECT count(*) FROM matrix_outbox)=1
                 BEGIN SELECT raise(ABORT,'simulated interruption'); END""")
@@ -331,7 +332,7 @@ class SelectedFiles(unittest.TestCase):
                 patch.object(host.adapters, "live", return_value=live),
                 host.transaction(True) as c,
             ):
-                host.apply(c, card, "start", confirm=True)
+                board.apply(c, card, "start", confirm=True)
             with patch.object(host.adapters, "live", return_value=not live):
                 host.init()
             preview = inspect(card)["previews"][0]
@@ -349,13 +350,13 @@ class SelectedFiles(unittest.TestCase):
         card = host.change(self.add)
         with patch.object(host.adapters, "live", return_value=True):
             with host.transaction(True) as c:
-                started = host.apply(c, card, "start", confirm=True)["task"]
+                started = board.apply(c, card, "start", confirm=True)["task"]
             with host.transaction(True) as c:
-                host.apply(c, started, "failed", text="Private failure")
+                board.apply(c, started, "failed", text="Private failure")
                 c.rollback()
             self.assertIsNone(host.next_alert())
             with host.transaction(True) as c:
-                host.apply(c, started, "passed", text="Private results")
+                board.apply(c, started, "passed", text="Private results")
         host.init()
         with (
             patch.object(host.adapters, "send_matrix", return_value=True) as send,

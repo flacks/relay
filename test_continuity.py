@@ -2,6 +2,7 @@
 
 import unittest
 
+import board_fixture as board
 import host
 import test_retrieval as fixtures
 from test_retrieval import PROJECT, action, link, view
@@ -136,10 +137,13 @@ class Continuity(unittest.TestCase):
         paused = action(self.new("Check layout"), "checkpoint", text="Keep margins")
         with host.transaction(True) as c:
             for card, op in [(blocked, "failed"), (paused, "stop")]:
-                run = host.apply(c, card, "start", confirm=True)["task"]
-                host.event(c, card["id"], "read", "PRIVATE FILE")
-                saved = host.apply(c, run, "observed", text="PRIVATE OUTPUT")["task"]
-                host.apply(c, saved, op, text="PRIVATE REASON")
+                run = board.apply(c, card, "start", confirm=True)["task"]
+                read = {"kind": "read", "text": "PRIVATE FILE"}
+                board.event(c, card["id"], **read)
+                saved = board.apply(
+                    c, run, "observed", text="PRIVATE OUTPUT", events=[read]
+                )["task"]
+                board.apply(c, saved, op, text="PRIVATE REASON")
         packet = host.handoff(project=PROJECT)
         self.assertEqual(
             [row["kind"] for row in packet["sources"]], ["Blocked", "Paused"]

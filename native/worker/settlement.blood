@@ -1,0 +1,106 @@
+namespace relay
+
+// Only the worker chooses an effect and writes task state. History and the
+// registered scope preview are observations supplied by the trusted host.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Observation {
+    history: str = ""
+    preview: str = ""
+    failure: str = ""
+}
+
+fn recent_tools(mut db: bsqlite.Database, id: i64, run: i64) -> Vec<Event>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(r#"SELECT kind, CASE WHEN kind IN ('read','edit')
+        THEN substr(text,1,96) ELSE '' END FROM events WHERE task=? AND seq>?
+        AND kind IN ('list','read','search','recall','history','edit')
+        ORDER BY seq DESC LIMIT 24"#,[.Int(id),.Int(run)])?
+    let tools: Vec<Event> = []
+    for row in rows.rows {
+        let .Some(kind) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(text) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        tools.push(Event { kind, text })
+    }
+    tools
+}
+
+priv fn observe(d: Decision, grants: Grants) -> Observation
+    needs { std.sys.Stdio } fails { bsqlite.Error } {
+    if d.effect == "history" {
+        send_frame(r#"{"op":"history"}"#)?
+    } else if d.effect == "scope-request" {
+        for target in d.step.paths {
+            if !grants.inspected.contains(target) {
+                return Observation { failure: "Read each additional target during this run before requesting it." }
+            }
+        }
+        let paths = std.json.encode(d.step.paths)
+        let reason = std.json.encode(d.step.summary)
+        send_frame("{\"op\":\"scope-request\",\"paths\":$paths,\"reason\":$reason}")?
+    } else {
+        if !d.effect.is_empty() && d.effect != "retry" { fail bsqlite.Error.Mismatch }
+        return Observation {}
+    }
+    let value = std.json.decode<Observation>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    if d.effect == "history" {
+        if value.history.is_empty() || !value.failure.is_empty() || !value.preview.is_empty() {
+            fail bsqlite.Error.Mismatch
+        }
+    } else if !value.history.is_empty() || value.preview.is_empty() == value.failure.is_empty() {
+        fail bsqlite.Error.Mismatch
+    }
+    value
+}
+
+priv fn save_scope_request(mut db: bsqlite.Database, job: Task, value: Observation, mut d: Decision)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !value.failure.is_empty() {
+        d = act(Input { op: "failed", task: job.clone(), rev: job.rev, text: value.failure.clone() })
+        return
+    }
+    let pending = std.json.decode<PendingScope>(value.preview) catch { _ => fail bsqlite.Error.Mismatch }
+    let expected = d.step.paths.clone()
+    expected.sort()
+    if pending.version.len() != 64 || pending.paths.len() != expected.len() { fail bsqlite.Error.Mismatch }
+    for i in 0..expected.len() {
+        if pending.paths[i].path != expected[i] { fail bsqlite.Error.Mismatch }
+    }
+    let n = db.exec_params("INSERT INTO scope_requests(task,data) VALUES(?,?)",
+        [.Int(job.id.to_i64()),bsqlite.OwnedVal.text(value.preview)])?
+    if n != 1 { fail bsqlite.Error.Mismatch }
+    d.task.pendingScope = pending.version
+}
+
+// No open transaction across a pipe exchange. A stop or replacement wins.
+// Guidance during a call consumes that call but never advances its checkpoint.
+fn settle(path: str, run: i64, job: Task, head: Checkpoint, files: str, grants: Grants,
+    move result: TurnResult, notify: bool) -> TurnResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    if result.state != "host" && result.state != "stale" { fail bsqlite.Error.Mismatch }
+    let d = result.decision
+    if !d.error.is_empty() { fail bsqlite.Error.Mismatch }
+    let value = observe(d,grants)?
+    let id = job.id.to_i64()
+    let db = begin_write(path,job.id)?
+    defer bsqlite.Database.close(move db)
+    let .Some(current) = active_task(mut db,id,run)? else { return finished(false) }
+    if current.rev != job.rev {
+        d = act(Input { op: "redirect", rev: current.rev, task: current.clone(), events: recent_tools(mut db,id,run)? })
+    } else {
+        if result.state != "host" || !matches_turn(mut db,current,job,head)? ||
+            !files_match(mut db,id,files)? { fail bsqlite.Error.Mismatch }
+        save_checkpoint(mut db,id,head)?
+        if d.effect == "scope-request" { save_scope_request(mut db,job,value,mut d)? }
+    }
+    let queued = record_step(mut db,current,d,notify)?
+    if d.effect == "history" {
+        let evidence = act(Input { op: "observed", task: d.task.clone(), rev: d.task.rev,
+            text: value.history, events: recent_tools(mut db,id,run)? })
+        if evidence.effect != "generate" { fail bsqlite.Error.Mismatch }
+        let _ = record_step(mut db,d.task,evidence,false)?
+    }
+    let _ = db.exec("COMMIT")?
+    if d.task.stage == "Working" { return TurnResult { state: "continue" } }
+    finished(queued)
+}

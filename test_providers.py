@@ -29,6 +29,90 @@ DEVICE = {
 }
 
 
+class Routing(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                RELAY_CODEX_SOCKET="",
+                RELAY_STRATA="mock",
+                RELAY_SUBQ_URL="",
+            )
+        )
+        self.enterContext(patch.object(adapters, "_CACHE", {}))
+        self.connect = self.enterContext(patch.object(codex_rpc, "connect"))
+        self.client = self.connect.return_value.__enter__.return_value
+        self.http = self.enterContext(patch.object(adapters.provider_http, "request"))
+
+    def test_catalog_and_cached_policy_receive_only_route_metadata(self):
+        adapters._policy.cache_clear()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            catalog = adapters.catalog()
+            self.assertEqual(catalog["default"], adapters.DEFAULT)
+            self.assertEqual(
+                [r["model"] for r in catalog["models"]],
+                [*adapters.MODELS["openai"], adapters.STRATA, "subq-savant-1.5"],
+            )
+            self.assertEqual(catalog["models"][:2], adapters.astra())
+            self.assertTrue(all(not r["live"] for r in catalog["models"]))
+            for prompt in ["private first", "private second"]:
+                result = adapters.completion(
+                    "openai", {**adapters.DEFAULT, "input": prompt}
+                )
+                self.assertIn("Simulated", json.loads(result)["summary"])
+            calls = [
+                c
+                for c in run.call_args_list
+                if json.loads(c.kwargs["input"])["op"] == "select"
+            ]
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn(b"private", calls[0].kwargs["input"])
+            self.assertEqual(calls[0].kwargs["env"], {"LANG": "C.UTF-8"})
+        self.connect.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_endpoint_changes_require_an_exact_boolean(self):
+        for value in (False, True):
+            os.environ["RELAY_SUBQ_URL"] = "https://unused.invalid" if value else ""
+            adapters.check_route("subq", {"expectedLive": value})
+            for wrong in (not value, int(value), None, "true", [], {}):
+                with self.assertRaisesRegex(ValueError, "destination"):
+                    adapters.check_route("subq", {"expectedLive": wrong})
+        with self.assertRaisesRegex(ValueError, "destination"):
+            adapters.check_route("subq", {})
+        self.http.assert_not_called()
+
+    def test_live_capabilities_cannot_be_supplied_by_the_request(self):
+        request = {
+            **adapters.DEFAULT,
+            "input": "Private",
+            "models": adapters.astra(),
+            "openai": False,
+        }
+        offered = dict(
+            request["models"][0], live=True, efforts=["ultra"], speeds=["standard"]
+        )
+        os.environ["RELAY_CODEX_SOCKET"] = "/fixture"
+        self.client.models.return_value = [offered]
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            adapters.completion("openai", request)
+        self.client.complete.assert_not_called()
+        self.client.complete.return_value = "OK"
+        request["effort"] = "ultra"
+        self.assertEqual(adapters.completion("openai", request), "OK")
+        self.client.models.assert_called_once()
+        self.client.complete.assert_called_once_with(
+            request["model"], "ultra", "standard", "Private", on_open=None
+        )
+
+        adapters._CACHE.clear()
+        self.client.models.side_effect = codex_rpc.Unavailable()
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            adapters.completion("openai", request)
+        self.client.complete.assert_called_once()
+        self.http.assert_not_called()
+
+
 class Providers(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

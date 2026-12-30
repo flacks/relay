@@ -40,7 +40,7 @@ BASE_FILES = [
     "package.blood",
     "parcel.py",
     "project_bundle.py",
-    "project_plan.py",
+    "board_fixture.py",
     "learning.py",
     "library.blood",
     "library.py",
@@ -166,6 +166,8 @@ NATIVE_FILES = [
     "native/worker/approval.blood",
     "native/worker/cards.blood",
     "native/worker/plan.blood",
+    "native/worker/milestones.blood",
+    "native/worker/settlement.blood",
     "native/worker/detail.blood",
     "native/worker/packet.blood",
     "native/worker/citations.blood",
@@ -203,6 +205,7 @@ PREVIOUS_FILES = [
     "subq_checks.py",
     "reviews.py",
     "continuity.py",
+    "project_plan.py",
 ]
 
 ROUTES = {

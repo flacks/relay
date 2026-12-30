@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 import source_ask
 
@@ -241,7 +242,7 @@ class SourceTask(unittest.TestCase):
             with self.assertRaises(ValueError):
                 host.change(dict(bad, id=tid, rev=0))
         with host.transaction(True) as c:
-            host.apply(c, card, "start")
+            board.apply(c, card, "start")
             run = host.last_start(c, tid)
         answer = json.dumps({"action": "finish", "summary": "The cost is 400."})
         with (

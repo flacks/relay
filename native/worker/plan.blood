@@ -12,8 +12,7 @@ struct ProjectPlan {
     history: Vec<Milestone> = []
 }
 
-// Keep the project overview and its task counts on the same snapshot as
-// the change. The extended milestone summary stays with the review reader.
+// Read the project overview and its counts on the caller's snapshot.
 fn load_plan(mut db: bsqlite.Database, project: str) -> ProjectPlan
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let plan = ProjectPlan { project: project.clone() }
@@ -98,7 +97,7 @@ fn attach_plan(mut db: bsqlite.Database, id: i64, project: str, rev: i64) -> str
     ""
 }
 
-priv fn plan_error(message: str) -> str {
+fn plan_error(message: str) -> str {
     "{\"error\":${std.json.encode(message)}}"
 }
 

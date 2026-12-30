@@ -13,13 +13,20 @@ fn git_commit(repo: str, tree: str, base: str, title: str) -> str
     run_git(repo,["commit-tree",tree.clone(),"-p",base.clone()],"$title\n")?
 }
 
+// The seed label can include a private project name.
+fn git_seed_commit(repo: str, title: str) -> str needs { std.sys.Process } fails { GitError } {
+    if title.is_empty() || title.len() > 4096 || title.contains("\u{0}") ||
+        title.contains("\n") || title.contains("\r") { fail GitError.Failed }
+    run_git(repo,["commit","-q","-F","-"],"$title\n")?
+}
+
 // Python launches this helper with only GIT_ENV, including the trusted PATH
 // and local commit identity. Never pass the private request stream to Git.
 priv fn run_git(repo: str, args: Vec<str>, message: str) -> str
     needs { std.sys.Process } fails { GitError } {
     if repo.is_empty() { fail GitError.Failed }
     let cmd = std.sys.command("git")
-    cmd.args = ["-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "-C", repo.clone()]
+    cmd.args = ["--no-pager","--no-replace-objects","--no-lazy-fetch","-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "-C", repo.clone()]
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = 10_000_000_000
     let pipes = std.sys.SpawnOptions.piped()

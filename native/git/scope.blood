@@ -1,0 +1,119 @@
+namespace review
+
+@derive(std.Json)
+priv struct Expansion {
+    base: str
+    files: std.Map<str,str>
+    references: std.Map<str,str>
+    paths: Vec<str>
+    originals: std.Map<str,str>
+    expandable: Vec<str>
+    internal: bool
+}
+
+@derive(std.Json)
+priv struct Addition { path: str, bytes: u64 }
+
+@derive(std.Json)
+priv struct Expanded {
+    key: str
+    targets: std.Map<str,str>
+    remaining: std.Map<str,str>
+    seed: std.Map<str,str>
+    paths: Vec<Addition>
+    totalBytes: u64
+}
+
+priv fn editable(body: str) -> bool {
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == 127 || (b < 32 && b != 9 && b != 10) { return false }
+    }
+    true
+}
+
+// Positions are part of the saved scope format. The host supplies the
+// ordered list of files covered by its isolated Relay build profiles.
+priv fn relay_key(names: Vec<str>, allowed: Vec<str>) -> str {
+    if allowed.len() != 6 || names.is_empty() { return "" }
+    let key = "expanded-"
+    let count: u64 = 0
+    for name in allowed {
+        if names.contains(name) {
+            key.push("1")
+            count += 1
+        } else { key.push("0") }
+    }
+    if count == names.len() { key } else { "" }
+}
+
+fn expand_scope(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
+    let job = std.json.decode<Expansion>(raw) catch { _ => return rejected("Invalid scope request.") }
+    if !oid(job.base) || job.files.is_empty() || job.paths.is_empty() || job.paths.len() > 4 {
+        return rejected("Choose distinct read-only files from this task.")
+    }
+    if !job.internal {
+        for name in job.references.keys_view() {
+            if job.originals.get_view(name) != job.references.get_view(name) {
+                return rejected("The registered reference files changed.")
+            }
+        }
+    }
+    let targets = job.files.clone()
+    let additions = Vec.new<Addition>()
+    // Keep existing entries in their original order for versioned approvals.
+    job.paths.sort()
+    for name in job.paths {
+        if !safe_path(name) || targets.contains(name) {
+            return rejected("Choose distinct read-only files from this task.")
+        }
+        let .Some(body) = job.references.shift_remove(name) else {
+            return rejected("Choose distinct read-only files from this task.")
+        }
+        additions.push(Addition { path: name.clone(), bytes: body.len() })
+        targets.insert(name.clone(),move body)
+    }
+    let names = targets.keys()
+    let seed = std.Map.new<str,str>()
+    let key = if job.internal {
+        let bits = relay_key(names,job.expandable)
+        if bits.is_empty() { return rejected("No isolated checks registered for this file.") }
+        bits
+    } else {
+        let id = selection_id(names) catch { _ => return rejected("Choose up to eight eligible files.") }
+        "ranges-$id"
+    }
+    let total: u64 = 0
+    for name in names {
+        let .Some(body) = targets.get_view(name) else { fail GitError.Failed }
+        total += name.len() + body.len()
+        if total > 131072 || !editable(body) {
+            return rejected("Keep the combined edit targets within 128 KiB of LF text.")
+        }
+        let existing = job.files.contains(name)
+        if job.internal && existing { continue }
+        let original = if job.internal { body.to_owned() } else {
+            let .Some(value) = job.originals.get_view(name) else { return rejected("The registered files changed.") }
+            seed.insert(name.clone(),value.to_owned())
+            value.to_owned()
+        }
+        // New external checkouts must start at the registered revision.
+        // Preserve in-progress edits in targets, never in the seed commit.
+        if job.internal || existing {
+            if !safe_path(name) || git(repo,["--git-dir=.git","cat-file","blob","${job.base}:$name"])? != original {
+                if job.internal { return rejected("Additional files must match this task's build inputs.") }
+                return rejected("Expand from the registered revision before committing this fork.")
+            }
+        }
+    }
+    std.json.encode(Expanded { key, targets, remaining: job.references, seed, paths: additions, totalBytes: total })
+}
+
+test "scope flags follow registered order and edit targets must be LF text" {
+    let names: Vec<str> = ["a","b","c","d","e","f"]
+    assert relay_key(["e","b"],names) == "expanded-010010"
+    assert relay_key(["e","z"],names).is_empty()
+    assert editable("📖\tline\n")
+    assert !editable("line\r\n")
+    assert !editable("\u{7f}")
+}

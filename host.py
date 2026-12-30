@@ -381,34 +381,13 @@ def registration_matches(t, bundle, files):
     return True
 
 
-def expansion(c, t, paths, reason):
-    """Resolve names only against the saved task and trusted check profiles."""
-    refs = saved_repository(c, t)
-    files = json.loads(
-        c.execute("SELECT files FROM tasks WHERE id=?", (t["id"],)).fetchone()[0]
-    )
-    if (
-        not 1 <= len(paths) <= 4
-        or len(set(paths)) != len(paths)
-        or not set(paths) <= refs.keys() - files.keys()
-    ):
-        raise ValueError("Choose distinct read-only files from this task.")
-    paths = sorted(paths)
-    additions = {p: refs[p] for p in paths}
-    targets = files | additions
+def expansion(t, files, refs, paths, reason):
+    """Check the current registration, then resolve only saved file contents."""
     project = t["project"]
-    repo = git_project.task_repository(DB.parent, t)
-    if project == git_project.CODE:
-        if not set(targets) <= set(git_project.EXPANDABLE):
-            raise ValueError("No isolated checks registered for this file.")
-        key = git_project.expansion_key(targets)
-        if any(
-            git_project.git(repo, "show", t["base"] + ":" + p) != refs[p] for p in paths
-        ):
-            raise ValueError("Additional files must match this task's build inputs.")
-        seed = None
-    elif git_project.selected(t["scope"]):
-        key = project_bundle.ranges_scope(targets)
+    originals = {}
+    if project != git_project.CODE:
+        if not git_project.selected(t["scope"]):
+            raise ValueError("This project has fixed edit targets.")
         bundle = PROJECT_BUNDLES.get(project)
         if (
             not registration_matches(t, bundle, files)
@@ -418,42 +397,19 @@ def expansion(c, t, paths, reason):
                 "Registration changed. Create a task on the current snapshot."
             )
         originals = bundle["files"] | bundle.get("references", {})
-        if any(originals.get(p) != body for p, body in refs.items()):
-            raise ValueError("The registered reference files changed.")
-        # An expanded checkout has a different path set. Never silently
-        # include a prior fork's accepted commit in its next review diff.
-        if any(
-            git_project.git(repo, "show", t["base"] + ":" + p) != originals.get(p)
-            for p in files
-        ):
-            raise ValueError(
-                "Expand from the registered revision before committing this fork."
-            )
-        seed = {p: originals[p] for p in sorted(targets)}
-    else:
-        raise ValueError("This project has fixed edit targets.")
-    if not valid_edit(project, targets, key):
-        raise ValueError("Keep the combined edit targets within 128 KiB of LF text.")
+    plan = git_project.expand(DB.parent, t, files, refs, paths, originals)
+    targets = plan["targets"]
+    # Preserve the compact JSON binding of pre-upgrade requests, including
+    # insertion order. Only the host chooses a check profile.
     preview = {
-        "paths": [{"path": p, "bytes": len(refs[p].encode())} for p in paths],
+        "paths": plan["paths"],
         "reason": reason,
-        "scope": git_project.scope_info({**t, "scope": key}, targets),
-        "totalBytes": sum(
-            len(p.encode()) + len(text.encode()) for p, text in targets.items()
-        ),
+        "scope": git_project.scope_info({**t, "scope": plan["key"]}, targets),
+        "totalBytes": plan["totalBytes"],
     }
     binding = [t["id"], t["base"], t["scope"], t["repository"], targets, preview]
     preview["version"] = hashlib.sha256(dump(binding).encode()).hexdigest()
-    return preview, targets, seed, {p: v for p, v in refs.items() if p not in additions}
-
-
-def pending_scope(c, t):
-    if not t.get("pendingScope"):
-        return None
-    row = c.execute(
-        "SELECT data FROM scope_requests WHERE task=?", (t["id"],)
-    ).fetchone()
-    return check_scope(t, json.loads(row[0]) if row else None)
+    return preview, plan
 
 
 def check_scope(t, preview):
@@ -466,41 +422,56 @@ def check_scope(t, preview):
     return preview
 
 
-def decide_scope(c, t, data):
-    preview = pending_scope(c, t)
+def decide_scope(data):
     if (
-        not preview
-        or set(data) != {"op", "id", "rev", "version"}
+        set(data) != {"op", "id", "rev", "version"}
         or type(data["id"]) is not int
         or type(data["rev"]) is not int
-        or data["version"] != preview["version"]
     ):
         raise ValueError("Reopen the task and check the current scope request.")
-    paths = [row["path"] for row in preview["paths"]]
-    direction = "Declined. Keep these files read-only and do not request them again"
-    if data["op"] == "approve-scope":
-        project, revision = t["project"], t["sourceRev"]
-        fresh, files, seed, remaining = expansion(c, t, paths, preview["reason"])
-        if fresh["version"] != preview["version"]:
-            raise ValueError("Scope changed. Review the request again.")
-        key = fresh["scope"]["id"]
-        if seed is not None:
-            t["base"] = git_project.seed(DB.parent, project, revision, seed, key)
-            t["registration"] = t.get("registration") or t["scope"]
-        t["scope"] = key
-        t["repository"] = ""
-        if remaining:
-            t["repository"] = repository_version(project, revision, key, remaining)
-            c.execute(
-                "INSERT OR IGNORE INTO repository_snapshots VALUES(?,?)",
-                (t["repository"], dump(remaining)),
-            )
-        c.execute("UPDATE tasks SET files=? WHERE id=?", (dump(files), t["id"]))
-        direction = (
-            "Approved as additional targets. Read again before editing in edit mode"
+    with transaction() as c:
+        row = c.execute(
+            """SELECT t.data,t.files,s.data AS pending
+            FROM tasks t JOIN scope_requests s ON s.task=t.id WHERE t.id=?""",
+            (data["id"],),
+        ).fetchone()
+        if not row:
+            raise ValueError("Missing scope request.")
+        t = decode_task(row["data"])
+        preview = check_scope(t, json.loads(row["pending"]))
+        if (
+            not preview
+            or data["rev"] != t["rev"]
+            or data["version"] != preview["version"]
+        ):
+            raise ValueError("Reopen the task and check the current scope request.")
+        request = {**data, **row}
+        approve = data["op"] == "approve-scope"
+        if approve:
+            refs = saved_repository(c, t)
+    # No Git operations under the write lock. The worker compares the
+    # checked rows byte-for-byte before consuming this exact request.
+    if approve:
+        paths = [item["path"] for item in preview["paths"]]
+        fresh, plan = expansion(
+            t, json.loads(row["files"]), refs, paths, preview["reason"]
         )
-    c.execute("DELETE FROM scope_requests WHERE task=?", (t["id"],))
-    return apply(c, t, data["op"], text=direction + " — " + ", ".join(paths))["task"]
+        if dump(fresh) != row["pending"]:
+            raise ValueError("Scope changed. Review the request again.")
+        project, revision, key = t["project"], t["sourceRev"], plan["key"]
+        request.update(key=key, targets=dump(plan["targets"]), references=dump(refs))
+        if plan["seed"]:
+            request["base"] = git_project.seed(
+                DB.parent, project, revision, plan["seed"], key
+            )
+        remaining = plan["remaining"]
+        if remaining:
+            request.update(
+                repository=repository_version(project, revision, key, remaining),
+                remaining=dump(remaining),
+            )
+    with WORKER_LOCK:
+        return invoke([require_worker(), DB, "scope"], request)["task"]
 
 
 def prepare(
@@ -800,7 +771,12 @@ def record(c, t, op, d, inspected=()):
                 raise ValueError(
                     "Read each additional target during this run before requesting it."
                 )
-            preview, *_ = expansion(c, t, step["paths"], step["summary"])
+            files = json.loads(
+                c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+            )
+            preview, _ = expansion(
+                t, files, saved_repository(c, t), step["paths"], step["summary"]
+            )
         except ValueError as exc:
             return apply(c, t, "failed", text=str(exc))
         d["task"]["pendingScope"] = preview["version"]
@@ -1060,6 +1036,8 @@ def change(data):
             repository=data.get("repository", ""),
             plan_rev=data.get("planRev"),
         )
+    if op in ("approve-scope", "deny-scope"):
+        return decide_scope(data)
     if op in ("fork", "accept"):
         return review_action(data)
     if op in ("plan", "close-milestone"):
@@ -1136,8 +1114,6 @@ def change(data):
         t = task(c, tid)
         if data["rev"] != t["rev"]:
             raise ValueError("Task changed. Refresh and try again.")
-        if op in ("approve-scope", "deny-scope"):
-            return decide_scope(c, t, data)
         if op == "rate-guide":
             guides.rate(c, t, data)
             return t

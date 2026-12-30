@@ -48,6 +48,8 @@ class Source(unittest.TestCase):
             base = git("rev-parse", "HEAD").strip()
             (repo / "hello.blood").write_text("fn changed() {}\n")
             git("commit", "-qam", "Second version")
+            # Local replacement refs must not change either the tree or history.
+            git("replace", base, "HEAD")
             (repo / "hello.blood").write_text("Not yet committed.")
             (repo / "untracked.txt").write_text("Untracked.")
             before = git("status", "--porcelain")
@@ -92,7 +94,8 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(set(latest)), 135)
+        self.assertEqual(len(latest), 140)
+        self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
             "source_ask.py",
@@ -102,10 +105,14 @@ class Source(unittest.TestCase):
             "test_codex_rpc.py",
             "provider_http.py",
             "native/http/main.blood",
+            "native/git/seed.blood",
+            "native/git/history.blood",
+            "native/git/scope.blood",
             "native/git/checkout.blood",
             "native/git/objects.blood",
             "native/git/process.blood",
             "test_checkout.py",
+            "test_repository.py",
             "native/http/transport.blood",
             "test_http.py",
             "test_sessions.py",
@@ -122,6 +129,7 @@ class Source(unittest.TestCase):
             "native/worker/detail.blood",
             "native/worker/actions.blood",
             "native/worker/history.blood",
+            "native/worker/scope.blood",
             "native/worker/activity.blood",
             "native/worker/drive.blood",
             "native/worker/grants.blood",

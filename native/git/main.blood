@@ -48,6 +48,9 @@ priv fn dispatch(repo: str, action: str) -> str
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { GitError } {
     let raw = frame()?
     match action {
+        "seed" => seed(repo,raw)?,
+        "history" => history(repo,raw)?,
+        "scope" => expand_scope(repo,raw)?,
         "compare" => compare(repo, raw)?,
         "pin" | "confirm" | "patch" => review_objects(repo,action,raw),
         _ => rejected("Unknown review operation.")

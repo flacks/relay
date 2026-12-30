@@ -1,0 +1,144 @@
+namespace review
+
+@derive(std.Json)
+priv struct HistoryRequest { tip: str, paths: Vec<str>, selection: str }
+
+@derive(std.Json)
+priv struct HistoryCommit { oid: str, title: str, paths: Vec<str> = [] }
+
+priv fn separator(b: u8) -> bool {
+    b == 47 || b == 95 || b == 46 || b == 45
+}
+
+// Keep project_bundle.file_paths semantics, including word boundaries in
+// directory names. These checks apply to user selections, not static manifests.
+priv fn selectable(name: str) -> bool {
+    if !safe_path(name) { return false }
+    let lower = std.text.lower(name)
+    let text = false
+    for suffix in [".blood",".c",".cc",".cpp",".css",".go",".h",".hpp",".html",".java",".js",".json",
+        ".jsx",".kt",".lua",".md",".mjs",".nix",".py",".rb",".rs",".rst",".sh",".sql",".swift",
+        ".toml",".ts",".tsx",".txt",".xml",".yaml",".yml",".zig"] {
+        if lower.ends_with(suffix) { text = true; break }
+    }
+    if !text { return false }
+    for i in 0..lower.len() {
+        if i != 0 && !separator(lower.byte(i-1)) { continue }
+        for word in ["apikey","apikeys","api-key","api-keys","api_key","api_keys","auth","credential",
+            "credentials","id_rsa","id_ed25519","oauth","passwd","password","passwords","privatekey",
+            "privatekeys","private-key","private-keys","private_key","private_keys","secret","secrets",
+            "service-account","service_account","serviceaccount","token","tokens"] {
+            let end = i + word.len()
+            if lower[i..lower.len()].starts_with(word) && (end == lower.len() || separator(lower.byte(end))) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Both files- and ranges- scopes bind to the sorted, NUL-separated paths.
+fn selection_id(paths: Vec<str>) -> str fails { GitError } {
+    if paths.is_empty() || paths.len() > 8 { fail GitError.Failed }
+    let names = Vec.new<str>()
+    for path in paths {
+        if !selectable(path) { fail GitError.Failed }
+        for other in names {
+            if path == other || path.starts_with("$other/") || other.starts_with("$path/") { fail GitError.Failed }
+        }
+        names.push(path.clone())
+    }
+    names.sort()
+    let digest = std.crypto.sha256(std.bytes.of_str(std.text.join(names,"\u{0}")))
+    std.enc.hex_str(digest[0..8])
+}
+
+priv fn selected_history_paths(repo: str, selection: str) -> Vec<str>
+    needs { std.sys.Process } fails { GitError } {
+    let entries = git(repo,["--no-optional-locks","ls-tree","-r","--full-tree","refs/heads/main"])?
+    let paths = Vec.new<str>()
+    for entry in entries.lines() {
+        let parts = entry.split_once("\t") catch { _ => fail GitError.Failed }
+        if !parts.before.starts_with("100644 blob ") || paths.len() >= 8 { fail GitError.Failed }
+        paths.push(parts.after.clone())
+    }
+    let id = selection_id(paths)?
+    if selection != "files-$id" && selection != "ranges-$id" { fail GitError.Failed }
+    paths
+}
+
+priv fn history_title(subject: str) -> str {
+    let end: u64 = 0
+    for _ in 0..240 {
+        if end == subject.len() { break }
+        let ch = std.text.decode_char(subject,end)
+        let c = ch.c
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233 { break }
+        end += ch.len
+    }
+    subject[0..end].clone()
+}
+
+// Only emit commits with a path in the exact list. Git can also match
+// descendants of a path that was a directory in an older revision.
+priv fn recent_commits(repo: str, tip: str, paths: Vec<str>) -> Vec<HistoryCommit>
+    needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["--no-optional-locks","log","-8","--format=%H%x00%s","--name-only",
+        "--no-notes","--no-decorate","--no-show-signature","--no-color","--no-ext-diff",
+        "--no-textconv","--no-renames",tip.clone(),"--"]
+    for path in paths { args.push(path.clone()) }
+    let log = git(repo,args)?
+    let rows = Vec.new<HistoryCommit>()
+    let current = HistoryCommit { oid: "", title: "" }
+    for line in log.lines() {
+        if line.contains("\u{0}") {
+            if !current.paths.is_empty() { rows.push(current) }
+            let head = line.split_once("\u{0}") catch { _ => fail GitError.Failed }
+            if rows.len() >= 8 || !oid(head.before) { fail GitError.Failed }
+            current = HistoryCommit { oid: head.before.clone(), title: history_title(head.after) }
+        } else if !current.oid.is_empty() && paths.contains(line) {
+            current.paths.push(line.clone())
+        }
+    }
+    if !current.paths.is_empty() { rows.push(current) }
+    rows
+}
+
+fn history(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
+    let req = std.json.decode<HistoryRequest>(raw) catch { _ => return rejected("Invalid history request.") }
+    // A missing repository must not borrow history from a parent checkout.
+    if !oid(req.tip) || git(repo,["--no-optional-locks","rev-parse","--show-prefix","--verify",
+        "${req.tip}^{commit}"])? != "\n${req.tip}\n" {
+        return rejected("Missing task revision.")
+    }
+    let paths = req.paths
+    if !req.selection.is_empty() {
+        if !paths.is_empty() { return rejected("Unexpected history paths.") }
+        paths = selected_history_paths(repo,req.selection) catch {
+            _ => return rejected("Selected paths differ from the saved project scope.")
+        }
+    }
+    if paths.is_empty() { return rejected("Missing history paths.") }
+    for path in paths { if !safe_path(path) { return rejected("Invalid history path.") } }
+    let rows = recent_commits(repo,req.tip,paths)?
+    "{\"history\":${std.json.encode(rows)}}"
+}
+
+test "project selection validates names, conflicts and the exact sorted fingerprint" {
+    assert selection_id(["Z.txt","A.py"])? == "2aab5da1acb85746"
+    assert selection_id(["A.py","Z.txt"])? == "2aab5da1acb85746"
+    assert selectable("src/authorization.CPP")
+    for path in ["apiKey.ts","docs/TOKENS/example.md","id_ed25519.txt","private-key/app.go",
+        "service_account.json","config.env","../notes.md"] {
+        assert !selectable(path)
+    }
+    assert (try selection_id(["a.py","a.py"])).is_err()
+    assert (try selection_id(["a.py/b.py","a.py"])).is_err()
+}
+
+test "history subjects count Unicode code points, stopping at a line break" {
+    let title = ""
+    for _ in 0..240 { title.push("桜") }
+    assert history_title("$title!") == title
+    assert history_title("hello\u{2028}second") == "hello"
+}

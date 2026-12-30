@@ -1,0 +1,85 @@
+namespace relay
+
+// The board supplies only the decision and a version. Preparation fills the
+// remaining fields privately, using the saved task and registered inputs.
+@derive(std.Json)
+priv struct ScopeDecision {
+    id: i64
+    op: str
+    rev: i64
+    version: str
+    data: str
+    files: str
+    pending: str
+    references: str = ""
+    key: str = ""
+    base: str = ""
+    targets: str = ""
+    repository: str = ""
+    remaining: str = ""
+}
+
+@derive(std.Json)
+priv struct ScopePath { path: str }
+
+@derive(std.Json)
+priv struct PendingScope { paths: Vec<ScopePath>, version: str }
+
+fn decide_scope(path: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let a = std.json.decode<ScopeDecision>(raw) catch { _ => return action_error("Invalid scope decision.") }
+    let id = a.id
+    let approve = a.op == "approve-scope"
+    let stale = "Scope changed. Review the request again."
+    if id <= 0 || a.rev < 0 || a.version.is_empty() || (!approve && a.op != "deny-scope") {
+        return action_error(stale)
+    }
+    let db = begin_write(path,id.to_u64())?
+    defer bsqlite.Database.close(move db)
+    let matchRows = db.query_params(r#"SELECT 1 FROM tasks t JOIN scope_requests s ON s.task=t.id
+        WHERE t.id=? AND t.data=? AND t.files=? AND s.data=?"#,
+        [.Int(id),bsqlite.OwnedVal.text(a.data),bsqlite.OwnedVal.text(a.files),bsqlite.OwnedVal.text(a.pending)])?
+    if matchRows.len() != 1 { return action_error(stale) }
+    let job = stored_task(a.data)?
+    let pending = std.json.decode<PendingScope>(a.pending) catch { _ => return action_error(stale) }
+    if job.id != id.to_u64() || job.rev != a.rev.to_u64() || job.pendingScope != a.version ||
+        pending.version != a.version || pending.paths.is_empty() || pending.paths.len() > 4 {
+        return action_error(stale)
+    }
+    let paths = Vec.new<str>()
+    for row in pending.paths { paths.push(row.path.clone()) }
+    let files = a.files.clone()
+    let direction = "Declined. Keep these files read-only and do not request them again"
+    if approve {
+        if a.key.is_empty() || a.targets.is_empty() || a.references.is_empty() ||
+            a.repository.is_empty() != a.remaining.is_empty() { return action_error(stale) }
+        if !save_references(mut db,job.repository,a.references,false)? { return action_error(stale) }
+        if !a.base.is_empty() {
+            if job.registration.is_empty() { job.registration = job.scope.clone() }
+            job.base = a.base.clone()
+        }
+        job.scope = a.key.clone()
+        job.repository = a.repository.clone()
+        if !a.repository.is_empty() && !save_references(mut db,a.repository,a.remaining,true)? {
+            return action_error(stale)
+        }
+        files = a.targets.clone()
+        direction = "Approved as additional targets. Read again before editing in edit mode"
+    }
+    let names = std.text.join(paths,", ")
+    let text = "$direction — $names"
+    let d = act(Input { op: a.op.clone(), task: job.clone(), rev: job.rev, text })
+    if !d.error.is_empty() { return action_error(d.error) }
+    let kind = if approve { "scope-approved" } else { "scope-denied" }
+    if d.kind != kind || d.task.id != job.id || d.task.rev != job.rev + 1 || d.task.stage != "Ready" ||
+        !d.task.pendingScope.is_empty() || !d.alert.is_empty() || !d.launch.is_empty() ||
+        !d.effect.is_empty() || !d.following.is_empty() || d.uncertainTurn { fail bsqlite.Error.Mismatch }
+    let saved = db.exec_params("UPDATE tasks SET data=?,files=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(d.task)),bsqlite.OwnedVal.text(files),.Int(id)])?
+    if saved != 1 || db.exec_params("DELETE FROM scope_requests WHERE task=?", [.Int(id)])? != 1 {
+        fail bsqlite.Error.Mismatch
+    }
+    append_observation(mut db,id,d.kind,d.text)?
+    let _ = db.exec("COMMIT")?
+    std.json.encode(BoardResult { task: d.task })
+}

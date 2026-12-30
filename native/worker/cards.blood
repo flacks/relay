@@ -124,16 +124,8 @@ priv fn insert_card(mut db: bsqlite.Database, card: Card) -> BoardResult
             return BoardResult { task: saved }
         }
     }
-    if !job.repository.is_empty() {
-        if card.parent == 0 {
-            let _ = db.exec_params("INSERT OR IGNORE INTO repository_snapshots(version,files) VALUES(?,?)",
-                [bsqlite.OwnedVal.text(job.repository), bsqlite.OwnedVal.text(card.references)])?
-        }
-        let found = db.query_params("SELECT 1 FROM repository_snapshots WHERE version=? AND files=?",
-            [bsqlite.OwnedVal.text(job.repository), bsqlite.OwnedVal.text(card.references)])?
-        if card.references.is_empty() || found.len() != 1 {
-            return BoardResult { error: "The saved repository snapshot is unavailable." }
-        }
+    if !job.repository.is_empty() && !save_references(mut db,job.repository,card.references,card.parent == 0)? {
+        return BoardResult { error: "The saved repository snapshot is unavailable." }
     }
     let n = db.exec_params("INSERT INTO tasks(files) VALUES(?)", [bsqlite.OwnedVal.text(card.files)])?
     if n != 1 { fail bsqlite.Error.Mismatch }
@@ -208,4 +200,17 @@ fn create_cards(path: str, action: str, raw: str) -> str
     if !messages.is_empty() { import_messages(mut db,result.task.id.to_i64(),messages)? }
     let _ = db.exec("COMMIT")?
     std.json.encode(result)
+}
+
+// Snapshot keys are immutable, including the order and bytes of saved files.
+fn save_references(mut db: bsqlite.Database, version: str, files: str, create: bool)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if files.is_empty() { return false }
+    if create {
+        let _ = db.exec_params("INSERT OR IGNORE INTO repository_snapshots(version,files) VALUES(?,?)",
+            [bsqlite.OwnedVal.text(version), bsqlite.OwnedVal.text(files)])?
+    }
+    let found = db.query_params("SELECT 1 FROM repository_snapshots WHERE version=? AND files=?",
+        [bsqlite.OwnedVal.text(version), bsqlite.OwnedVal.text(files)])?
+    found.len() == 1
 }

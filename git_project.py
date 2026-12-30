@@ -259,6 +259,8 @@ GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
     "GIT_AUTHOR_NAME": "Relay Lab",
     "GIT_AUTHOR_EMAIL": "lab@example.test",
     "GIT_COMMITTER_NAME": "Relay Lab",
@@ -320,51 +322,28 @@ def pinned_inputs(project, scope="", files=None):
 
 
 def seed(state, project, source_rev="", snapshot=None, scope=""):
-    """Initialise only under the lab state directory. No discovery or remotes."""
+    """The host chooses registered inputs and owns staging cleanup."""
     repo = repository(state, project, source_rev, scope)
     pinned = project in PINNED or external(scope)
-    if pinned:
-        if not snapshot or set(snapshot) != set(
-            pinned_inputs(project, scope, snapshot)
-        ):
-            raise ValueError("Incomplete source snapshot.")
-        sources = snapshot
-    else:
-        sources = {**REGISTERED[project], **READ_ONLY.get(project, {})}
-    if not repo.exists():
-        with tempfile.TemporaryDirectory(dir=state) as staging:
-            tmp = Path(staging) / "seed"
-            tmp.mkdir()
-            git(tmp, "init", "-q", "--initial-branch=main", "--object-format=sha1")
-            for name, body in sources.items():
-                (tmp / name).parent.mkdir(parents=True, exist_ok=True)
-                (tmp / name).write_text(body)
-            code = [
-                p
-                for p in sources
-                if project != parcel.PROJECT or not p.startswith("docs/")
-            ]
-            git(tmp, "add", "--", *code)
-            subject = (
-                f"{project} from {source_rev}"
+    if pinned and not snapshot:
+        raise ValueError("Incomplete source snapshot.")
+    with tempfile.TemporaryDirectory(dir=state) as parent:
+        return _review(
+            repo,
+            "seed",
+            {
+                "parent": str(Path(parent).absolute()),
+                "project": project,
+                "revision": source_rev if pinned else "",
+                "inputs": sorted(pinned_inputs(project, scope, snapshot))
                 if pinned
-                else f"Initial {project} fixture"
-            )
-            git(tmp, "commit", "-qm", subject)
-            if project == parcel.PROJECT:
-                git(tmp, "add", "--", "docs/shipping.md")
-                git(
-                    tmp,
-                    "commit",
-                    "-qm",
-                    "Clarify free shipping from 5000 cents, inclusive",
-                )
-            tmp.rename(repo)
-    base = git(repo, "rev-parse", "--verify", "refs/heads/main").strip()
-    for name, body in sources.items():
-        if git(repo, "show", base + ":" + name) != body:
-            raise ValueError(f"{project} seed has changed.")
-    return base
+                else [],
+                "sources": snapshot
+                if pinned
+                else {**REGISTERED[project], **READ_ONLY.get(project, {})},
+                "parcel": not pinned and project == parcel.PROJECT,
+            },
+        )["base"]
 
 
 def history(state, task):
@@ -372,40 +351,42 @@ def history(state, task):
     if not task.get("base"):
         return []
     project = task["project"]
-    repo = task_repository(state, task)
     key = task.get("scope", "")
-    if selected(key):
-        paths = selection(
-            key,
-            git(repo, "ls-tree", "-r", "--name-only", "refs/heads/main").splitlines(),
-        )
-    else:
-        paths = sorted([*writable(project, key), *READ_ONLY.get(project, {})])
-    tip = task.get("commit") or task["base"]
-    if not re.fullmatch("[0-9a-f]{40}", tip):
-        raise ValueError("Missing task revision.")
-    return recent_commits(repo, tip, paths)
-
-
-def recent_commits(repo, tip, paths):
-    log = git(
-        repo,
-        "log",
-        "-8",
-        "--format=%H%x00%s",
-        "--name-only",
-        tip,
-        "--",
-        *paths,
+    selection = key if selected(key) else ""
+    paths = (
+        []
+        if selection
+        else sorted([*writable(project, key), *READ_ONLY.get(project, {})])
     )
-    rows = []
-    for line in log.splitlines():
-        if "\x00" in line:
-            oid, subject = line.split("\x00", 1)
-            rows.append({"oid": oid, "title": subject[:240], "paths": []})
-        elif line in paths and rows:
-            rows[-1]["paths"].append(line)
-    return rows
+    return recent_commits(
+        task_repository(state, task),
+        task.get("commit") or task["base"],
+        paths,
+        selection,
+    )
+
+
+def recent_commits(repo, tip, paths, selection=""):
+    return _review(
+        repo, "history", {"tip": tip, "paths": paths, "selection": selection}
+    )["history"]
+
+
+def expand(state, task, files, refs, paths, originals):
+    internal = task["project"] == CODE
+    return _review(
+        task_repository(state, task),
+        "scope",
+        {
+            "base": task["base"],
+            "files": files,
+            "references": refs,
+            "paths": paths,
+            "originals": originals,
+            "expandable": EXPANDABLE if internal else [],
+            "internal": internal,
+        },
+    )
 
 
 def tests(worktree):

@@ -1,5 +1,6 @@
 """Operator registration through the worker, review, and pinned follow-up."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -470,6 +471,115 @@ class SelectedFiles(unittest.TestCase):
             ["approve-scope", str(task["id"]), str(paused["rev"]), preview["version"]]
         )
         return view, decision
+
+    def test_approve_pending_request_written_by_python(self):
+        view, decision = self.propose()
+        task = view["task"]
+        path = "src/grid.ts"
+        body = host.PROJECT_BUNDLES[self.project]["references"][path]
+
+        def compact(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+        # Old requests appended new targets to the ordered, saved files.
+        # Only the list in the scope description was sorted again.
+        targets = dict(sorted(self.files.items())) | {path: body}
+        key = hashlib.sha256("\0".join(sorted(targets)).encode()).hexdigest()[:16]
+        preview = {
+            "paths": [{"path": path, "bytes": len(body.encode())}],
+            "reason": "Keep the two limits in sync.",
+            "scope": {
+                "id": "ranges-" + key,
+                "label": "Selected ranges",
+                "files": sorted(targets),
+                "checks": "Text checks and JSON/TOML syntax only",
+            },
+            "totalBytes": sum(
+                len(k.encode()) + len(v.encode()) for k, v in targets.items()
+            ),
+        }
+        binding = [
+            task["id"],
+            task["base"],
+            task["scope"],
+            task["repository"],
+            targets,
+            preview,
+        ]
+        version = hashlib.sha256(compact(binding).encode()).hexdigest()
+        preview["version"] = version
+        self.assertEqual(decision["version"], version)
+        with host.transaction(True) as db:
+            db.execute(
+                "UPDATE scope_requests SET data=? WHERE task=?",
+                (compact(preview), task["id"]),
+            )
+            db.execute(
+                "UPDATE tasks SET data=? WHERE id=?",
+                (compact(dict(task, pendingScope=version)), task["id"]),
+            )
+        host.init()
+        ready = host.change(decision)
+        self.assertEqual(ready["scope"], preview["scope"]["id"])
+        self.assertEqual(inspect(ready)["files"], targets)
+
+    def scope_rows(self):
+        with host.transaction() as db:
+            return {
+                name: db.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()
+                for name in (
+                    "tasks",
+                    "repository_snapshots",
+                    "scope_requests",
+                    "events",
+                )
+            }
+
+    def test_failed_scope_event_rolls_back_files_snapshot_and_request(self):
+        _, decision = self.propose(edit=True)
+        before = self.scope_rows()
+        with host.transaction(True) as db:
+            db.execute("""CREATE TRIGGER reject_approval BEFORE INSERT ON events
+                WHEN NEW.kind='scope-approved'
+                BEGIN SELECT raise(ABORT,'test'); END""")
+        with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
+            host.change(decision)
+        self.assertEqual(self.scope_rows(), before)
+        with host.transaction(True) as db:
+            db.execute("DROP TRIGGER reject_approval")
+        self.assertEqual(host.change(decision)["stage"], "Ready")
+
+    def test_scope_rechecks_saved_inputs_after_preflight(self):
+        invoke = host.invoke
+        for sql, key in (
+            (
+                "UPDATE tasks SET data=json_set(data,'$.title','Changed') WHERE id=?",
+                "id",
+            ),
+            ("UPDATE tasks SET files='{}' WHERE id=?", "id"),
+            (
+                "UPDATE repository_snapshots SET files='{}' WHERE version=?",
+                "repository",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                view, decision = self.propose()
+                changed = None
+
+                def race(command, payload, sql=sql, value=view["task"][key]):
+                    nonlocal changed
+                    if command[-1] == "scope":
+                        self.assertIsNone(changed)
+                        with host.transaction(True) as db:
+                            row = db.execute(sql, (value,))
+                            self.assertEqual(row.rowcount, 1)
+                        changed = self.scope_rows()
+                    return invoke(command, payload)
+
+                with patch.object(host, "invoke", race), self.assertRaises(ValueError):
+                    host.change(decision)
+                self.assertIsNotNone(changed)
+                self.assertEqual(self.scope_rows(), changed)
 
     def test_versioned_review_across_restart_and_denial(self):
         view, decision = self.propose()

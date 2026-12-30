@@ -1,0 +1,93 @@
+namespace review
+
+@derive(std.Json)
+priv struct Seed {
+    parent: str
+    project: str
+    revision: str
+    sources: std.Map<str,str>
+    inputs: Vec<str>
+    parcel: bool
+}
+
+priv fn valid_seed(job: Seed) -> bool {
+    if job.project.is_empty() || job.project.contains("\u{0}") ||
+        job.project.contains("\n") || job.project.contains("\r") || job.sources.is_empty() { return false }
+    let pinned = !job.revision.is_empty()
+    if pinned && (!oid(job.revision) || job.inputs.len() != job.sources.len()) { return false }
+    if !pinned && !job.inputs.is_empty() { return false }
+    if job.parcel && (pinned || !job.sources.contains("docs/shipping.md") || job.sources.len() < 2) {
+        return false
+    }
+    for name in job.sources.keys_view() {
+        if !safe_path(name) || (pinned && !job.inputs.contains(name)) { return false }
+    }
+    true
+}
+
+priv fn init_seed(tmp: str, job: Seed) needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    std.sys.Fs.create_dir_mode(tmp,448u32) catch { _ => fail GitError.Failed }
+    let _ = git(tmp,["init","-q","--initial-branch=main","--object-format=sha1"])?
+    let args: Vec<str> = ["add","--"]
+    for name in job.sources.keys_view() {
+        let path = "$tmp/$name"
+        let dir = std.path.parent(path) catch { _ => fail GitError.Failed }
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail GitError.Failed }
+        let .Some(body) = job.sources.get_view(name) else { fail GitError.Failed }
+        std.sys.write_text(path,body) catch { _ => fail GitError.Failed }
+        if !job.parcel || name != "docs/shipping.md" { args.push(name.clone()) }
+    }
+    let _ = git(tmp,args)?
+    let title = if job.revision.is_empty() { "Initial ${job.project} fixture" } else { "${job.project} from ${job.revision}" }
+    let _ = git_seed_commit(tmp,title)?
+    if job.parcel {
+        let _ = git(tmp,["add","--","docs/shipping.md"])?
+        let _ = git_seed_commit(tmp,"Clarify free shipping from 5000 cents, inclusive")?
+    }
+}
+
+// Review checkouts branch from the committed main tree. Never repair an old
+// seed or let Git discover a repository above an incomplete seed directory.
+priv fn seed_base(repo: str, job: Seed) -> str needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    for path in [repo.clone(),"$repo/.git"] {
+        let stat = std.sys.Fs.lstat(path) catch { _ => fail GitError.Failed }
+        if !(stat.kind is std.sys.FileKind.Dir) { fail GitError.Failed }
+    }
+    let root = std.sys.Fs.resolve(repo) catch { _ => fail GitError.Failed }
+    if git(repo,["--git-dir=.git","rev-parse","--show-toplevel"])? != "$root\n" { fail GitError.Failed }
+    let base = git(repo,["--git-dir=.git","rev-parse","--verify","refs/heads/main^{commit}"])?.trim().clone()
+    if !oid(base) { fail GitError.Failed }
+    let entries = git(repo,["--git-dir=.git","ls-tree","-r",base.clone()])?
+    let seen = Vec.new<str>()
+    for entry in entries.lines() {
+        let parts = entry.split_once("\t") catch { _ => fail GitError.Failed }
+        let name = parts.after
+        if !parts.before.starts_with("100644 blob ") || seen.contains(name) { fail GitError.Failed }
+        let .Some(body) = job.sources.get_view(name) else { fail GitError.Failed }
+        if git(repo,["--git-dir=.git","cat-file","blob","$base:$name"])? != body { fail GitError.Failed }
+        seen.push(name.clone())
+    }
+    if seen.len() != job.sources.len() { fail GitError.Failed }
+    base
+}
+
+fn seed(repo: str, raw: str) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError } {
+    let job = std.json.decode<Seed>(raw) catch { _ => return rejected("Incomplete source snapshot.") }
+    if !valid_seed(job) { return rejected("Incomplete source snapshot.") }
+    if !repo.starts_with("/") || !job.parent.starts_with("/") || job.parent == repo ||
+        (std.path.parent(job.parent) ?? "") != (std.path.parent(repo) ?? "") { fail GitError.Failed }
+    let exists = std.sys.Fs.exists(repo) catch { _ => fail GitError.Failed }
+    if !exists {
+        let stage = std.sys.Fs.lstat(job.parent) catch { _ => fail GitError.Failed }
+        if !(stage.kind is std.sys.FileKind.Dir) { fail GitError.Failed }
+        let tmp = "${job.parent}/seed"
+        init_seed(tmp,job)?
+        let base = seed_base(tmp,job)?
+        // A concurrent publisher leaves a nonempty directory that rename
+        // cannot replace. In that case validate and use the winner below.
+        let published = try std.sys.Fs.rename(tmp,repo)
+        if published.is_ok() { return "{\"base\":\"$base\"}" }
+    }
+    let base = seed_base(repo,job) catch { _ => return rejected("${job.project} seed has changed.") }
+    "{\"base\":\"$base\"}"
+}

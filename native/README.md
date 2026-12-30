@@ -62,11 +62,12 @@ from its own fork boundary onward. During a run, the selected history
 stays inside the worker until it builds the model request.
 
 `relay-worker PATH create` writes a Ready card and its first event together.
-The host resolves source files and checks Git objects. On a fork the worker
-checks that the parent, files and any verified receipt still match, copies
-its activity and optionally saves the confirmed Codex turn. Only an
-explicit start contacts the provider. A new card can pin a project plan
-by revision. A concurrent plan edit cancels the entire creation.
+The host selects the registered sources and asks `relay-git` to check the
+Git objects. On a fork the worker checks that the parent, files and any
+verified receipt still match, copies the parent's activity and optionally
+saves the confirmed Codex turn. Only an explicit start contacts the
+provider. A new card can pin a project plan by revision. A concurrent
+plan edit cancels the entire creation.
 `plan` handles changes to the brief and open milestone.
 
 `seed` adds the demo cards as one batch only on an empty board. For
@@ -131,11 +132,24 @@ If the process exits without confirming a commit, inspect Activity before
 retrying. The host never replays that reply. It still chooses a trusted test
 suite, checks for new guidance during verification and delivers alerts.
 
-## Git reviews
+## Project repositories and Git reviews
 
-`relay-git` runs on the board host. A private pipe carries the base commit,
-allowed paths, fixed inputs and proposed file contents. The helper checks
-the base tree and opens its own detached checkout. It asks the host for
+The host manages project registration and check profiles. It supplies
+the registered files and cleans up temporary staging directories.
+`relay-git` creates the local project repository or verifies the existing
+main branch against the registered snapshot. History starts at the task's
+commit or base and shows up to eight commits touching the allowed paths.
+
+When a worker asks to edit a read-only file, `relay-git` resolves
+the proposed edit targets and verifies them against the pinned inputs.
+The host computes version hashes from compact JSON and saves the request
+during the tool turn. On approval or denial, `relay-worker` checks the
+pending request and saves the decision, task changes and activity event
+in one transaction.
+
+For review, a private pipe carries the base commit, allowed paths,
+fixed inputs and proposed file contents. The helper checks the base
+tree and opens its own detached checkout. It asks the host for
 the baseline checks and then, where needed, a second run after staging
 the edits. Neither request can choose a command. An unchanged code snapshot
 reuses the baseline results. An edit with no changes cannot pass.
@@ -156,8 +170,12 @@ source tree. Tests use disposable databases.
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
 (cd native/git && blood check && blood test && blood build --release -o ../../build/relay-git)
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_checkout test_git_review
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review
 ```
+
+`source_export.py` requires `build/relay-git` even for `--dry-run`.
+The helper reads history for the selected commit and the explicit file
+list, even when the working tree has edits.
 
 The build checks the Blood package and runs its projection test. The separate
 fixture test checks compatibility with SQLite rollback journals and WAL, legacy

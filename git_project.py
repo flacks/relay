@@ -30,7 +30,7 @@ class CodeScope(NamedTuple):
         return {
             "id": key,
             "label": self.label,
-            "files": self.files,
+            "files": list(self.files),
             "checks": self.checks,
         }
 

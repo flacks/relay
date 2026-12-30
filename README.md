@@ -6,7 +6,7 @@ Relay is a single-user coding workspace. Guide a worker, review diffs and tests,
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) with its source tree, Clang, Python 3.12+, Git and curl. [Blood](native/README.md) serves HTTP, runs workers, verifies snapshots and runs isolated builds. Python coordinates providers and the board.
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) with its source tree, Clang, Python 3.12+, Git and curl. [Blood](native/README.md) routes HTTP, assembles task views, runs workers and verifies isolated builds. Python coordinates providers and project policy.
 
 ```sh
 blood check

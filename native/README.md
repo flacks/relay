@@ -8,8 +8,10 @@ handles one connection at a time. Slow source questions occupy one slot.
 Each request gets a new connection, with a 10-second request deadline.
 
 Blood checks the host, origin, allowed POST paths and body limits. Matrix
-device operations require an exact origin and path. Each server has its
-own pipe pair for validated requests and application replies. The host
+device operations require an exact origin and path. Blood selects fixed
+assets and converts GET routes to operations with typed parameters. Use
+positive decimal task IDs and event cursors without leading zeros. Each
+server has its own pipe pair for requests and application replies. The host
 sends an eight-digit decimal header length, JSON metadata and the raw body.
 An interrupted operation is never replayed. Losing a server stops the pool
 so a service manager can restart it.
@@ -53,9 +55,13 @@ subsequent request succeeds.
 
 `relay-worker PATH detail` reads a task and its attachments, one activity
 page, the worker context window, notification previews and review state
-in one read transaction. Browser responses show the model, mode and turn
-count for a saved session. The private worker exchange also carries the
-thread and turn identifiers needed to continue it.
+in one read transaction. Send a JSON line with `id` and optional `before`.
+After closing SQLite the worker asks the host to validate the project,
+resolve fixed files and look up memory if requested. Both the preview
+and the running worker use [the same context builder](worker/packet.blood).
+The final `done` reply contains the view or a task error. A saved session
+shows its model, mode and turn count. Only the private run exchange
+carries the thread and turn identifiers needed to continue it.
 
 Paging uses the oldest displayed event number as an exclusive cutoff.
 `relay-worker PATH search` finds the 20 latest matching events across

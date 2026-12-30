@@ -1,0 +1,120 @@
+namespace web
+
+// Only literal asset names cross the pipe. The host decides whether optional
+// source, library and Peek resources are available in this installation.
+priv fn asset(op: str, name: str, mime: str) -> Call {
+    Call { op: op.clone(), path: name.clone(), mime: mime.clone() }
+}
+
+struct BadView { reason: str = "Unknown view." }
+
+priv fn number(value: str) -> i64 fails { BadView } {
+    let id = std.num.parse_i64(value) catch { _ => fail BadView {} }
+    if id < 1 || "$id" != value { fail BadView {} }
+    id
+}
+
+priv fn cursor(query: str) -> i64 fails { BadView } {
+    for (key, value) in http.Form.parse(query) {
+        if key == "before" && !value.is_empty() {
+            return number(value) catch { _ => fail BadView { reason: "Invalid cursor." } }
+        }
+    }
+    9223372036854775807
+}
+
+priv fn project_name(query: str, reason: str) -> str fails { BadView } {
+    let fields = http.Form.parse(query)
+    if fields.len() != 1 { fail BadView { reason: reason.clone() } }
+    let (key, value) = fields[0]
+    if key != "project" { fail BadView { reason: reason.clone() } }
+    value.clone()
+}
+
+priv fn by_id(path: str, query: str) -> Call fails { BadView } {
+    let parts = path.split("/")
+    if parts.len() < 4 || parts[1] != "api" { fail BadView {} }
+    let task_id = number(parts[3])?
+    if parts.len() == 4 {
+        if parts[2] == "task" { return Call { op: "task", task_id, before: cursor(query)? } }
+        if parts[2] == "commits" { return Call { op: "commits", task_id } }
+        if parts[3].len() > 18 { fail BadView {} }
+        if parts[2] == "handoff" { return Call { op: "handoff", task_id } }
+        if parts[2] == "milestone" {
+            return Call { op: "milestone", task_id, project: project_name(query, "Choose one project.")? }
+        }
+    }
+    if parts.len() != 5 || parts[2] != "patch" || parts[3].len() > 18 || parts[4].len() != 40 {
+        fail BadView {}
+    }
+    for i in 0..40 {
+        let b = parts[4].byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { fail BadView {} }
+    }
+    Call { op: "patch", task_id, oid: parts[4].clone() }
+}
+
+fn get_call(path: str, query: str) -> Call fails { BadView } {
+    match path {
+        "/" => asset("web", "index.html", "text/html"),
+        "/app.js" => asset("web", "app.js", "text/javascript"),
+        "/providers.js" => asset("web", "providers.js", "text/javascript"),
+        "/theme.js" => asset("web", "theme.js", "text/javascript"),
+        "/style.css" => asset("web", "style.css", "text/css"),
+        "/mark.svg" => asset("web", "mark.svg", "image/svg+xml"),
+        "/source.html" => asset("source", "source.html", "text/html"),
+        "/source.js" => asset("source", "source.js", "text/javascript"),
+        "/source.css" => asset("source", "source.css", "text/css"),
+        "/library/" => asset("library", "library.html", "text/html"),
+        "/library.js" => asset("library", "library.js", "text/javascript"),
+        "/library.css" => asset("library", "library.css", "text/css"),
+        "/peek/" | "/peek/index.html" => asset("peek", "index.html", "text/html"),
+        "/peek/peek.css" => asset("peek", "peek.css", "text/css"),
+        "/peek/peek.js" => asset("peek", "peek.js", "text/javascript"),
+        "/peek/window.js" => asset("peek", "window.js", "text/javascript"),
+        "/peek/render.js" => asset("peek", "render.js", "text/javascript"),
+        "/peek/trap.js" => asset("peek", "trap.js", "text/javascript"),
+        "/peek/abi.js" => asset("peek", "abi.js", "text/javascript"),
+        "/peek/surface.wasm" => asset("peek", "surface.wasm", "application/wasm"),
+        "/peek/BLOOD-LICENSE.txt" => asset("peek", "BLOOD-LICENSE.txt", "text/plain"),
+        "/api/handoff" => Call { op: "project", project: project_name(query, "Choose a project.")? },
+        "/api/board" | "/api/peek" | "/api/library" | "/api/providers" | "/api/settings" |
+        "/api/source" => Call { op: "read", path: path.clone() },
+        _ => by_id(path, query)?
+    }
+}
+
+test "use complete route segments and signed SQLite range" {
+    let card = get_call("/api/task/37", "x=2&before=&%62efore=%34%33&before=2")?
+    assert card.op == "task" && card.task_id == 37 && card.before == 43
+    assert get_call("/api/task/1", "")?.before == 9223372036854775807
+    assert get_call("/api/commits/123", "")?.task_id == 123
+    assert get_call("/api/handoff/9", "")?.task_id == 9
+    assert get_call("/api/handoff", "project=A%26B+%CE%94")?.project == "A&B Δ"
+    let step = get_call("/api/milestone/3", "project=C%2B%2B")?
+    assert step.project == "C++" && step.task_id == 3
+    for path in ["/api/task/0", "/api/task/01", "/api/task/9223372036854775808",
+            "/api/task/2/3", "/api/handoff/1/", "/api/commits/%32", "/api/other/1"] {
+        assert (try get_call(path, "")).is_err()
+    }
+    for query in ["project=one&project=two", "project=one&other", "other=x"] {
+        assert (try get_call("/api/handoff", query)).is_err()
+        assert (try get_call("/api/milestone/1", query)).is_err()
+    }
+    for query in ["before=-1", "before=9223372036854775808", "before=x"] {
+        assert (try get_call("/api/task/3", query)).is_err()
+    }
+}
+
+test "patch requires a full lowercase object ID and asset names are fixed" {
+    let oid = "1234567890abcdef1234567890abcdef12345678"
+    let patch = get_call("/api/patch/6/$oid", "")?
+    assert patch.op == "patch" && patch.task_id == 6 && patch.oid == oid
+    for path in ["/api/patch/6/short", "/api/patch/6/Z${oid[1..40]}",
+            "/api/patch/9999999999999999999/$oid", "/api/patch/1/$oid/", "/api/patch/1/$oid.js",
+            "/index.html", "/library.html", "/peek/test.js", "/peek/../app.js"] {
+        assert (try get_call(path, "")).is_err()
+    }
+    assert get_call("/peek/", "")?.path == "index.html"
+    assert get_call("/peek/surface.wasm", "")?.mime == "application/wasm"
+}

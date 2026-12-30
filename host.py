@@ -14,7 +14,6 @@ from contextlib import contextmanager, suppress
 from functools import lru_cache
 from itertools import batched
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 import adapters
 import continuity
@@ -174,15 +173,13 @@ def event(c, tid, kind, text):
     ).lastrowid
 
 
-def task_read(action, **fields):
+def matches(tid, phrase):
     try:
-        return invoke([require_worker(), DB, action], fields)
+        return invoke([require_worker(), DB, "search"], {"id": tid, "phrase": phrase})[
+            "items"
+        ]
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         raise BoardUnavailable from None
-
-
-def matches(tid, phrase):
-    return task_read("search", id=tid, phrase=phrase)["items"]
 
 
 def import_transcript(project, title, raw):
@@ -1218,57 +1215,19 @@ def check_files(t, files):
         raise ValueError("Saved task files no longer match the project.")
 
 
-def packet(rows):
-    # Shared by task preview and launch. The native snapshot has already
-    # closed before consulting project policy or a memory adapter.
-    t = decode_task(rows["data"])
-    files = json.loads(rows["files"])
+def resolve_project(frame):
+    # The native reader closed its transaction before asking for project
+    # policy. Only opted-in recall may contact the memory adapter.
+    t, files = decode_task(frame["data"]), json.loads(frame["files"])
     check_files(t, files)
-    memories = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
-    pinned = t["project"] == "Relay"
-    source = {}
-    if git_project.is_pinned(t):
-        if not git_project.ranged(t.get("scope")):
-            source["snapshots"] = snapshots(t, files, set(files))
-        if git_project.is_code(t):
-            source["references"] = [row["text"] for row in rows["references"]]
-            saved = rows["handoff"]
-            if saved:
-                source["references"].append(saved["text"])
-        plan = rows["plan"]
-        if plan:
-            source["projectBrief"] = plan["brief"]
-            source["milestone"] = plan["title"]
-    if pinned:
-        info = rows["investigation"]
-        focus = info.get("focus")
-        source = {
-            "focus": f"{focus['path']}:{focus['line']}" if focus else "",
-            "question": info["question"],
-            "revision": info["revision"],
-            "snapshots": [
-                {
-                    "path": r["name"],
-                    "writable": False,
-                    "text": source_ask.numbered(files[r["name"]], r["first"]),
-                }
-                for r in info["ranges"]
-            ],
-        }
-    readonly = git_project.READ_ONLY.get(t["project"], {})
-    return files, {
-        **source,
-        "task": t,
-        "files": list(files) + list(readonly),
-        "readonly": list(files if pinned else readonly),
-        "guides": [g["text"] for g in rows["guides"]],
-        "memory": memories,
-    }
+    memory = memory_search(t["project"], t["title"])[1] if t.get("recall") else []
+    fixed = git_project.READ_ONLY.get(t["project"], {})
+    return t, files, {"fixed": fixed, "memory": memory}
 
 
 def tool_inputs(c, t, files):
     # Only local tool execution gets the additional files. The model request
-    # always uses packet(), which includes only editable snapshots and events.
+    # uses the native task packet, which excludes these additional files.
     result = snapshots(t, files, set())
     for name, text in saved_repository(c, t).items():
         if name in files:
@@ -1370,14 +1329,13 @@ class Run:
         self.tid, self.run = tid, run_id
 
     def prepare(self, frame):
-        self.files, params = packet(frame["packet"])
-        self.task = params["task"]
+        self.task, self.files, inputs = resolve_project(frame)
         if self.task["id"] != self.tid or self.task["stage"] != "Working":
             raise ValueError("Unexpected task snapshot.")
         self.head = head = frame["head"]
         self.thread = self.turn = ""
         return {
-            "packet": params,
+            **inputs,
             "head": {
                 k: head[k] if head[k] is not None else ""
                 for k in ("model", "mode", "turns", "thread", "turn")
@@ -1829,33 +1787,34 @@ class BoardUnavailable(Exception):
 
 
 def task_view(tid, before):
-    result = task_read("detail", id=tid, before=before)
-    rows = result["packet"]
-    files, params = packet(rows)
-    t = params["task"]
-    scope = git_project.scope_info(t, files)
-    if t.get("repository"):
-        scope["repository"] = repository_info(
-            t["repository"], check_repository(t, result["repository"])
-        )
-    return {
-        "task": t,
-        "session": result["session"],
-        "scope": scope,
-        "scopeRequest": check_scope(t, result["scopeRequest"]),
-        "guides": rows["guides"],
-        "references": rows["references"] if git_project.is_code(t) else None,
-        "plan": rows["plan"],
-        "handoff": rows["handoff"] if git_project.is_code(t) else None,
-        "files": {**files, **git_project.READ_ONLY.get(t["project"], {})},
-        "investigation": rows["investigation"],
-        "readonly": params["readonly"],
-        "events": result["activity"]["events"],
-        "more": result["activity"]["more"],
-        "review": result["review"],
-        "context": engine(op="context", **params, **result["history"]),
-        "previews": result["previews"],
-    }
+    # A failed pipe cannot be replayed against a newer snapshot.
+    def receive(payload):
+        try:
+            return exchange(payload)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            raise BoardUnavailable from None
+
+    command = [require_worker(), DB, "detail"]
+    with worker_pipe.channel(
+        command, {"LANG": "C.UTF-8"}, unavailable=BoardUnavailable
+    ) as exchange:
+        frame = receive({"id": tid, "before": before})
+        if frame.get("op") == "resolve":
+            t, files, inputs = resolve_project(frame)
+            scope = git_project.scope_info(t, files)
+            if t.get("repository"):
+                scope["repository"] = repository_info(
+                    t["repository"], check_repository(t, frame["repository"])
+                )
+            frame = receive(dict(inputs, scope=scope))
+        if frame.get("op") != "done" or not isinstance(frame.get("view"), dict):
+            raise BoardUnavailable
+        view = frame["view"]
+        if view.get("error"):
+            raise ValueError(view["error"])
+        if view.get("task", {}).get("id") != tid:
+            raise BoardUnavailable
+        return view
 
 
 def read(path, before=2**63 - 1):
@@ -1950,19 +1909,9 @@ def read(path, before=2**63 - 1):
 PEEK = ROOT / "web" / "peek"
 if not PEEK.is_dir():
     PEEK = ROOT / "build" / "peek"
-PEEK_ASSETS = {
-    "index.html": "text/html",
-    "peek.css": "text/css",
-    "surface.wasm": "application/wasm",
-    "BLOOD-LICENSE.txt": "text/plain",
-    **{
-        name + ".js": "text/javascript"
-        for name in ("peek", "window", "render", "trap", "abi")
-    },
-}
 
 
-# Only the fixed, public application assets below are eligible. Never
+# Only the listener's fixed, public application assets are eligible. Never
 # compress or cache a response containing task, source or provider data.
 @lru_cache(maxsize=24)
 def static_asset(data):
@@ -2028,19 +1977,23 @@ def serve(port=8492):
     return web_server.serve(native("relay-web"), port, serve_request)
 
 
-def serve_request(*, post, target, body, gzip):
+def serve_request(
+    *,
+    op,
+    path="",
+    body="",
+    gzip=False,
+    mime="",
+    task_id=0,
+    before=2**63 - 1,
+    project="",
+    oid="",
+):
     if STARTING.is_set():
         return web_server.Reply(503, b'{"error":"Relay is starting. Retry shortly."}')
     try:
-        req = urlsplit(target)
-        path = req.path
-        if post:
-            # Dispatch only the literal route that the listener checked.
-            if target.partition("?")[0] != path:
-                return web_server.Reply(400, b"{}")
+        if op == "post":
             if path in MATRIX_ROUTES:
-                if target != path:
-                    return web_server.Reply(403, b"{}")
                 # Preserve the original JSON for the sender's strict parser.
                 result = matrix_request(path, body.encode())
             elif path == "/api/action":
@@ -2072,68 +2025,43 @@ def serve_request(*, post, target, body, gzip):
                 result = matches(data["id"], data["phrase"])
             else:
                 return web_server.Reply(400, b"{}")
-        elif match := re.fullmatch(
-            r"/api/patch/([1-9][0-9]{0,17})/([a-f0-9]{40})", path
-        ):
-            patch = download(int(match[1]), match[2])
+        elif op == "patch":
+            patch = download(task_id, oid)
             return web_server.Reply(
                 200,
                 patch.encode(),
                 "text/x-patch",
-                f"relay-{match[1]}-{match[2][:9]}.patch",
+                f"relay-{task_id}-{oid[:9]}.patch",
             )
-        elif path == "/api/handoff":
-            query = parse_qs(req.query, keep_blank_values=True)
-            if set(query) != {"project"} or len(query["project"]) != 1:
-                raise ValueError("Choose a project.")
-            result = handoff(project=query["project"][0])
-        elif match := re.fullmatch(r"/api/handoff/([1-9][0-9]{0,17})", path):
-            result = handoff(tid=int(match[1]))
-        elif match := re.fullmatch(r"/api/milestone/([1-9][0-9]{0,17})", path):
-            query = parse_qs(req.query, keep_blank_values=True)
-            if set(query) != {"project"} or len(query["project"]) != 1:
-                raise ValueError("Choose one project.")
-            result = milestone(query["project"][0], int(match[1]))
-        elif (LIBRARY or LIBRARY_EDITOR) and path in (
-            "/library/",
-            "/library.css",
-            "/library.js",
-        ):
-            name, mime = {
-                "/library/": ("library.html", "text/html"),
-                "/library.css": ("library.css", "text/css"),
-                "/library.js": ("library.js", "text/javascript"),
-            }[path]
-            return asset(ROOT / "web" / name, mime, gzip)
-        elif path.startswith("/peek/"):
-            name = path[6:] or "index.html"
-            if name not in PEEK_ASSETS or not (PEEK / name).is_file():
+        elif op == "task":
+            result = task_view(task_id, before)
+        elif op == "commits":
+            with transaction() as c:
+                result = git_project.history(DB.parent, task(c, task_id))
+        elif op == "project":
+            result = handoff(project=project)
+        elif op == "handoff":
+            result = handoff(tid=task_id)
+        elif op == "milestone":
+            result = milestone(project, task_id)
+        elif op == "read":
+            result = read(path)
+        elif op in ("web", "source", "library", "peek"):
+            if (
+                op == "source"
+                and not SOURCE
+                or op == "library"
+                and not (LIBRARY or LIBRARY_EDITOR)
+            ):
+                raise ValueError("Unknown view.")
+            if not path or path != Path(path).name or path == "..":
+                raise ValueError("Unknown view.")
+            root = PEEK if op == "peek" else ROOT / "web"
+            if op == "peek" and not (root / path).is_file():
                 return web_server.Reply(404, b"{}")
-            return asset(PEEK / name, PEEK_ASSETS[name], gzip)
-        elif path in (
-            "/",
-            "/app.js",
-            "/providers.js",
-            "/theme.js",
-            "/style.css",
-            "/mark.svg",
-        ) or (SOURCE and path in ("/source.html", "/source.js", "/source.css")):
-            name = "index.html" if path == "/" else path[1:]
-            mime = {
-                "index.html": "text/html",
-                "source.html": "text/html",
-                "source.css": "text/css",
-                "source.js": "text/javascript",
-                "app.js": "text/javascript",
-                "providers.js": "text/javascript",
-                "theme.js": "text/javascript",
-                "style.css": "text/css",
-                "mark.svg": "image/svg+xml",
-            }[name]
-            return asset(ROOT / "web" / name, mime, gzip)
+            return asset(root / path, mime, gzip)
         else:
-            query = parse_qs(req.query)
-            result = read(path, int(query.get("before", [2**63 - 1])[0]))
+            raise ValueError("Unknown view.")
         return web_server.Reply(200, dump(result).encode())
     except BoardUnavailable:
         return web_server.Reply(

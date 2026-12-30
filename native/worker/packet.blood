@@ -1,0 +1,143 @@
+namespace relay
+
+// Data from the same transaction for the board preview and a worker turn.
+// Keep attachments and event history in the worker, never in the callback.
+struct PacketRows {
+    job: Task
+    data: str
+    files: str
+    guides: Vec<std.json.Value> = []
+    references: Vec<std.json.Value> = []
+    plan: std.json.Value = .Null
+    handoff: std.json.Value = .Null
+    investigation: std.json.Value = .Null
+}
+
+priv fn attachment(row: std.json.Value, key: str) -> str fails { bsqlite.Error } {
+    let .Some(field) = row.get_view(key) else { fail bsqlite.Error.Mismatch }
+    let .Some(text) = field.as_str() else { fail bsqlite.Error.Mismatch }
+    text
+}
+
+priv fn line_number(row: std.json.Value, key: str) -> u64 fails { bsqlite.Error } {
+    let .Some(field) = row.get_view(key) else { fail bsqlite.Error.Mismatch }
+    let .Some(line) = field.as_u64() else { fail bsqlite.Error.Mismatch }
+    if line == 0 || line > 9223372036854775807u64 { fail bsqlite.Error.Mismatch }
+    line
+}
+
+// Preserve citation order, original line numbers and the final empty line.
+priv fn attach_ranges(mut input: Input, info: std.json.Value, files: std.Map<str,str>)
+    fails { bsqlite.Error } {
+    input.question = attachment(info,"question")?
+    input.revision = attachment(info,"revision")?
+    if info.get_view("focus") is .Some(focus) && !focus.is_null() {
+        let path = attachment(focus,"path")?
+        let line = line_number(focus,"line")?
+        input.focus = "$path:$line"
+    }
+    let .Some(ranges) = info.get_view("ranges") else { fail bsqlite.Error.Mismatch }
+    if !ranges.is_array() || ranges.len() == 0 { fail bsqlite.Error.Mismatch }
+    for i in 0..ranges.len() {
+        let .Some(part) = ranges.at_view(i) else { fail bsqlite.Error.Mismatch }
+        let path = attachment(part,"name")?
+        let line = line_number(part,"first")?
+        let .Some(source) = files.get_cloned(path) else { fail bsqlite.Error.Mismatch }
+        let text = ""
+        for value in std.text.split(source,"\n") {
+            if !text.is_empty() { text.push("\n") }
+            text.push("$line | $value")
+            line += 1
+        }
+        input.snapshots.push(Snapshot { path, text, writable: false })
+    }
+}
+
+// The host validates the saved project and supplies its fixed files and
+// opted-in memory. It cannot replace the task, history or chosen passages.
+fn task_packet(rows: PacketRows, move history: TaskHistory, fixed: std.Map<str,str>, move memory: Vec<str>)
+    -> (Input, std.Map<str,str>) fails { bsqlite.Error } {
+    let files = std.json.decode<std.Map<str,str>>(rows.files) catch { _ => fail bsqlite.Error.Mismatch }
+    let job = rows.job
+    let input = Input { task: job.clone(), events: history.events, skills: history.skills, pauseNote: history.pauseNote }
+    if job.recall { input.memory = memory }
+    for guide in rows.guides { input.guides.push(attachment(guide,"text")?) }
+    for name in files.keys_view() { input.files.push(name.clone()) }
+    if job.project == "Relay" {
+        input.readonly = input.files.clone()
+        attach_ranges(mut input,rows.investigation,files)?
+    } else if job.project == "Relay docs" || pinned_code(job) {
+        if !ranged(job) {
+            for name in files.keys_view() {
+                let .Some(text) = files.get_cloned(name) else { fail bsqlite.Error.Mismatch }
+                input.snapshots.push(Snapshot { path: name.clone(), text, opened: true })
+            }
+        }
+        if pinned_code(job) {
+            for item in rows.references { input.references.push(attachment(item,"text")?) }
+            if !rows.handoff.is_null() { input.references.push(attachment(rows.handoff,"text")?) }
+        }
+        if !rows.plan.is_null() {
+            input.projectBrief = attachment(rows.plan,"brief")?
+            input.milestone = attachment(rows.plan,"title")?
+        }
+    }
+    // Fixed project files are visible to the operator and local tools.
+    // Only their names are needed in the model's file list.
+    for name in fixed.keys_view() {
+        if files.contains(name) || job.project == "Relay" { fail bsqlite.Error.Mismatch }
+        let .Some(text) = fixed.get_cloned(name) else { fail bsqlite.Error.Mismatch }
+        files.insert(name.clone(),text)
+        input.readonly.push(name.clone())
+        input.files.push(name.clone())
+    }
+    (input,files)
+}
+
+priv fn empty_history() -> TaskHistory {
+    TaskHistory { events: [], pauseNote: "", skills: [] }
+}
+
+test "a ranged task uses only selected excerpts and opted-in memory" {
+    let rows = PacketRows {
+        job: Task { project: "Relay code", scope: "context" }, data: "{}",
+        files: r#"{"z":"private","a":"private"}"#,
+        guides: [std.json.decode<std.json.Value>(r#"{"text":"Check paths","rating":"Helpful"}"#)?],
+        references: [std.json.decode<std.json.Value>(r#"{"text":"Last decision"}"#)?],
+        handoff: std.json.decode<std.json.Value>(r#"{"text":"Next step"}"#)?,
+        plan: std.json.decode<std.json.Value>(r#"{"title":"Ship","brief":"Check tests"}"#)?
+    }
+    let fixed = std.Map.new<str,str>()
+    let (input,_) = task_packet(rows,empty_history(),fixed,["unrequested"])?
+    assert input.files == ["z","a"] && input.snapshots.is_empty()
+    assert input.guides == ["Check paths"] && input.references == ["Last decision","Next step"]
+    assert input.projectBrief == "Check tests" && input.milestone == "Ship"
+    assert input.memory.is_empty()
+    rows.job.recall = true
+    let (opted,_) = task_packet(rows,empty_history(),fixed,["remember"])?
+    assert opted.memory == ["remember"]
+}
+
+test "source excerpts retain their numbering and empty lines" {
+    let rows = PacketRows {
+        job: Task { project: "Relay" }, data: "{}",
+        files: r#"{"demo:4-6":"雪\n\n"}"#,
+        investigation: std.json.decode<std.json.Value>(
+            r#"{"revision":"abc","question":"Why?","focus":{"path":"demo","line":4},"ranges":[{"name":"demo:4-6","first":4}]}"#)?
+    }
+    let (input,_) = task_packet(rows,empty_history(),std.Map.new<str,str>(),[])?
+    assert input.focus == "demo:4" && input.revision == "abc" && input.question == "Why?"
+    assert input.snapshots.len() == 1 && !input.snapshots[0].writable
+    assert input.readonly == ["demo:4-6"] && input.snapshots[0].text == "4 | 雪\n5 | \n6 | "
+}
+
+test "fixed files never overwrite editable files or enter a prompt" {
+    let rows = PacketRows { job: Task { project: "Folio" }, data: "{}", files: r#"{"app":"hello"}"# }
+    let fixed = std.Map.new<str,str>()
+    fixed.insert("example","local fixture")
+    let (input,files) = task_packet(rows,empty_history(),fixed,[])?
+    assert input.files == ["app","example"] && input.readonly == ["example"]
+    assert files.get("example")? == "local fixture" && !context(input).contains("local fixture")
+    fixed.insert("app","collision")
+    assert (try task_packet(rows,empty_history(),fixed,[])).is_err()
+}

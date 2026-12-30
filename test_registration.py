@@ -857,7 +857,7 @@ class SelectedFiles(unittest.TestCase):
         new = host.change(host.cli(["add", self.project, "Fresh"]))
         self.assertNotEqual(new["scope"], self.key)
         self.assertEqual(inspect(new)["files"], replacement)
-        self.assertEqual(inspect(old)["scope"]["files"], tuple(sorted(self.files)))
+        self.assertEqual(inspect(old)["scope"]["files"], sorted(self.files))
         with self.assertRaises(ValueError):
             git_project.verify(host.DB.parent, new, self.files)
         with self.assertRaises(ValueError):

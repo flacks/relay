@@ -139,6 +139,7 @@ NATIVE_FILES = [
     "native/board.blood",
     "native/web/package.blood",
     "native/web/main.blood",
+    "native/web/routes.blood",
     "native/web/requests.blood",
     "native/web/reply.blood",
     "web_server.py",
@@ -164,6 +165,7 @@ NATIVE_FILES = [
     "native/worker/cards.blood",
     "native/worker/plan.blood",
     "native/worker/detail.blood",
+    "native/worker/packet.blood",
     "native/worker/history.blood",
     "native/worker/scope.blood",
     "test_actions.py",
@@ -444,6 +446,12 @@ ROUTES = {
             "Blood checks browser origin, method and request limits before calling the host.",
         ),
         (
+            "Route",
+            "native/web/routes.blood",
+            "fn get_call(",
+            "Match a fixed asset or board operation. Decode task IDs, history cursors and project names here.",
+        ),
+        (
             "Read",
             "native/board.blood",
             "fn full_board(",
@@ -498,6 +506,18 @@ ROUTES = {
             "native/worker/history.blood",
             "fn task_history(",
             "The preview and the worker select the same context independently of the page you are reading.",
+        ),
+        (
+            "Assemble",
+            "native/worker/packet.blood",
+            "fn task_packet(",
+            "Combine the task snapshot with the chosen excerpts, project plan and optional memory.",
+        ),
+        (
+            "Present",
+            "native/worker/detail.blood",
+            "fn present(",
+            "Show the worker context and activity page. Private session identifiers stay in the worker exchange.",
         ),
         (
             "Update",

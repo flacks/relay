@@ -1,14 +1,16 @@
 namespace relay
 
 // One private conversation per launch. A provider supplies text only. The
-// host supplies the task packet, tool snapshots and transaction receipts.
+// host supplies project policy, memory, tool snapshots and transaction receipts.
 @derive(std.Json)
 struct RunKey { task: u64, run: i64 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct Preparation {
-    packet: Input = Input {}
-    head: Checkpoint = Checkpoint {}
+    fixed: std.Map<str,str>
+    memory: Vec<str>
+    head: Checkpoint
 }
 
 @derive(std.Json)
@@ -109,19 +111,17 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
     let next: u64 = 0
     let rev: u64 = 0
     loop {
-        let .Preparing { frame: pending, history, files } = prepare_frame(path,key)? else { break }
+        let .Preparing { frame: pending, history, packet } = prepare_frame(path,key)? else { break }
         send_frame(pending)?
         let prep = std.json.decode<Preparation>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
-        prep.packet.events = history.events
-        prep.packet.pauseNote = history.pauseNote
-        prep.packet.skills = history.skills
-        let job = prep.packet.task
+        let (input,_) = task_packet(packet,move history,prep.fixed,move prep.memory)?
+        let job = input.task
         if job.id != key.task || job.stage != "Working" || job.rev <= rev ||
             job.turn == 0 || job.turn > job.budget || (next != 0 && job.turn != next) ||
             !allowed_head(job,prep.head) { fail bsqlite.Error.Mismatch }
         rev = job.rev
         // Render only the context packet. The tool snapshot arrives after inference.
-        let prompt = request(prep.packet)
+        let prompt = request(input)
         send_frame("{\"op\":\"model\",\"request\":$prompt}")?
         let frame = std.json.decode<AnswerFrame>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
         if frame.state == "stop" { break }
@@ -130,7 +130,7 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
             next = job.turn
             continue
         }
-        let result = resolve_answer(path,key.run,job,prep.head,grants,files,move frame)?
+        let result = resolve_answer(path,key.run,job,prep.head,grants,packet.files,move frame)?
         if result.state == "notify" {
             send_frame(r#"{"op":"done","notify":true}"#)?
             return

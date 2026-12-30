@@ -95,7 +95,7 @@ def connect(worker, database, git_env=None):
 
 
 @contextmanager
-def channel(command, env, *, timeout=None):
+def channel(command, env, *, timeout=None, unavailable=ValueError):
     try:
         proc = subprocess.Popen(
             command,
@@ -106,7 +106,7 @@ def channel(command, env, *, timeout=None):
             bufsize=0,
         )
     except OSError:
-        raise ValueError("Worker unavailable.") from None
+        raise unavailable("Worker unavailable.") from None
     with proc:
         try:
             os.set_blocking(proc.stdin.fileno(), False)

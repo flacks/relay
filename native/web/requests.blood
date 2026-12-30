@@ -36,9 +36,8 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.
     let span = req.head.target
     let target = http.text(req.rx.view_of(), span.off.to_u64(), span.off.to_u64() + span.len.to_u64()) ?? ""
     if !target.starts_with("/") || target.starts_with("//") || target.contains("#") { return reject(400) }
-    let post = req.method() == .Post
-    if post {
-        let path = std.bytes.to_str(req.path()) ?? ""
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let call = if req.method() == .Post {
         if req.route_id() == http.NO_ROUTE { return reject(400) }
         if path.starts_with("/api/matrix/") && (origin is .None || target != path) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
@@ -51,12 +50,22 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.
         if marker != .Some("1") || size == 0 || size > limit || req.head.chunked || !json_type(mime ?? "") {
             return reject(400)
         }
-    } else if req.method() != .Get || !req.body_bytes().is_empty() {
-        return reject(405)
+        let body = std.bytes.to_str(req.body_bytes()) catch { _ => return reject(400) }
+        Call { op: "post", path, body }
+    } else {
+        if req.method() != .Get || !req.body_bytes().is_empty() { return reject(405) }
+        let query = std.bytes.to_str(req.query()) ?? ""
+        let get = get_call(path, query) catch {
+            BadView { reason } => {
+                if path.starts_with("/peek/") { return reject(404) }
+                let msg = "{\"error\":${std.json.encode(reason)}}"
+                return protect(http.Response.text(409, msg), "application/json", false, false)
+            }
+        }
+        get.gzip = !get.mime.is_empty() && accepts_gzip(req.header("Accept-Encoding") ?? "")
+        get
     }
-    let body = std.bytes.to_str(req.body_bytes()) catch { _ => return reject(400) }
-    let gzip = !post && accepts_gzip(req.header("Accept-Encoding") ?? "")
-    exchange(Call { post, target, body, gzip }, req) catch {
+    exchange(call, req) catch {
         _ => {
             // A lost response may already have committed a change. Never retry.
             std.sys.Stdio.write_out("disconnected\n") catch { _ => return reject(503) }

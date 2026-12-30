@@ -12,7 +12,17 @@ from pathlib import Path
 WORKERS = 4
 # Allow for JSON escaping of the largest library edit.
 FRAME_LIMIT = 4 * 1024 * 1024
-FIELDS = {"post": bool, "target": str, "body": str, "gzip": bool}
+FIELDS = {
+    "op": str,
+    "path": str,
+    "body": str,
+    "gzip": bool,
+    "mime": str,
+    "task_id": int,
+    "before": int,
+    "project": str,
+    "oid": str,
+}
 
 
 @dataclass(frozen=True, slots=True)

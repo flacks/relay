@@ -2,9 +2,10 @@
 
 import json
 import os
-import subprocess
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,28 +45,89 @@ class TaskDetail(unittest.TestCase):
             )
             for i in range(61):
                 host.event(db, 1, "note", f"entry {i}")
-        with patch.object(
-            host, "transaction", side_effect=AssertionError("second snapshot")
+            data, files = db.execute(
+                "SELECT data,files FROM tasks WHERE id=1"
+            ).fetchone()
+
+        exchange = host.worker_pipe.exchange
+        frames = []
+
+        def record(proc, payload, *args, **kwargs):
+            reply = exchange(proc, payload, *args, **kwargs)
+            frames.append((payload, reply))
+            return reply
+
+        with (
+            patch.object(
+                host, "transaction", side_effect=AssertionError("second snapshot")
+            ),
+            patch.object(
+                host.worker_pipe, "channel", wraps=host.worker_pipe.channel
+            ) as channel,
+            patch.object(host.worker_pipe, "exchange", side_effect=record),
         ):
             latest = host.read("/api/task/1")
+            channel.assert_called_once()
+            self.assertEqual(
+                channel.call_args.args[0], [host.WORKER, host.DB, "detail"]
+            )
+            (query, resolve), (inputs, done) = frames
+            self.assertEqual(query, {"id": 1, "before": 2**63 - 1})
+            self.assertEqual(
+                resolve,
+                {"op": "resolve", "data": data, "files": files, "repository": ""},
+            )
+            self.assertEqual(
+                inputs, {"scope": latest["scope"], "memory": [], "fixed": {}}
+            )
+            self.assertEqual(done, {"op": "done", "view": latest})
             older = host.read("/api/task/1", latest["events"][0]["seq"])
-            raw = host.task_read("detail", id=1, run=1)
+        self.assertNotIn("private-", host.dump(frames))
+        self.assertNotIn("head", latest)
         self.assertTrue(latest["more"])
         self.assertEqual(
             [e["text"] for e in latest["events"]], [f"entry {i}" for i in range(1, 61)]
         )
         self.assertEqual(older["events"][-1]["text"], "entry 0")
+        self.assertFalse(older["more"])
         self.assertEqual(older["context"], latest["context"])
         self.assertEqual(latest["task"]["future"], "preserved")
         self.assertEqual(
             latest["session"], {"mode": "saved", "turns": 2, "model": "example"}
         )
-        self.assertNotIn("private-", host.dump([raw, latest]))
         self.assertEqual(
             [x["delivery"] for x in latest["previews"]],
             ["retrying", "queued", "sent", None, None],
         )
         self.assertEqual([x["data"] for x in latest["previews"]], list("65432"))
+
+    def test_memory_is_opt_in_and_runs_after_the_snapshot_closes(self):
+        decision = "Keep the existing clock label."
+        concurrent = "Posted while resolving memory"
+
+        def resolve(project, title):
+            # An open reader would block this writer. A second snapshot would
+            # incorrectly mix the new event into the original page or prompt.
+            with closing(sqlite3.connect(host.DB, timeout=0)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                host.event(writer, 1, "note", concurrent)
+                writer.commit()
+            return {}, [decision]
+
+        with patch.object(host, "memory_search", side_effect=resolve) as search:
+            plain = host.read("/api/task/1")
+            search.assert_not_called()
+            with host.transaction(True) as db:
+                db.execute(
+                    "UPDATE tasks SET data=json_set(data,'$.recall',json('true')) WHERE id=1"
+                )
+            opted_in = host.read("/api/task/1")
+            search.assert_called_once_with(
+                plain["task"]["project"], plain["task"]["title"]
+            )
+        self.assertNotIn(decision, plain["context"])
+        self.assertIn("Selected memory: " + decision, opted_in["context"])
+        self.assertNotIn(concurrent, host.dump(opted_in))
 
     def test_search_is_scoped_and_uses_character_offsets(self):
         with host.transaction(True) as db:
@@ -88,23 +150,45 @@ class TaskDetail(unittest.TestCase):
             host.event(db, 1, "note", "preserve this decision")
             host.apply(db, host.task(db, 1), "start", confirm=True)
             run = host.last_start(db, 1)
+            data, files = db.execute(
+                "SELECT data,files FROM tasks WHERE id=1"
+            ).fetchone()
+        preview = host.read("/api/task/1")["context"]
         with host.worker_pipe.connect(host.require_worker(), host.DB) as exchange:
             frame = exchange({"task": 1, "run": run})
-            self.assertEqual(frame["op"], "prepare")
+            self.assertEqual(
+                frame, {"op": "prepare", "data": data, "files": files, "head": None}
+            )
             self.assertNotIn("preserve this decision", host.dump(frame))
             inputs = host.Run(1, run).prepare(frame)
-            self.assertNotIn("preserve this decision", host.dump(inputs))
+            self.assertEqual(inputs, {"head": {}, "fixed": {}, "memory": []})
             request = exchange(inputs)
             self.assertEqual(request["op"], "model")
-            self.assertIn("preserve this decision", json.dumps(request["request"]))
+            self.assertIn("preserve this decision", preview)
+            self.assertEqual(
+                request["request"]["messages"], [{"role": "user", "content": preview}]
+            )
             self.assertEqual(exchange({"state": "stop"})["op"], "done")
 
     def test_read_error_never_silently_switches_to_a_second_snapshot(self):
         with patch.object(
-            host, "invoke", side_effect=subprocess.CalledProcessError(75, "worker")
-        ):
-            response = host.serve_request(
-                post=False, target="/api/task/1", body="", gzip=False
-            )
+            host.worker_pipe,
+            "exchange",
+            side_effect=sqlite3.OperationalError("worker busy"),
+        ) as exchange:
+            response = host.serve_request(op="task", task_id=1)
+        exchange.assert_called_once()
         self.assertEqual(response.status, 503)
         self.assertNotIn(b"worker", response.body)
+
+    def test_worker_unavailable_is_distinct_from_an_unknown_task(self):
+        with patch.object(
+            host.worker_pipe.subprocess, "Popen", side_effect=OSError("process limit")
+        ) as spawn:
+            unavailable = host.serve_request(op="task", task_id=1)
+        spawn.assert_called_once()
+        self.assertEqual(unavailable.status, 503)
+        self.assertNotIn(b"process limit", unavailable.body)
+        unknown = host.serve_request(op="task", task_id=9999)
+        self.assertEqual(unknown.status, 409)
+        self.assertEqual(json.loads(unknown.body), {"error": "Unknown task"})

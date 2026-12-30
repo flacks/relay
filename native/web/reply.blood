@@ -2,10 +2,15 @@ namespace web
 
 @derive(std.Json)
 struct Call {
-    post: bool
-    target: str
-    body: str
-    gzip: bool
+    op: str
+    path: str = ""
+    body: str = ""
+    gzip: bool = false
+    mime: str = ""
+    task_id: i64 = 0
+    before: i64 = 9223372036854775807
+    project: str = ""
+    oid: str = ""
 }
 
 @derive(std.Json)
@@ -55,7 +60,7 @@ fn exchange(call: Call, req: http.Request) -> http.Response needs { std.sys.Stdi
     let info = std.json.decode<Reply>(raw) catch { _ => fail Disconnected {} }
     if info.length > 67108864 { fail Disconnected {} }
     let body = receive(info.length)?
-    let asset = info.status == 200 && !info.etag.is_empty() && !call.post && !call.target.starts_with("/api/")
+    let asset = info.status == 200 && !info.etag.is_empty() && !call.mime.is_empty()
     let matched = asset && req.header("If-None-Match") == .Some(info.etag.clone())
     let res = if matched {
         http.Response.empty(304u16)
@@ -71,8 +76,7 @@ fn exchange(call: Call, req: http.Request) -> http.Response needs { std.sys.Stdi
     }
     // Revalidation must keep the cached document's policy. Match only the
     // exact page paths, independent of any query used to open the board.
-    let path = std.bytes.to_str(req.path()) ?? ""
     let wasm = asset && info.mime == "text/html" && info.filename.is_empty() &&
-        (path == "/" || path == "/peek/" || path == "/peek/index.html")
+        (call.op == "web" || call.op == "peek") && call.path == "index.html"
     protect(move res, info.mime, asset, wasm)
 }

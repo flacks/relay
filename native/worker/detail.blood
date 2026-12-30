@@ -7,23 +7,9 @@ priv struct ViewRequest {
     phrase: str = ""
 }
 
-// Keep original JSON for task extensions and for file order. Only these
-// attached excerpts and the history window can feed the context builder.
-@derive(std.Json)
-priv struct PacketRows {
-    data: str
-    files: str
-    guides: Vec<std.json.Value>
-    references: Vec<std.json.Value>
-    plan: std.json.Value
-    handoff: std.json.Value
-    investigation: std.json.Value
-}
-
 // The operator gets an activity page, delivery state and public session
 // summary. Private Codex identifiers belong only to the prepare exchange.
-@derive(std.Json)
-priv struct TaskView {
+struct Inspection {
     packet: PacketRows
     history: TaskHistory
     activity: ActivityPage
@@ -37,7 +23,8 @@ priv struct TaskView {
 @derive(std.Json)
 priv struct PrepareFrame {
     op: str = "prepare"
-    packet: PacketRows
+    data: str
+    files: str
     head: std.json.Value
 }
 
@@ -78,11 +65,11 @@ priv fn packet_rows(mut db: bsqlite.Database, job: Task, move data: str, move fi
     let investigation = if job.project == "Relay" {
         optional_row(mut db, "SELECT data FROM investigations WHERE task=?", id)?
     } else { std.json.Value.Null }
-    PacketRows { data, files, guides, references, plan, handoff, investigation }
+    PacketRows { job:job.clone(), data, files, guides, references, plan, handoff, investigation }
 }
 
 priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRows, before: i64)
-    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    -> BoardRead needs { std.sys.Fs } fails { bsqlite.Error } {
     let id = job.id.to_i64()
     let history = task_history(mut db,job)?
     let activity = activity_page(mut db, job, before)?
@@ -100,20 +87,28 @@ priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRow
     let scopeRequest = if job.pendingScope.is_empty() { std.json.Value.Null } else {
         optional_row(mut db,"SELECT data FROM scope_requests WHERE task=?",id)?
     }
+    if !job.pendingScope.is_empty() {
+        if scopeRequest.is_null() { return .Public(r#"{"error":"Missing scope request."}"#) }
+        let .Some(version) = scopeRequest.get_view("version") else { fail bsqlite.Error.Mismatch }
+        if version.as_str() != .Some(job.pendingScope.clone()) {
+            return .Public(r#"{"error":"Scope request changed."}"#)
+        }
+    }
     let repository = ""
     if !job.repository.is_empty() {
         let rows = db.query_params("SELECT files FROM repository_snapshots WHERE version=?",
             [bsqlite.OwnedVal.text(job.repository)])?
         if rows.len() == 1 { repository = rows.rows[0].vals[0].as_str() ?? "" }
     }
-    std.json.encode(TaskView { packet, history, activity, session, previews, review, scopeRequest, repository })
+    .Inspecting(Inspection { packet, history, activity, session, previews, review, scopeRequest, repository })
 }
 
 // During a run, keep selected history in the Blood process. The host only
 // needs project attachments to validate sources and provide tool context.
 enum BoardRead {
     Public(str)
-    Preparing { frame: str, history: TaskHistory, files: str }
+    Inspecting(Inspection)
+    Preparing { frame: str, history: TaskHistory, packet: PacketRows }
     Stopped
 }
 
@@ -140,12 +135,12 @@ priv fn read_snapshot(path: str, req: ViewRequest, search: bool, run: i64)
         if job.stage != "Working" || starts.rows[0].vals[0].as_i64() != .Some(run) { return .Stopped }
     }
     let packet = packet_rows(mut db, job, move data, move files)?
-    if run == 0 { return .Public(inspect_view(mut db, job, move packet, req.before)?) }
+    if run == 0 { return inspect_view(mut db, job, move packet, req.before)? }
     let head = optional_row(mut db, r#"SELECT json_object('task',task,'mode',mode,'model',model,
         'turns',turns,'thread',thread,'turn',turn) FROM codex_sessions WHERE task=?"#,id)?
     let history = task_history(mut db, job)?
-    let snapshot = packet.files.clone()
-    .Preparing { frame: std.json.encode(PrepareFrame { packet, head }), history, files: snapshot }
+    let frame = PrepareFrame { data: packet.data.clone(), files: packet.files.clone(), head }
+    .Preparing { frame: std.json.encode(frame), history, packet }
 }
 
 priv fn read_retry(path: str, req: ViewRequest, search: bool, run: i64)
@@ -164,10 +159,10 @@ priv fn read_retry(path: str, req: ViewRequest, search: bool, run: i64)
     }
 }
 
-fn board_view(path: str, action: str, raw: str) -> str
+fn search_view(path: str, raw: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let req = std.json.decode<ViewRequest>(raw) catch { _ => return r#"{"error":"Invalid request"}"# }
-    let .Public(body) = read_retry(path, req, action == "search", 0)? else { fail bsqlite.Error.Mismatch }
+    let .Public(body) = read_retry(path, req, true, 0)? else { fail bsqlite.Error.Mismatch }
     body
 }
 
@@ -175,4 +170,79 @@ fn prepare_frame(path: str, key: RunKey) -> BoardRead
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if key.task > 9223372036854775807u64 || key.run <= 0 { fail bsqlite.Error.Mismatch }
     read_retry(path, ViewRequest { id: key.task.to_i64() }, false, key.run)?
+}
+
+// Only the project validation callback needs the saved source snapshot.
+// No public frame has a slot for a private Codex checkpoint.
+@derive(std.Json)
+priv struct ResolveFrame {
+    op: str = "resolve"
+    data: str
+    files: str
+    repository: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Resolved {
+    scope: std.json.Value
+    fixed: std.Map<str,str>
+    memory: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TaskView {
+    task: std.Map<str,std.json.Value>
+    session: std.json.Value
+    scope: std.json.Value
+    scopeRequest: std.json.Value
+    guides: Vec<std.json.Value>
+    references: Option<Vec<std.json.Value>>
+    plan: std.json.Value
+    handoff: std.json.Value
+    files: std.Map<str,str>
+    investigation: std.json.Value
+    readonly: Vec<str>
+    events: Vec<ActivityEvent>
+    more: bool
+    review: std.json.Value
+    context: str
+    previews: Vec<std.json.Value>
+}
+
+priv fn present(move rows: Inspection, move resolved: Resolved) -> str fails { bsqlite.Error } {
+    let (input,files) = task_packet(rows.packet,move rows.history,resolved.fixed,move resolved.memory)?
+    let code = pinned_code(input.task)
+    let data = std.json.decode<std.Map<str,std.json.Value>>(rows.packet.data) catch { _ => fail bsqlite.Error.Mismatch }
+    // Keep extensions and absent optional fields exactly as on the board.
+    if input.task.worker == "openai" { data.insert("effort",.Str { value: input.task.effort.clone() }) }
+    if !data.contains("speed") { data.insert("speed",.Str { value: input.task.speed.clone() }) }
+    let preview = context(input)
+    let view = TaskView {
+        task: data, session: rows.session, scope: resolved.scope, scopeRequest: rows.scopeRequest,
+        guides: rows.packet.guides,
+        references: if code { .Some(rows.packet.references) } else { .None },
+        plan: rows.packet.plan, handoff: if code { rows.packet.handoff } else { .Null },
+        files, investigation: rows.packet.investigation, readonly: input.readonly,
+        events: rows.activity.events, more: rows.activity.more, review: rows.review,
+        context: preview, previews: rows.previews
+    }
+    std.json.encode(view)
+}
+
+fn inspect_task(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let req = std.json.decode<ViewRequest>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    let result = read_retry(path,req,false,0)?
+    if result is .Public(error) {
+        send_frame("{\"op\":\"done\",\"view\":$error}")?
+        return
+    }
+    let .Inspecting(rows) = result else { fail bsqlite.Error.Mismatch }
+    // read_retry has closed SQLite before any project or memory lookup.
+    send_frame(std.json.encode(ResolveFrame {
+        data: rows.packet.data.clone(), files: rows.packet.files.clone(), repository: rows.repository.clone()
+    }))?
+    let resolved = std.json.decode<Resolved>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    let view = present(move rows,move resolved)?
+    send_frame("{\"op\":\"done\",\"view\":$view}")?
 }

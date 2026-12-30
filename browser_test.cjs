@@ -1059,19 +1059,21 @@ const assert = require("node:assert/strict");
         });
       }
       await button("Browse").click();
-      await p.locator("#query").fill("review.publish_review");
-      await p.locator(".result").first().click();
+      // This test is in the searchable snapshot too. Target the worker call.
+      const publish = ["review", "publish_review"].join(".");
+      await p.locator("#query").fill(publish);
+      await p.locator(".result").filter({ hasText: "checked.repo" }).click();
       await p.locator("#source .target mark").waitFor();
       assert.equal(
         await p.locator("#source .target mark").textContent(),
-        "review.publish_review",
+        publish,
       );
       assert.equal(seen.filter(([, u]) => u.endsWith("/api/source")).length, 1);
       assert.ok(
         seen.every(
           ([method, url]) =>
             method === "GET" &&
-            !url.includes("review.publish_review") &&
+            !url.includes(publish) &&
             new URL(url).origin === new URL(p.url()).origin,
         ),
       );
@@ -1085,7 +1087,8 @@ const assert = require("node:assert/strict");
       const saved = p.url();
       await p.reload();
       await target.waitFor();
-      assert.match(await target.textContent(), /git_project\.pin/);
+      assert.equal(await p.locator("#path").textContent(), "native/worker/completion.blood");
+      assert.ok((await target.textContent()).includes(publish));
       await button("Browse").click();
       await button("History").click();
       await p.locator("#items summary").first().click();

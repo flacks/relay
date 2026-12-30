@@ -5,6 +5,7 @@ struct Launch {
     request: Input
     notify: bool
     receipt: str
+    withMemory: bool = false
 }
 
 @derive(std.Json)
@@ -40,6 +41,10 @@ fn start_run(path: str, launch: Launch) -> LaunchResult
         return LaunchResult { error: "Task changed. Refresh and retry." }
     }
 
+    let memory = db.query_params("SELECT 1 FROM task_memories WHERE task=?", [.Int(id)])?
+    if launch.withMemory != (memory.len() == 1) {
+        return LaunchResult { error:"Check the selected project memory before starting. Use --with-memory in the CLI." }
+    }
     let heads = db.query_params("SELECT mode,model FROM codex_sessions WHERE task=?", [.Int(id)])?
     if heads.len() == 1 {
         let .Some(mode) = heads.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }

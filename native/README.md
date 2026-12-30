@@ -96,6 +96,19 @@ The same transaction links learning evidence to the accepted review and
 queues eligible corrections for local comparison if configured. Enabling
 a suggested skill, exporting a patch and merging remain separate actions.
 
+## Learning and evidence
+
+The Blood worker builds the Learning list from accepted tasks, counting
+each task once per rule even if both the reviewer and worker proposed it.
+It handles rule edits, recurring guide recommendations and decisions about
+similar wording. The host schedules comparisons and passes approved text
+to the local embedding client. Different wordings require confirmation.
+
+For a library commit based on a lesson, `guard-lesson` checks the rule
+revision and evidence count under a SQLite write reservation. It keeps
+the reservation through the reviewed Git edit and releases it when the
+host replies or disconnects. The database receives no draft or diff.
+
 ## Worker transactions
 
 The host sends private requests to `relay-worker PATH` over standard input.
@@ -275,6 +288,8 @@ pipe. Blood checks the destination, constructs the JSON and reads only the
 selected chat credential. The credential must be a regular file up to 8 KiB.
 For embeddings, only the accepted correction texts go to the configured
 Ollama endpoint at `/api/embed`. No bearer token accompanies them.
+The Blood client checks dimensions and finite values, then returns cosine
+scores in thousandths. Embedding vectors stay inside the client.
 
 Blood pipes the URL, headers and JSON into curl for
 HTTPS or literal IPv4 loopback. The client ignores curl configuration files
@@ -286,6 +301,6 @@ For [project memory](../PROJECTS.md#search-project-memory), the same binary
 uses a fixed search operation on loopback. Session setup, search and
 cleanup run in the helper without chat credentials. It checks the response
 ID, project and active status before returning bounded text. Unselected
-matches are never added to the task. The host verifies the selection
-against a fresh search, then checks the task revision in the transaction
-that saves the excerpt. The worker reads this snapshot on every turn.
+matches are never added to the task. The worker checks the mapped project
+and prepared task before search. It verifies the selected text against the
+fresh results and checks the revision again when saving the excerpt. The worker reads this snapshot on every turn.

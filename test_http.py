@@ -226,7 +226,7 @@ class Providers(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         adapters.completion("strata", worker_request("strata"))
                     with self.assertRaises(ValueError):
-                        related.embed([PROMPT])
+                        related.scores([PROMPT])
                     self.assertEqual([c[0] for c in calls], [CHAT, "/api/embed"])
             self.assertFalse(leaked)
 

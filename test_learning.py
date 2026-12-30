@@ -2,8 +2,10 @@
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,11 +50,10 @@ class Learning(unittest.TestCase):
             for name in (PROJECT, "Other")
         }
         self.enterContext(patch.object(host, "PROJECT_BUNDLES", projects))
-        for adapter in ("memory_preview", "memory_search"):
-            mock = self.enterContext(
-                patch.object(host, adapter, side_effect=AssertionError)
-            )
-            self.addCleanup(mock.assert_not_called)
+        mock = self.enterContext(
+            patch.object(host, "memory_search", side_effect=AssertionError)
+        )
+        self.addCleanup(mock.assert_not_called)
         host.init()
 
     def new(self, title, project=PROJECT, **kw):
@@ -138,18 +139,18 @@ class Learning(unittest.TestCase):
     def enable_matching(self):
         batches = []
 
-        def vectors(texts):
+        def compare(texts):
             batches.append(list(texts))
-            return [[1.0, 0.0] for _ in texts]
+            return [1000] * (len(texts) - 1)
 
-        self.enterContext(patch.object(host.related, "embed", vectors))
+        self.enterContext(patch.object(host.related, "scores", compare))
         self.enterContext(
             patch.dict(os.environ, RELAY_EMBED_URL="http://127.0.0.1:11434/api/embed")
         )
         return batches
 
     def related(self):
-        host.related.drain(host.transaction, host.engine)
+        host.related.drain(host.related_job)
         return host.read("/api/settings")["related"]["pairs"]
 
     def pair(self):
@@ -236,7 +237,7 @@ class Learning(unittest.TestCase):
         action(self.corrected(self.new("First"), LEFT), "accept")
         second = action(self.corrected(self.new("Second"), RIGHT), "accept")
         with patch.object(
-            host.related, "embed", side_effect=TimeoutError("Private error")
+            host.related, "scores", side_effect=TimeoutError("Private error")
         ):
             self.assertEqual(self.related(), [])
         self.assertEqual(
@@ -255,17 +256,24 @@ class Learning(unittest.TestCase):
             [[1, 0], [1, float("nan")]],
         ):
             with (
-                patch.object(host.related, "embed", return_value=vectors),
+                http_server({"model": "nomic-embed-text", "embeddings": vectors}) as (
+                    url,
+                    _,
+                ),
+                patch.dict(os.environ, RELAY_EMBED_URL=url + "/api/embed"),
                 self.assertRaises(ValueError),
             ):
                 host.related.scores([LEFT, RIGHT])
         for value, expected in ((0.8499, False), (0.8501, True)):
             vectors = [[1, 0], [value, (1 - value**2) ** 0.5]]
-            with patch.object(host.related, "embed", return_value=vectors):
-                rows = host.related.compare(
-                    host.engine, {"task": 2, "text": RIGHT}, [{"task": 1, "text": LEFT}]
-                )
-                self.assertEqual(bool(rows), expected)
+            with (
+                http_server({"model": "nomic-embed-text", "embeddings": vectors}) as (
+                    url,
+                    _,
+                ),
+                patch.dict(os.environ, RELAY_EMBED_URL=url + "/api/embed"),
+            ):
+                self.assertEqual(host.related.scores([RIGHT, LEFT])[0] >= 850, expected)
 
     def test_later_exact_alternate_is_bound_to_confirmed_wording(self):
         request = self.pair()
@@ -287,7 +295,7 @@ class Learning(unittest.TestCase):
             self.assertEqual(host.related.scores([LEFT, RIGHT]), [0])
             os.environ["RELAY_EMBED_URL"] = "http://example.test/api/embed"
             with self.assertRaises(ValueError):
-                host.related.embed([LEFT, RIGHT])
+                host.related.scores([LEFT, RIGHT])
         (call,) = calls
         path, headers, data = call
         self.assertEqual(path, "/api/embed")
@@ -338,8 +346,8 @@ class Learning(unittest.TestCase):
         self.assertTrue(all(e["correction"] for e in proposal["evidence"]))
         ref = {"lesson": proposal["id"], "rev": proposal["rev"], "accepted": 2}
         action(self.corrected(self.new("Third")), "accept")
-        with host.transaction() as c, self.assertRaises(ValueError):
-            host.learning.verified(c, ref)
+        with self.assertRaises(ValueError):
+            host.verified_lesson(ref)
 
     def test_recent_worker_repeats_keep_the_original_corrections_visible(self):
         for title in ("First", "Second"):
@@ -464,8 +472,8 @@ class Learning(unittest.TestCase):
             self.assertEqual(
                 before, list(c.execute("SELECT * FROM lessons ORDER BY id"))
             )
-            self.assertEqual(host.learning.skills(c, "Other"), [])
-            once, child, old = host.learning.skills(c, PROJECT)
+        self.assertEqual(host.cli_request(["skills", "Other"]), [])
+        once, child, old = host.cli_request(["skills", PROJECT])
         self.assertEqual(once["accepted"], 0)
         self.assertEqual(old["evidence"][0]["task"], verified["id"])
         self.assertEqual(child["accepted"], 0)
@@ -530,6 +538,48 @@ class Learning(unittest.TestCase):
             "revision": library.revision,
             "id": "testing/clock",
         }
+
+    def test_successes_suggest_the_repeated_guide_unless_it_was_unhelpful(self):
+        ref, _ = self.library_fixture()
+        for title in ("Morning", "Weekend"):
+            card = self.new(title)
+            (row,) = host.find_guides(card["id"], card["rev"], "testing/other")
+            card = action(
+                card,
+                "include-guide",
+                skill=row["id"],
+                version=row["version"],
+                line=row["line"],
+            )
+            done = action(self.finish(card, "Keep spacing consistent."), "accept")
+        request = {**ref, "accepted": 2, "query": ""}
+        (found,) = host.lesson_guides(request)["rows"]
+        self.assertEqual(found["id"], "testing/other")
+        self.assertIn("Used on 2 accepted tasks", found["reasons"])
+        action(
+            done,
+            "rate-guide",
+            skill=row["id"],
+            version=row["version"],
+            previous="",
+            rating="not-useful",
+        )
+        self.assertEqual(host.lesson_guides(request)["rows"], [])
+
+    def test_skill_commit_reserves_evidence_until_disconnect(self):
+        ref, _ = self.library_fixture()
+        action(self.finish(self.new("First")), "accept")
+        with host.worker_pipe.channel(
+            [host.require_worker(), host.DB, "guard-lesson"], {"LANG": "C.UTF-8"}
+        ) as send:
+            self.assertEqual(send(host.lesson_reference(ref)), {"op": "verified"})
+            with (
+                closing(sqlite3.connect(host.DB, timeout=0)) as other,
+                self.assertRaisesRegex(sqlite3.OperationalError, "busy|locked"),
+            ):
+                other.execute("BEGIN IMMEDIATE")
+        with host.transaction(True):
+            pass
 
     def test_repeated_attachment_is_an_explained_target_even_without_word_overlap(self):
         ref, target = self.library_fixture()

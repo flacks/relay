@@ -11,16 +11,16 @@ struct Checkpoint {
     newTurn: str = ""
 }
 
-priv fn try_begin(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn try_begin(path: str, reserve: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     // Reserve the short write window up front. In rollback-journal mode
     // an overlapping board reader could otherwise block the final commit.
-    let _ = db.exec("BEGIN EXCLUSIVE")?
+    let _ = db.exec(if reserve { "BEGIN IMMEDIATE" } else { "BEGIN EXCLUSIVE" })?
     db
 }
 
-fn begin_write(path: str, task: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn begin_write(path: str, task: u64, reserve: bool = false) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // Retry admission only. Closing without COMMIT rolls back an abandoned
     // transaction. Never replay a failed write or an uncertain commit.
     // Concurrent workers finish together. Cap the delay and stagger the
@@ -29,7 +29,7 @@ fn begin_write(path: str, task: u64) -> bsqlite.Database needs { std.sys.Fs, std
     let ceiling: i64 = 20 + (task % 13).to_i64()
     let remaining: i64 = 2000
     loop {
-        return try_begin(path) catch {
+        return try_begin(path,reserve) catch {
             bsqlite.Error.Busy => {
                 if delay > remaining { fail bsqlite.Error.Busy }
                 std.sys.Clock.sleep(std.time.millis(delay))
@@ -222,4 +222,29 @@ test "edits reject duplicate paths and require an opened writable source" {
     assert (try plan_files([file.clone()], [change.clone(),change.clone()])) is .Err(.Mismatch)
     assert (try plan_files([Snapshot { opened: false, ..file.clone() }], [change.clone()])) is .Err(.Mismatch)
     assert (try plan_files([Snapshot { writable: false, ..file.clone() }], [change.clone()])) is .Err(.Mismatch)
+}
+
+// SQLite defers the shared lock until the first read. Acquire it here so
+// retries cannot split a Learning view or replay a mutation.
+priv fn try_read(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let _ = db.query_params("SELECT 1 FROM tasks LIMIT 1",[])?
+    db
+}
+
+fn begin_read(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let delay: i64 = 20
+    loop {
+        return try_read(path) catch {
+            bsqlite.Error.Busy => {
+                if delay > 640 { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                delay *= 2
+                continue
+            }
+            e => fail e
+        }
+    }
 }

@@ -170,6 +170,10 @@ NATIVE_FILES = [
     "native/worker/plan.blood",
     "native/worker/detail.blood",
     "native/worker/packet.blood",
+    "native/worker/learning.blood",
+    "native/worker/lesson.blood",
+    "native/worker/memory.blood",
+    "native/worker/related.blood",
     "native/worker/history.blood",
     "native/worker/scope.blood",
     "test_actions.py",
@@ -386,10 +390,34 @@ ROUTES = {
             "Matching proposals share a project skill. Only accepted runs count as evidence.",
         ),
         (
+            "Match",
+            "native/worker/related.blood",
+            "fn related_next(",
+            "Compare eligible corrections locally. Only a reviewer can join different wordings.",
+        ),
+        (
+            "Rank",
+            "native/worker/learning.blood",
+            "fn project_skills(",
+            "Count distinct accepted tasks and surface repeated suggestions first.",
+        ),
+        (
             "Review",
             "contracts.blood",
             "fn lesson(input:",
             "You decide which lessons to enable. Editing an enabled lesson returns it to review.",
+        ),
+        (
+            "Save rule",
+            "native/worker/lesson.blood",
+            "fn lesson_action(",
+            "Check the current revision and active skill limit before saving a rule.",
+        ),
+        (
+            "Verify",
+            "native/worker/learning.blood",
+            "fn guard_lesson(",
+            "Hold the approved evidence steady while saving a reviewed library edit.",
         ),
         (
             "Select",
@@ -531,8 +559,8 @@ ROUTES = {
         ),
         (
             "Save excerpt",
-            "host.py",
-            "def change_memory(",
+            "native/worker/memory.blood",
+            "fn memory_action(",
             "Check the selected text again before saving a copy with this task.",
         ),
         (

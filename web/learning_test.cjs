@@ -30,6 +30,7 @@ function settings() {
       { ...lesson(1, "Clock", "Suggested", 2), corrections: 2 },
       lesson(2, "Cards"),
       lesson(3, "Clock", "Disabled", 2),
+      lesson(7, "Clock", "Suggested", 2),
       ...[4, 5, 6].map((id) => lesson(id, "Cards", "Enabled")),
     ],
     library: { editable: true, revision: "f".repeat(40), count: 1 },
@@ -133,10 +134,10 @@ async function exercise(browser, mode) {
   const learning = el('#nav [data-id="Learning"]');
   await learning.click();
   await el("#comparison").waitFor();
-  assert.equal(await learning.locator("b").innerText(), "3");
+  assert.equal(await learning.locator("b").innerText(), "4");
   assert.equal(await el("#list").getAttribute("data-engine"), engine);
   assert.ok(await button("suggest").isDisabled());
-  assert.equal(await el("#list .recurring").count(), 2);
+  assert.equal(await el("#list .recurring").count(), 3);
   await open(1);
   await el("#lesson-guides[open]").waitFor();
   assert.match(await el(".learning .meta").innerText(), /0\/3 active/);
@@ -177,6 +178,12 @@ async function exercise(browser, mode) {
   await open(3);
   await picker.waitFor();
   assert.equal(await picker.getAttribute("open"), null);
+  await open(7);
+  await el("#lesson-guides[open]").waitFor();
+  assert.match(
+    await picker.locator(".review-quote").innerText(),
+    /Private rule 7/,
+  );
   await open(4);
   await button("memory").waitFor();
   await rule.fill("Private edit");

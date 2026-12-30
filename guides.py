@@ -242,16 +242,18 @@ def destinations(lib, lesson, query, engine):
         targets[skill] = match["reasons"]
         if query.strip() and len(targets) == 8:
             break
-    # Keep the catalog order among equally supported matches. An attachment
-    # alone is a fallback when the task uses different words from the guide.
+    # Rank repeated use first. Break ties with topical fit, then catalog order.
     if not query.strip():
-        usage = lesson.get("used", {})
+        usage = {}
         topical = set(targets)
-        for skill, count in usage.items():
+        for row in lesson.get("usage", []):
+            skill, count = row["skill"], row["tasks"]
             if (skill, "SKILL.md") in lib.docs:
-                targets.setdefault(skill, []).append(f"Used on {count} corrected tasks")
+                usage[skill] = count
+                kind = "corrected" if row["corrected"] == count else "accepted"
+                targets.setdefault(skill, []).append(f"Used on {count} {kind} tasks")
         order = sorted(
-            targets, key=lambda skill: (skill not in topical, -usage.get(skill, 0))
+            targets, key=lambda skill: (-usage.get(skill, 0), skill not in topical)
         )[:3]
     else:
         order = list(targets)

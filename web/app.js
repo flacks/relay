@@ -308,7 +308,11 @@ function browserLearning({ skills, pairs, editable }) {
       active: counts[s.group],
       badge: !s.recurring ? "" : s.corrected ? "correction" : "review",
       library:
-        !editable || !s.accepted ? "" : s.corrected ? "proposal" : "draft",
+        !editable || !s.accepted
+          ? ""
+          : s.corrected || (s.recurring && s.state === "Suggested")
+            ? "proposal"
+            : "draft",
     })),
   };
 }

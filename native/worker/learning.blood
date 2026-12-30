@@ -1,0 +1,171 @@
+namespace relay
+
+// The legacy SQLite view uses a correlated NOT EXISTS. Use a left join
+// for the same exclusion in bsqlite and leave old boards rollback-ready.
+priv const EVIDENCE: str = r#"WITH evidence AS (
+    SELECT task,rule,guide suggestion,checks,passed,accepted,1 correction
+        FROM review_corrections WHERE rule IS NOT NULL
+    UNION ALL
+    SELECT s.task,s.rule,s.suggestion,s.checks,s.passed,s.accepted,0
+        FROM lesson_sources s LEFT JOIN review_corrections r
+        ON r.task=s.task AND r.rule=s.rule
+        WHERE s.accepted IS NOT NULL AND r.task IS NULL)
+"#
+
+priv fn evidence_query(sql: str) -> str { "$EVIDENCE$sql" }
+
+// Fetch totals and a short evidence trail on the same SQLite snapshot.
+// Lesson IDs survive edits. Only the key for the current wording counts.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LearningQuery {
+    op: str
+    project: Option<str> = .None
+    lesson: i64 = 0
+    rev: i64 = 0
+    accepted: i64 = 0
+    compare: bool = false
+}
+
+@derive(std.Json)
+priv struct ProjectSkill {
+    id: i64
+    task: i64
+    project: str
+    state: str
+    text: str
+    rev: i64
+    accepted: i64
+    corrections: i64
+    recurring: bool
+    limit: u64
+    evidence: Vec<std.Map<str,std.json.Value>>
+}
+
+priv fn lesson_evidence(mut db: bsqlite.Database, rule: i64, key: str)
+    -> Vec<std.Map<str,std.json.Value>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fingerprint = std.crypto.sha256(std.bytes.of_str(key))
+    let rows = db.query_params(evidence_query(r#"SELECT json_object('task',s.task,'title',json_extract(t.data,'$.title'),
+        'rule',e.text,'revision',json_extract(t.data,'$.sourceRev'),'milestone',coalesce(p.title,''),
+        'checks',s.checks,'passed',s.passed), s.correction, r.fingerprint=?2
+        FROM evidence s JOIN events e ON e.seq=s.suggestion
+        JOIN tasks t ON t.id=s.task LEFT JOIN task_plans p ON p.task=s.task
+        LEFT JOIN review_corrections r ON s.correction AND r.task=s.task
+        WHERE s.rule=?1 ORDER BY s.correction DESC,s.accepted DESC LIMIT 6"#),
+        [.Int(rule),bsqlite.OwnedVal.blob(fingerprint)])?
+    let result = Vec.new<std.Map<str,std.json.Value>>()
+    for row in rows.rows {
+        let .Some(text) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let item = std.json.decode<std.Map<str,std.json.Value>>(text) catch { _ => fail bsqlite.Error.Mismatch }
+        if row.vals[1].as_i64() == .Some(1) {
+            item.insert("correction",.Bool { value: true })
+            if row.vals[2].as_i64() != .Some(1) { item.insert("paraphrase",.Bool { value: true }) }
+        }
+        result.push(item)
+    }
+    result
+}
+
+priv fn project_skills(mut db: bsqlite.Database, req: LearningQuery)
+    -> Vec<ProjectSkill> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let project = if req.project is .Some(p) { bsqlite.OwnedVal.text(p) } else { bsqlite.OwnedVal.Null }
+    let id = if req.op == "verify" { bsqlite.OwnedVal.Int(req.lesson) } else { bsqlite.OwnedVal.Null }
+    let rows = db.query_params(evidence_query(r#"SELECT l.id,l.task,l.project,l.state,l.text,l.rev,k.id,k.key,t.data,
+        coalesce(totals.n,0),coalesce(totals.corrections,0)
+        FROM lessons l LEFT JOIN lesson_keys k ON k.lesson=l.id AND k.current=1
+        LEFT JOIN (SELECT rule,count(*) n,sum(correction) corrections
+                   FROM evidence GROUP BY rule) totals ON totals.rule=k.id
+        LEFT JOIN tasks t ON t.id=l.task
+        WHERE l.state!='Dismissed' AND (?1 IS NULL OR l.project=?1) AND (?2 IS NULL OR l.id=?2)
+        ORDER BY (l.state='Suggested' AND coalesce(totals.corrections,0)>=2) DESC,
+                 (l.state='Suggested' AND coalesce(totals.n,0)>=2) DESC,
+                 (l.state='Suggested') DESC,l.id DESC"#),[project,id])?
+    let result = Vec.new<ProjectSkill>()
+    for row in rows.rows {
+        let .Some(skill) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(task) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(name) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(state) = row.vals[3].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(text) = row.vals[4].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(rev) = row.vals[5].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(accepted) = row.vals[9].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(corrections) = row.vals[10].as_i64() else { fail bsqlite.Error.Mismatch }
+        let evidence = if row.vals[6].as_i64() is .Some(rule) && accepted > 0 {
+            lesson_evidence(mut db,rule,row.vals[7].as_str() ?? "")?
+        } else { Vec.new<std.Map<str,std.json.Value>>() }
+        let limit = lesson_limit(row.vals[8].as_str() ?? "")?
+        result.push(ProjectSkill { id:skill, task, project:name, state, text, rev,
+            accepted, corrections, recurring:accepted>=2, limit, evidence })
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct GuideUsage { skill: str, tasks: i64, corrected: i64 }
+
+// Count distinct accepted tasks through the same de-duplicated evidence view.
+// An excerpt rated not useful cannot support a recommendation.
+priv fn repeated_guides(mut db: bsqlite.Database, lesson: i64)
+    -> Vec<GuideUsage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(evidence_query(r#"SELECT g.skill,count(*) n,sum(e.correction)
+        FROM lesson_keys k JOIN evidence e ON e.rule=k.id
+        JOIN task_guides g ON g.task=e.task
+        LEFT JOIN guide_feedback f ON f.task=g.task AND f.skill=g.skill
+        WHERE k.lesson=? AND k.current=1 AND coalesce(f.rating,'')!='not-useful'
+        GROUP BY g.skill HAVING count(*)>=2 ORDER BY n DESC,g.skill"#),[.Int(lesson)])?
+    let usage = Vec.new<GuideUsage>()
+    for row in rows.rows {
+        let .Some(skill) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(tasks) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(corrected) = row.vals[2].as_i64() else { fail bsqlite.Error.Mismatch }
+        usage.push(GuideUsage { skill,tasks,corrected })
+    }
+    usage
+}
+
+@derive(std.Json)
+priv struct LessonReview { skill: ProjectSkill, usage: Vec<GuideUsage> }
+
+@derive(std.Json)
+priv struct LearningView { skills: Vec<ProjectSkill>, related: std.json.Value }
+
+fn learning_view(path: str, raw: str) -> str needs { std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let req = std.json.decode<LearningQuery>(raw) catch { _ => return action_error("Invalid lesson request.") }
+    let db = begin_read(path)?
+    defer bsqlite.Database.close(move db)
+    if req.op == "related" { return related_view(mut db)?.encode() }
+    let skills = project_skills(mut db,req)?
+    if req.op == "skills" { return std.json.encode(skills) }
+    if req.op == "verify" {
+        if !current_evidence(req,skills) { return action_error("The rule or its evidence changed. Reopen Learning.") }
+        let usage = if skills[0].recurring { repeated_guides(mut db,req.lesson)? } else { Vec.new<GuideUsage>() }
+        return std.json.encode(LessonReview { skill: skills[0].clone(), usage })
+    }
+    if req.op != "learning" { return action_error("Unknown learning view.") }
+    let related = if req.compare { related_view(mut db)? } else {
+        std.json.decode<std.json.Value>(r#"{"state":"disabled","pairs":[]}"#) catch { _ => fail bsqlite.Error.Mismatch }
+    }
+    std.json.encode(LearningView { skills,related })
+}
+
+priv fn current_evidence(req: LearningQuery, skills: Vec<ProjectSkill>) -> bool {
+    req.accepted > 0 && req.lesson > 0 && req.rev >= 0 && skills.len() == 1 &&
+        skills[0].rev == req.rev && skills[0].accepted == req.accepted
+}
+
+// Only the commit path holds a reservation. The Git helper owns the actual
+// file transaction. Completion or a closed pipe releases this database lock.
+fn guard_lesson(path: str) needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails { bsqlite.Error } {
+    let req = std.json.decode<LearningQuery>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    if req.op != "verify" { fail bsqlite.Error.Mismatch }
+    let db = begin_write(path,0,true)?
+    defer bsqlite.Database.close(move db)
+    if !current_evidence(req,project_skills(mut db,req)?) {
+        send_frame(r#"{"op":"done","error":"The rule or its evidence changed. Reopen Learning."}"#)?
+        return
+    }
+    send_frame(r#"{"op":"verified"}"#)?
+    let _ = read_frame()?
+    let _ = db.exec("ROLLBACK")?
+    send_frame(r#"{"op":"done"}"#)?
+}

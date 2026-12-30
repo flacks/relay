@@ -79,6 +79,61 @@ fn complete(job: Request) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     std.json.encode(text)
 }
 
+// Retain the rounding errors of both the product and the sum. A one-bit
+// difference in a cosine near a threshold can change the floored score.
+priv struct ProductSum { total: f64 = 0.0, correction: f64 = 0.0 }
+
+priv fn add_product(mut sum: ProductSum, x: f64, y: f64) {
+    let term = x * y
+    let next = sum.total + term
+    let lost = if sum.total.abs() >= term.abs() {
+        (sum.total - next) + term
+    } else { (term - next) + sum.total }
+    sum.correction += lost + x.fma(y,-term)
+    sum.total = next
+}
+
+priv fn magnitude(vector: Vec<f64>) -> f64 fails { Unavailable } {
+    let peak: f64 = 0.0
+    for x in vector {
+        if !x.is_finite() { fail Unavailable {} }
+        peak = peak.max(x.abs())
+    }
+    if peak == 0.0 { fail Unavailable {} }
+    // Extract a power of two so scaling is exact. Even the smallest
+    // subnormal then has a nonzero square, and huge inputs cannot overflow.
+    let scale = std.f64.from_bits(peak.to_bits() & 0x7ff0_0000_0000_0000u64).max(std.f64.MIN_POSITIVE)
+    let squares = ProductSum {}
+    for x in vector {
+        let scaled = x / scale
+        add_product(mut squares,scaled,scaled)
+    }
+    let root = (squares.total + squares.correction).sqrt()
+    let residual = (-root).fma(root,squares.total) + squares.correction
+    let size = (root + residual / (2.0 * root)) * scale
+    if !size.is_finite() || size == 0.0 { fail Unavailable {} }
+    size
+}
+
+priv fn scores(vectors: Vec<Vec<f64>>) -> Vec<i64> fails { Unavailable } {
+    if vectors.is_empty() { fail Unavailable {} }
+    let width = vectors[0].len()
+    if width < 2 || width > 4096 { fail Unavailable {} }
+    let first = magnitude(vectors[0])?
+    let base = Vec.new<f64>()
+    for x in vectors[0] { base.push(x / first) }
+    let result = Vec.new<i64>()
+    for i in 1..vectors.len() {
+        if vectors[i].len() != width { fail Unavailable {} }
+        let size = magnitude(vectors[i])?
+        let dot = ProductSum {}
+        for j in 0..width { add_product(mut dot,base[j],vectors[i][j] / size) }
+        let score = (1000.0 * (dot.total + dot.correction)).floor().to_i64()
+        result.push(std.num.min(1000i64,score))
+    }
+    result
+}
+
 fn embed(job: Request) -> str needs { std.sys.Process } fails { Unavailable } {
     let texts = std.json.decode<Vec<str>>(job.payload.encode()) catch { _ => fail Unavailable {} }
     if texts.is_empty() { fail Unavailable {} }
@@ -89,7 +144,7 @@ fn embed(job: Request) -> str needs { std.sys.Process } fails { Unavailable } {
     let reply = std.json.decode<Vectors>(raw) catch { _ => fail Unavailable {} }
     if reply.model != request.model && reply.model != "${request.model}:latest" { fail Unavailable {} }
     if reply.embeddings.len() != request.input.len() { fail Unavailable {} }
-    std.json.encode(reply.embeddings)
+    std.json.encode(scores(reply.embeddings)?)
 }
 
 fn run() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unavailable } {
@@ -132,4 +187,33 @@ test "reject an unexpected worker or model before reading any credential" {
     }
     let job = Request { worker: "subq", url: "", payload }
     assert chat_body(job)? == job.payload.encode()
+}
+
+test "compare each embedding with the first and floor signed thousandths" {
+    let a: f64 = 0.8499
+    let b: f64 = 0.8501
+    assert scores([[1.0,0.0],[a,(1.0-a*a).sqrt()],[b,(1.0-b*b).sqrt()],
+        [0.0,1.0],[-1.0,1.0],[-1.0,0.0]])? == [849,850,0,-708,-1000]
+    assert scores([[1.0,0.0],[1.0,1e-7],[1.0,1e-9]])? == [999,1000]
+    assert scores([[1.0,1.0],[1.0,1.0]])? == [999]
+    assert scores([[3.0,4.0],[3.0,4.0]])? == [1000]
+}
+
+test "normalize large and tiny finite vectors before multiplying" {
+    let tiny = std.f64.from_bits(1u64)
+    assert scores([[1e308,0.0],[1e-300,1e-300],[1e308,1e308],[tiny,0.0]])? == [707,707,1000]
+    assert scores([[1e308,1e308],[1e-300,-1e-300]])? == [0]
+}
+
+test "invalid embeddings reject the whole batch" {
+    assert (try scores([])) is .Err(_)
+    assert (try scores([[1.0]])) is .Err(_)
+    assert (try scores([[1.0,0.0],[0.0,1.0,0.0]])) is .Err(_)
+    assert (try scores([[0.0,0.0]])) is .Err(_)
+    assert (try scores([[1.0,1.0],[std.f64.NAN,1.0]])) is .Err(_)
+    assert (try scores([[1.0,std.f64.INFINITY]])) is .Err(_)
+    assert (try scores([[std.f64.MAX,std.f64.MAX]])) is .Err(_)
+    let long = Vec.new<f64>()
+    for _ in 0..4097 { long.push(1.0) }
+    assert (try scores([long])) is .Err(_)
 }

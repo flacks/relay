@@ -43,7 +43,7 @@ fn learning_projection(data: [u8]) -> Option<Learning> {
     for skill in req.skills {
         let badge = if !skill.recurring { "" } else if skill.corrected { "correction" } else { "review" }
         let library = if !req.editable || !skill.accepted { "" }
-            else if skill.corrected { "proposal" } else { "draft" }
+            else if skill.corrected || (skill.recurring && skill.state=="Suggested") { "proposal" } else { "draft" }
         view.rows.push(LessonRow { active: counts[skill.group], badge, library })
     }
     .Some(view)
@@ -91,6 +91,9 @@ test "project counts, priorities and library evidence are independent" {
     assert view.rows[0].badge == "correction" && view.rows[0].library == "proposal"
     assert view.rows[1].badge.is_empty() && view.rows[1].library.is_empty()
     assert view.rows[2].badge == "review" && view.rows[2].library == "draft"
+    let .Some(repeated) = learning_projection(raw.replace("Enabled","Suggested")) else { assert false; return }
+    assert repeated.rows[2].library == "proposal"
+    assert repeated.rows[3].library == "draft"
     let once = raw.replace("\"pairs\":1","\"pairs\":0").replace(":true",":false")
     let .Some(single) = learning_projection(once) else { assert false; return }
     assert single.pending == 2 && single.hint && !single.compare

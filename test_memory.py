@@ -1,7 +1,9 @@
 """Only explicit, project-scoped searches may cross the loopback MCP boundary."""
 
+import hashlib
 import json
 import os
+import subprocess
 import threading
 import unittest
 from contextlib import contextmanager
@@ -112,6 +114,11 @@ class ProjectMemory(unittest.TestCase):
             self.assertEqual(one["text"], CHOICE)
             self.assertEqual(two["text"], "🌱" * 104 + "…")
             self.assertEqual(set(one), {"text", "version"})
+            for hit in (one, two):
+                binding = host.dump([t["id"], t["rev"], "manual", hit["text"]])
+                self.assertEqual(
+                    hit["version"], hashlib.sha256(binding.encode()).hexdigest()
+                )
             self.assertEqual(view(t), before)
             attached = host.cli_request(
                 ["include-memory", str(t["id"]), str(t["rev"]), one["version"], PHRASE]
@@ -202,6 +209,39 @@ class ProjectMemory(unittest.TestCase):
                     )
                 client.assert_not_called()
 
+    def test_private_lookup_cannot_be_supplied_by_the_browser(self):
+        t = self.new("Private title")
+        request = {
+            "op": "find-memories",
+            "id": t["id"],
+            "rev": t["rev"],
+            "query": f"　{PHRASE}  ",
+            "projects": {PROJECT: "manual", "Other": "elsewhere"},
+        }
+        worker = [host.require_worker(), host.DB, "memory"]
+        self.assertEqual(
+            host.invoke(worker, request),
+            {"lookup": {"project": "manual", "query": PHRASE}},
+        )
+        self.assertEqual(host.invoke(worker, dict(request, matches=[])), {"hits": []})
+        with (
+            patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
+            patch.object(provider_http, "request", return_value=[CHOICE]) as client,
+        ):
+            (hit,) = self.find(t)
+            client.reset_mock()
+            for extra in ({"matches": [CHOICE]}, {"projects": request["projects"]}):
+                with self.assertRaises(ValueError):
+                    action(
+                        t,
+                        "include-memory",
+                        query=PHRASE,
+                        version=hit["version"],
+                        **extra,
+                    )
+            client.assert_not_called()
+        self.assertIsNone(view(t).get("projectMemory"))
+
     def test_revalidate_selection_and_allow_offline_removal(self):
         card = self.new()
         other = self.new()
@@ -248,3 +288,40 @@ class ProjectMemory(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Task changed"):
                 action(t, "include-memory", query=PHRASE, version=one["version"])
         self.assertNotIn(CHOICE, host.dump(view(t)))
+
+    def test_search_rechecks_slots_even_if_the_revision_did_not_change(self):
+        t = self.new()
+
+        def fill_slots(*args):
+            with host.transaction(True) as c:
+                c.executemany(
+                    "INSERT INTO task_guides(task,skill,snapshot) VALUES(?,?,'{}')",
+                    [(t["id"], "first"), (t["id"], "second")],
+                )
+            return [CHOICE]
+
+        with (
+            patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
+            patch.object(provider_http, "request", side_effect=fill_slots) as search,
+        ):
+            with self.assertRaisesRegex(ValueError, "context slot"):
+                self.find(t)
+            with self.assertRaisesRegex(ValueError, "context slot"):
+                self.find(t)
+            search.assert_called_once()
+
+    def test_failed_memory_event_rolls_back_snapshot_and_task(self):
+        t = self.new()
+        before = view(t)
+        with host.transaction(True) as c:
+            c.execute("""CREATE TRIGGER reject_memory BEFORE INSERT ON events
+                WHEN NEW.kind='reference'
+                BEGIN SELECT raise(ABORT,'test'); END""")
+        with (
+            patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
+            patch.object(provider_http, "request", return_value=[CHOICE]),
+        ):
+            (hit,) = self.find(t)
+            with self.assertRaises(subprocess.CalledProcessError):
+                action(t, "include-memory", query=PHRASE, version=hit["version"])
+        self.assertEqual(view(t), before)

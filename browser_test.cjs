@@ -207,7 +207,11 @@ const assert = require("node:assert/strict");
       await rule.fill("Unsaved draft");
       assert.ok(!(await picker.isVisible()));
       await rule.fill(saved);
-      await picker.locator("summary").click();
+      await p.locator("#lesson-guides[open]").waitFor();
+      assert.match(
+        await picker.locator(".review-quote").innerText(),
+        /Check the units/,
+      );
       const search = picker.locator("input");
       await search.fill("testing/clock");
       await search.press("Enter");

@@ -259,22 +259,6 @@ def matrix_devices(path, action, body):
     return review
 
 
-def memory_preview(project, skill, key):
-    return {
-        "method": "tools/call",
-        "params": {
-            "name": "store_memory",
-            "arguments": {
-                "source": "relay",
-                "project": project,
-                "memory_type": "decision",
-                "idempotency_key": key,
-                "content": skill,
-            },
-        },
-    }
-
-
 # Simulated, project-scoped memory-mcp search. No client or credentials.
 def memory_search(project, title):
     request = {

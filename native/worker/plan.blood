@@ -43,7 +43,7 @@ priv fn load_plan(mut db: bsqlite.Database, project: str) -> ProjectPlan
 }
 
 // Board text uses Python's strip(), including ASCII information separators.
-priv fn plan_trim(s: str) -> str {
+fn board_trim(s: str) -> str {
     let start = s.len()
     let end: u64 = 0
     let i: u64 = 0
@@ -63,7 +63,7 @@ priv fn plan_text(value: std.json.Value, limit: u64) -> Option<str> {
     let .Some(text) = value.as_str() else { return .None }
     if text.len() > limit { return .None }
     for ch in text.chars() { if ch == 0 { return .None } }
-    .Some(plan_trim(text))
+    .Some(board_trim(text))
 }
 
 priv fn plan_line(title: str) -> bool {
@@ -80,7 +80,7 @@ priv fn plan_line(title: str) -> bool {
 fn attach_plan(mut db: bsqlite.Database, id: i64, project: str, rev: i64) -> str
     needs { std.sys.Fs } fails { bsqlite.Error } {
     if id <= 0 { return "Invalid task ID." }
-    if plan_trim(project).is_empty() { return "Choose a project." }
+    if board_trim(project).is_empty() { return "Choose a project." }
     let plan = load_plan(mut db, project)?
     if rev != plan.rev { return "Project plan changed. Refresh and retry." }
     let milestone = bsqlite.OwnedVal.Null
@@ -107,7 +107,7 @@ fn plan_action(path: str, raw: str) -> str
     let data = std.json.decode<std.Map<str, std.json.Value>>(raw) catch { _ => return plan_error("Invalid plan.") }
     let .Some(op) = data.get_view("op") else { return plan_error("Invalid plan.") }
     let project = (data.get_cloned("project") ?? std.json.Value.Null).as_str() ?? ""
-    if plan_trim(project).is_empty() { return plan_error("Choose a project.") }
+    if board_trim(project).is_empty() { return plan_error("Choose a project.") }
     let db = begin_write(path, 0)?
     defer bsqlite.Database.close(move db)
     let plan = load_plan(mut db, project)?

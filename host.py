@@ -33,7 +33,6 @@ from adapters import (
     PROJECTS,
     completion,
     matrix_preview,
-    memory_preview,
     memory_search,
 )
 from adapters import (
@@ -895,77 +894,58 @@ def memory_projects(registered):
     }
 
 
-def memory_slot(c, tid):
-    row = c.execute(
-        "SELECT snapshot FROM task_memories WHERE task=?", (tid,)
-    ).fetchone()
-    return json.loads(row[0]) if row else None
+def worker_action(command, request):
+    args = [require_worker(), DB, command]
+    if command == "learning":
+        return invoke(args, request)
+    # Join the board's write queue. Search and embedding I/O run between calls.
+    with WORKER_LOCK:
+        return invoke(args, request)
 
 
-def memory_target(c, tid, rev):
-    if type(tid) is not int or not 0 < tid < 2**63 or type(rev) is not int:
-        raise ValueError("Choose a Ready task.")
-    t = task(c, tid)
-    if t["rev"] != rev or t["stage"] != "Ready":
-        raise ValueError("Task changed. Refresh before choosing a memory.")
-    return t
+def project_memory(data):
+    # The browser supplies neither the project mapping nor the result list.
+    fields = {"op", "id", "rev"}
+    if data["op"] != "remove-memory":
+        fields.add("query")
+    if data["op"] != "find-memories":
+        fields.add("version")
+    if set(data) != fields:
+        raise ValueError("Select a project memory.")
+    projects = (
+        {} if data["op"] == "remove-memory" else memory_projects(registered_projects())
+    )
+    request = {**data, "projects": projects}
+    reply = worker_action("memory", request)
+    if "lookup" in reply:
+        try:
+            matches = provider_http.request("memory", reply["lookup"])
+        except ValueError:
+            raise ValueError(
+                "Local memory search unavailable. Try again later."
+            ) from None
+        reply = worker_action("memory", {**request, "matches": matches})
+    return reply["hits" if data["op"] == "find-memories" else "task"]
 
 
 def find_memories(tid, rev, query):
-    if not isinstance(query, str) or not 3 <= len(query.strip().encode()) <= 160:
-        raise ValueError("Use a search phrase of 3 to 160 bytes.")
-    with transaction() as c:
-        t = memory_target(c, tid, rev)
-        project = memory_projects(registered_projects()).get(t["project"])
-        if not project:
-            raise ValueError("Project memory is unavailable.")
-        if memory_slot(c, tid) or reviews.slots(c, tid) >= 2:
-            raise ValueError("Free a context slot before searching.")
-    # Only the typed phrase and operator-mapped key leave the board.
-    # Never hold a database lock across the embedding request.
-    try:
-        hits = provider_http.request(
-            "memory", {"project": project, "query": query.strip()}
-        )
-    except ValueError:
-        raise ValueError("Local memory search unavailable. Try again later.") from None
-    return [
-        {
-            "text": text,
-            "version": hashlib.sha256(
-                dump([tid, rev, project, text]).encode()
-            ).hexdigest(),
-        }
-        for text in hits
-    ]
+    return project_memory(
+        {"op": "find-memories", "id": tid, "rev": rev, "query": query}
+    )
 
 
-def change_memory(data):
-    add = data["op"] == "include-memory"
-    fields = {"op", "id", "rev", "version"}
-    if set(data) != (fields | {"query"} if add else fields) or not isinstance(
-        data["version"], str
-    ):
-        raise ValueError("Select a project memory.")
-    tid, rev = data["id"], data["rev"]
-    if add:
-        # Revalidate the exact preview. The browser supplies no excerpt or project.
-        hits = find_memories(tid, rev, data["query"])
-        hit = next((h for h in hits if h["version"] == data["version"]), None)
-        if not hit:
-            raise ValueError("Memory changed. Search again and review the new excerpt.")
-    with transaction(True) as c:
-        t = memory_target(c, tid, rev)
-        saved = memory_slot(c, tid)
-        if add:
-            if saved or reviews.slots(c, tid) >= 2:
-                raise ValueError("Free a context slot first.")
-            c.execute("INSERT INTO task_memories VALUES(?,?)", (tid, dump(hit)))
-        else:
-            if not saved or saved["version"] != data["version"]:
-                raise ValueError("Reopen the task to remove its saved memory.")
-            c.execute("DELETE FROM task_memories WHERE task=?", (tid,))
-        return apply(c, t, data["op"])["task"]
+def related_job(data):
+    return worker_action("related", data)
+
+
+def lesson_reference(ref):
+    if not isinstance(ref, dict) or set(ref) != {"lesson", "rev", "accepted"}:
+        raise ValueError("Choose a lesson backed by an accepted review.")
+    return {"op": "verify", **ref}
+
+
+def verified_lesson(ref):
+    return worker_action("learning", lesson_reference(ref))
 
 
 def find_guides(tid, rev, query=""):
@@ -1058,7 +1038,7 @@ def change(data):
     for key in ("text", "project", "worker", "model", "action", "effort", "speed"):
         if key in data and not isinstance(data[key], str):
             raise ValueError("Expected text.")
-    for key in ("confirm", "edit", "repair"):
+    for key in ("confirm", "edit", "repair", "withMemory"):
         if key in data and not isinstance(data[key], bool):
             raise ValueError("Expected a boolean.")
     dispatch = op in ("start", "resume")
@@ -1130,7 +1110,14 @@ def change(data):
         with WORKER_LOCK:
             return invoke([require_worker(), DB, "plan"], data)
     if op in ("include-memory", "remove-memory"):
-        return change_memory(data)
+        return project_memory(data)
+    if op == "related":
+        if not related.enabled():
+            raise ValueError("Choose a pair and which wording to keep.")
+        return related_job(data)
+    if op in ("skill", "learn"):
+        fields = ("op", "id", "rev", "action", "text")
+        return worker_action("lesson", {k: data[k] for k in fields if k in data})
     if op == "include-guide" and LIBRARY_EDITOR:
         refresh_library()
     if op == "assign":
@@ -1148,12 +1135,6 @@ def change(data):
                     "Reopen the task and confirm the read-only repository."
                 )
             saved_repository(check_db, current)
-            if data.get("withMemory", False) is not bool(
-                memory_slot(check_db, current["id"])
-            ):
-                raise ValueError(
-                    "Check the selected project memory before starting. Use --with-memory in the CLI."
-                )
             if git_project.scope_id(current) and current["project"] != git_project.CODE:
                 active = PROJECT_BUNDLES.get(current["project"])
                 files = json.loads(
@@ -1172,38 +1153,6 @@ def change(data):
         adapters.check_route(current["worker"], data)
         return schedule(data, current)
     with transaction(True) as c:
-        if op == "related":
-            return related.decide(c, engine, data)
-        if op == "skill":
-            row = c.execute(
-                "SELECT * FROM lessons WHERE id=?", (data["id"],)
-            ).fetchone()
-            if not row or row["rev"] != data["rev"]:
-                raise ValueError("Refresh this skill.")
-            action = data["action"]
-            if action == "memory" and row["state"] == "Enabled":
-                payload = memory_preview(
-                    row["project"], row["text"], f"relay-{row['id']}-{row['rev']}"
-                )
-                c.execute(
-                    "INSERT INTO previews(task,channel,data) VALUES(?,'memory-mcp',?)",
-                    (row["task"], dump(payload)),
-                )
-                return payload
-            out = engine(
-                op="lesson",
-                rev=row["rev"],
-                state=row["state"],
-                action=action,
-                text=data["text"] if action == "save" else row["text"],
-            )
-            learning.check_change(c, engine, row, action, out["text"])
-            c.execute(
-                "UPDATE lessons SET text=?,state=?,rev=? WHERE id=?",
-                (out["text"], out["state"], out["rev"], row["id"]),
-            )
-            event(c, row["task"], "skill", out["state"] + " · " + out["text"])
-            return out
         tid = data["id"]
         t = task(c, tid)
         if data["rev"] != t["rev"]:
@@ -1220,12 +1169,6 @@ def change(data):
         if op in ("include-review", "remove-review"):
             reviews.change(c, t, data)
             return apply(c, t, op, text=str(data["source"]))["task"]
-        if op == "learn":
-            text = data["text"].strip()
-            if not 1 <= len(text.encode()) <= 1200:
-                raise ValueError("Keep the rule under 1,200 bytes.")
-            suggest(c, t, text)
-            return t
         if op != "memory":
             raise ValueError("Unknown action.")
         return apply(c, t, op)["task"]
@@ -1253,6 +1196,7 @@ def schedule(data, current):
                     "request": request,
                     "notify": current["project"] in matrix_projects(),
                     "receipt": receipt,
+                    "withMemory": data.get("withMemory", False),
                 },
             )
         if type(d["runId"]) is not int or d["runId"] <= 0 or d["task"]["id"] != tid:
@@ -1283,10 +1227,6 @@ def pause_launch(c, tid, run_id):
     return apply(
         c, active, "interrupted", text="Worker could not start. Resume to try again."
     )["task"]
-
-
-def suggest(c, t, text):
-    learning.propose(c, engine, event, t, text)
 
 
 def last_start(c, tid):
@@ -1775,10 +1715,10 @@ def lesson_guides(data, draft=False):
         raise ValueError("No skill editor available.")
     if not isinstance(data, dict) or set(data) != {"lesson", "rev", "accepted"} | extra:
         raise ValueError("Choose a reviewed lesson and a skill.")
-    with transaction() as c:
-        lesson = learning.verified(c, {k: v for k, v in data.items() if k not in extra})
-        if not draft and lesson["corrections"] and not data["query"]:
-            lesson["used"] = learning.repeated_guides(c, lesson["id"])
+    preview = verified_lesson({k: v for k, v in data.items() if k not in extra})
+    lesson = preview["skill"]
+    if not draft and not data["query"]:
+        lesson["usage"] = preview["usage"]
     refresh_library()
     current = LIBRARY
     if not draft:
@@ -1824,14 +1764,26 @@ def edit_library(path, data):
             if reviewed != ref:
                 raise ValueError("Review the change with its original lesson.")
             data["token"] = token
-        if ref is None:
-            result = LIBRARY_EDITOR(action, data)
-        else:
-            # Keep the evidence stable through the helper's Git transaction.
-            # Nothing about the task or project is sent to the helper.
-            with transaction(write=action == "commit") as c:
-                learning.verified(c, ref)
+        if ref is not None and action == "commit":
+            # Hold the same evidence through the local Git transaction.
+            # Only the reference goes to the worker, only the edit to Git.
+            with (
+                WORKER_LOCK,
+                worker_pipe.channel(
+                    [require_worker(), DB, "guard-lesson"], {"LANG": "C.UTF-8"}
+                ) as send,
+            ):
+                guard = send(lesson_reference(ref))
+                if guard != {"op": "verified"}:
+                    raise ValueError(
+                        guard.get("error", "Review the rule and its evidence again.")
+                    )
                 result = LIBRARY_EDITOR(action, data)
+                send({"op": "release"})
+        else:
+            if ref is not None:
+                verified_lesson(ref)
+            result = LIBRARY_EDITOR(action, data)
         if action == "preview":
             if len(LIBRARY_REVIEWS) >= 32:
                 LIBRARY_REVIEWS.pop(next(iter(LIBRARY_REVIEWS)))
@@ -1971,7 +1923,11 @@ def read(path, before=2**63 - 1):
         if SOURCE is None:
             raise ValueError("No source snapshot loaded.")
         return SOURCE
-    providers = adapters.catalog() if path == "/api/settings" else None
+    if path == "/api/settings":
+        providers = adapters.catalog()
+        lessons = worker_action(
+            "learning", {"op": "learning", "compare": related.enabled()}
+        )
     with transaction() as c:
         if path == "/api/board":
             return [
@@ -2005,9 +1961,8 @@ def read(path, before=2**63 - 1):
                 "plans": [project_plan.read(c, row["project"]) for row in registered],
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
-                "skills": learning.skills(c),
+                **lessons,
                 "memoryProjects": list(memory_projects(registered)),
-                "related": related.read(c),
                 "guideFeedback": guides.recent(c),
                 "library": {
                     "revision": LIBRARY.revision,
@@ -2073,11 +2028,14 @@ def cli_request(data):
     if op == "milestone" and len(data) in (2, 3):
         return milestone(data[1], int(data[2]) if len(data) == 3 else None)
     if op == "skills" and len(data) in (1, 2):
-        with transaction() as c:
-            return learning.skills(c, data[1] if len(data) == 2 else None)
+        return worker_action(
+            "learning",
+            {"op": "skills", **({"project": data[1]} if len(data) == 2 else {})},
+        )
     if data == ["related"]:
-        with transaction() as c:
-            return related.read(c)
+        if not related.enabled():
+            return {"state": "disabled", "pairs": []}
+        return worker_action("learning", {"op": "related"})
     if data == ["feedback"]:
         with transaction() as c:
             return guides.recent(c)
@@ -2250,6 +2208,6 @@ if __name__ == "__main__":
         init(seed=True)
         if matrix_projects():
             threading.Thread(target=deliver_alerts, daemon=True).start()
-        related.start(transaction, engine)
+        related.start(related_job)
         STARTING.clear()
         server.wait()

@@ -1,0 +1,279 @@
+namespace relay
+
+// Cosine similarity in thousandths. The embedding adapter supplies scores,
+// never authorization to add evidence or to enable a skill.
+priv const RELATED_THRESHOLD: i64 = 850
+
+@derive(std.Json)
+priv struct Wording { task: i64, text: str, title: str }
+
+priv struct RelatedCandidate {
+    project: str
+    fingerprint: str
+    entry: Wording
+}
+
+@derive(std.Json)
+priv struct RelatedPair {
+    project: str
+    left: Wording
+    right: Wording
+    score: i64
+    threshold: i64 = RELATED_THRESHOLD
+    reason: str
+}
+
+@derive(std.Json)
+priv struct RelatedView { state: str = "ready", pairs: Vec<RelatedPair> = [] }
+
+@derive(std.Json)
+priv struct RelatedBatch {
+    task: i64 = 0
+    ids: Vec<i64> = []
+    texts: Vec<str> = []
+    reasons: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelatedScore { older: i64, score: i64, reason: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelatedResult { op: str, task: i64, pairs: Vec<RelatedScore>, unavailable: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelatedChoice { op: str, left: i64, right: i64, choice: str }
+
+priv fn related_fingerprint(key: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))
+}
+
+// Only queued, accepted corrections participate. Reserve even dismissed and
+// alternate wordings, and leave literal repeats to the existing rule matcher.
+priv fn eligible(mut db: bsqlite.Database, project: Option<str>) -> std.Map<i64,RelatedCandidate>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = if project is .Some(p) { bsqlite.OwnedVal.text(p) } else { bsqlite.OwnedVal.Null }
+    let keys = db.query_params("SELECT project,key FROM lesson_keys WHERE ? IS NULL OR project=?", [scope.clone(),scope.clone()])?
+    let reserved = std.Set.new<str>()
+    for row in keys.rows {
+        let .Some(name) = row.vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(key) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let _ = reserved.insert("${related_fingerprint(key)}$name")
+    }
+    let rows = db.query_params(r#"SELECT r.task,r.project,r.fingerprint,e.text,json_extract(t.data,'$.title')
+        FROM related_queue q JOIN review_corrections r ON r.task=q.task
+        JOIN events e ON e.seq=r.guide JOIN tasks t ON t.id=r.task
+        LEFT JOIN review_corrections x ON x.project=r.project AND x.fingerprint=r.fingerprint AND x.task!=r.task
+        WHERE r.rule IS NULL AND r.accepted IS NOT NULL AND (? IS NULL OR r.project=?) AND x.task IS NULL
+        ORDER BY r.accepted DESC"#,[scope.clone(),scope])?
+    let active = std.Map.new<i64,RelatedCandidate>()
+    for row in rows.rows {
+        let .Some(task) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(name) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(bytes) = row.vals[2].as_blob() else { fail bsqlite.Error.Mismatch }
+        let fingerprint = std.enc.hex_str(bytes)
+        if reserved.contains("$fingerprint$name") { continue }
+        let .Some(text) = row.vals[3].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(title) = row.vals[4].as_str() else { fail bsqlite.Error.Mismatch }
+        active.insert(task,RelatedCandidate { project: name, fingerprint, entry: Wording { task, text, title } })
+    }
+    active
+}
+
+fn related_view(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let view = RelatedView {}
+    let state = db.query(r#"SELECT q.state FROM related_queue q JOIN review_corrections r ON r.task=q.task
+        ORDER BY (q.state='checking') DESC,r.accepted DESC LIMIT 1"#)?
+    if state.len() > 0 {
+        let .Some(name) = state.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+        view.state = name
+    }
+    let rows = db.query("SELECT older,newer,score,reason FROM related_pairs ORDER BY score DESC,newer DESC,older DESC")?
+    if rows.len() > 0 {
+        let active = eligible(mut db,.None)?
+        for row in rows.rows {
+            let .Some(a) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(b) = row.vals[1].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(left) = active.get_cloned(a) else { continue }
+            let .Some(right) = active.get_cloned(b) else { continue }
+            if left.project != right.project { continue }
+            let .Some(score) = row.vals[2].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(reason) = row.vals[3].as_str() else { fail bsqlite.Error.Mismatch }
+            view.pairs.push(RelatedPair { project: left.project, left: left.entry, right: right.entry, score, reason })
+            if view.pairs.len() == 10 { break }
+        }
+    }
+    std.json.decode<std.json.Value>(std.json.encode(view)) catch { _ => fail bsqlite.Error.Mismatch }
+}
+
+// Read a snapshot and close it before inference. Recompute against the current
+// claims during finish, so an intervening approval or edit can retire a pair.
+priv fn related_next(mut db: bsqlite.Database) -> RelatedBatch needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(r#"SELECT q.task,r.project FROM related_queue q JOIN review_corrections r ON r.task=q.task
+        WHERE q.state='checking' ORDER BY r.accepted LIMIT 1"#)?
+    if rows.len() == 0 { return RelatedBatch {} }
+    let .Some(task) = rows.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    let .Some(project) = rows.rows[0].vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let batch = RelatedBatch { task }
+    let active = eligible(mut db,.Some(project))?
+    let .Some(current) = active.get_cloned(task) else { return batch }
+    // Map keys retain the descending acceptance order, independent of task ID.
+    let seen = false
+    let remaining: i64 = 16
+    for id in active.keys() {
+        if !seen {
+            seen = id == task
+            continue
+        }
+        if remaining == 0 { break }
+        remaining -= 1
+        let .Some(older) = active.get_cloned(id) else { fail bsqlite.Error.Mismatch }
+        let reason = related_reason(current.entry.text,older.entry.text)
+        if reason.is_empty() { continue }
+        if batch.ids.is_empty() {
+            batch.ids.push(task)
+            batch.texts.push(current.entry.text.clone())
+        }
+        batch.ids.push(id)
+        batch.texts.push(older.entry.text)
+        batch.reasons.push(reason)
+    }
+    batch
+}
+
+priv fn related_finish(mut db: bsqlite.Database, result: RelatedResult)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !result.unavailable && !result.pairs.is_empty() {
+        let batch = related_next(mut db)?
+        if batch.task != result.task { return }
+        for pair in result.pairs {
+            if pair.score < RELATED_THRESHOLD || pair.score > 1000 { continue }
+            for i in 0..batch.reasons.len() {
+                if batch.ids[i+1] != pair.older || batch.reasons[i] != pair.reason { continue }
+                let _ = db.exec_params("INSERT OR IGNORE INTO related_pairs(older,newer,score,reason) VALUES(?,?,?,?)",
+                    [.Int(pair.older),.Int(result.task),.Int(pair.score),bsqlite.OwnedVal.text(pair.reason)])?
+                break
+            }
+        }
+    }
+    let state = if result.unavailable { "unavailable" } else { "ready" }
+    let _ = db.exec_params("UPDATE related_queue SET state=? WHERE task=? AND state='checking'",
+        [bsqlite.OwnedVal.text(state),.Int(result.task)])?
+}
+
+priv fn related_decide(mut db: bsqlite.Database, request: RelatedChoice) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = request.left
+    let b = request.right
+    let stale = r#"{"error":"Corrections changed. Reopen Learning."}"#
+    let pair = db.query_params("SELECT 1 FROM related_pairs WHERE older=? AND newer=?", [.Int(a),.Int(b)])?
+    if pair.len() == 0 { return stale }
+    let active = eligible(mut db,.None)?
+    let .Some(left) = active.get_cloned(a) else { return stale }
+    let .Some(right) = active.get_cloned(b) else { return stale }
+    if left.project != right.project || a == b { return stale }
+    if request.choice == "separate" {
+        let _ = db.exec_params("DELETE FROM related_pairs WHERE older=? AND newer=?", [.Int(a),.Int(b)])?
+        let _ = db.exec("COMMIT")?
+        return r#"{"id":0}"#
+    }
+    let selected = if request.choice == "left" { left.clone() } else { right.clone() }
+    let other = if request.choice == "left" { right } else { left }
+    let key = rule_key(selected.entry.text)
+    let alternate = rule_key(other.entry.text)
+    if related_fingerprint(key) != selected.fingerprint || related_fingerprint(alternate) != other.fingerprint {
+        return r#"{"error":"Review the original correction again."}"#
+    }
+    let task = Task { id: selected.entry.task.to_u64(), project: selected.project.clone() }
+    let .Some(rule) = suggestion(mut db,task,selected.entry.text,key,false)? else { return stale }
+    let row = db.query_params("SELECT lesson FROM lesson_keys WHERE id=?", [.Int(rule)])?
+    if row.len() != 1 { fail bsqlite.Error.Mismatch }
+    let .Some(lesson) = row.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    // Keep the alternate reserved without ever offering it as the prompt rule.
+    let saved = db.exec_params("INSERT INTO lesson_keys(project,key,lesson,current) VALUES(?,?,?,0)",
+        [bsqlite.OwnedVal.text(selected.project),bsqlite.OwnedVal.text(alternate),.Int(lesson)])?
+    let linked = db.exec_params("UPDATE review_corrections SET rule=? WHERE task IN (?,?)", [.Int(rule),.Int(a),.Int(b)])?
+    if saved != 1 || linked != 2 { fail bsqlite.Error.Mismatch }
+    let _ = db.exec_params("DELETE FROM related_pairs WHERE older IN (?,?) OR newer IN (?,?)",
+        [.Int(a),.Int(b),.Int(a),.Int(b)])?
+    let _ = db.exec("COMMIT")?
+    "{\"id\":$lesson}"
+}
+
+fn related_action(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let invalid = r#"{"error":"Choose a pair and which wording to keep."}"#
+    let data = std.json.decode<std.Map<str,std.json.Value>>(raw) catch { _ => return invalid }
+    let op = (data.get_cloned("op") ?? std.json.Value.Null).as_str() ?? ""
+    if op == "next" && data.len() == 1 {
+        let db = begin_read(path)?
+        defer bsqlite.Database.close(move db)
+        return std.json.encode(related_next(mut db)?)
+    }
+    if op == "finish" {
+        let result = std.json.decode<RelatedResult>(raw) catch { _ => return invalid }
+        if result.task <= 0 || result.pairs.len() > 16 { return invalid }
+        let db = begin_write(path,0)?
+        defer bsqlite.Database.close(move db)
+        related_finish(mut db,result)?
+        let _ = db.exec("COMMIT")?
+        return r#"{"ok":true}"#
+    }
+    let request = std.json.decode<RelatedChoice>(raw) catch { _ => return invalid }
+    if request.op != "related" || request.left <= 0 || request.right <= 0 ||
+        (request.choice != "left" && request.choice != "right" && request.choice != "separate") { return invalid }
+    let db = begin_write(path,0)?
+    defer bsqlite.Database.close(move db)
+    related_decide(mut db,request)?
+}
+
+test "related uses approval order, filters scores and links only a confirmed pair" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE lessons(id INTEGER PRIMARY KEY,task INTEGER,project TEXT,state TEXT,text TEXT)")?
+        let _ = db.exec(r#"CREATE TABLE lesson_keys(id INTEGER PRIMARY KEY,project TEXT,key TEXT,
+            lesson INTEGER,current INTEGER DEFAULT 1,UNIQUE(project,key))"#)?
+        let _ = db.exec("CREATE TABLE related_queue(task INTEGER PRIMARY KEY,state TEXT)")?
+        let _ = db.exec("CREATE TABLE related_pairs(older INTEGER,newer INTEGER,score INTEGER,reason TEXT,PRIMARY KEY(older,newer))")?
+        let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT)")?
+        let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,text TEXT)")?
+        let _ = db.exec(r#"CREATE TABLE review_corrections(task INTEGER PRIMARY KEY,project TEXT,guide INTEGER,
+            fingerprint BLOB,accepted INTEGER,rule INTEGER)"#)?
+        let _ = db.exec("BEGIN EXCLUSIVE")?
+        let _ = db.exec(r#"INSERT INTO tasks VALUES(1,'{"title":"New"}'),(2,'{"title":"Old"}'),(3,'{"title":"Older"}')"#)?
+        let _ = db.exec("INSERT INTO related_queue VALUES(1,'checking'),(2,'ready'),(3,'ready')")?
+        let texts: Vec<str> = ["Freeze time in timer tests.", "Use a fixed clock for timer tests.", "Freeze time for timer tests."]
+        for i in 0..texts.len() {
+            let id = i.to_i64()+1
+            let _ = db.exec_params("INSERT INTO events VALUES(?,?)",[.Int(id),bsqlite.OwnedVal.text(texts[i])])?
+            let digest = std.crypto.sha256(std.bytes.of_str(rule_key(texts[i])))
+            let _ = db.exec_params("INSERT INTO review_corrections VALUES(?,'P',?,?,?,NULL)",
+                [.Int(id),.Int(id),bsqlite.OwnedVal.blob(digest),.Int(10-id)])?
+        }
+        let batch = related_next(mut db)?
+        assert batch.ids == [1,2,3]
+        assert batch.texts == texts
+        related_finish(mut db,RelatedResult { op: "finish", task: 1, unavailable: false, pairs: [
+            RelatedScore { older: 2, score: 850, reason: batch.reasons[0].clone() },
+            RelatedScore { older: 3, score: -12, reason: batch.reasons[1].clone() }
+        ] })?
+        let shown = std.json.decode<RelatedView>(std.json.encode(related_view(mut db)?))?
+        assert shown.state == "ready" && shown.pairs.len() == 1
+        assert shown.pairs[0].left.task == 2 && shown.pairs[0].right.task == 1
+        let pick = RelatedChoice { op: "related", left: 2, right: 1, choice: "right" }
+        // A later literal repeat preempts even a displayed confirmation.
+        let _ = db.exec("INSERT INTO review_corrections SELECT 4,project,guide,fingerprint,11,NULL FROM review_corrections WHERE task=2")?
+        assert related_decide(mut db,pick)? == r#"{"error":"Corrections changed. Reopen Learning."}"#
+        assert db.query("SELECT id FROM lessons")?.len() == 0
+        let _ = db.exec("DELETE FROM review_corrections WHERE task=4")?
+        assert related_decide(mut db,pick)? == r#"{"id":1}"#
+        assert db.query("SELECT task FROM review_corrections WHERE rule=1")?.len() == 2
+        assert db.query("SELECT id FROM lessons WHERE task=1 AND state='Suggested'")?.len() == 1
+        assert db.query("SELECT key FROM lesson_keys WHERE current=0")?.len() == 1
+        assert db.query("SELECT older FROM related_pairs")?.len() == 0
+        let _ = db.exec("UPDATE review_corrections SET rule=NULL")?
+        assert eligible(mut db,.None)?.keys() == [3]
+    }
+}

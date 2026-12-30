@@ -26,7 +26,7 @@ def replay(tid, seconds=1500):
             "lesson": "Check the units before changing a preset.",
         },
     ]
-    with host.transaction(True) as c:
+    with board.write() as c:
         board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
         run = host.last_start(c, tid)
     with patch.object(host, "completion", side_effect=map(json.dumps, steps)):
@@ -107,7 +107,7 @@ class GitReview(unittest.TestCase):
         self.assertFalse(self.git("for-each-ref", "refs/relay"))
         self.assertEqual(host.read("/api/settings")["skills"], [])
         self.act("revise", text="Try 1500 seconds instead")
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.apply(c, host.task(c, self.tid), "start", confirm=True, edit=True)
             retry = host.last_start(c, self.tid)
         replies = [

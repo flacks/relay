@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -71,15 +72,25 @@ EXPANDABLE = (
 )
 
 
+@lru_cache(maxsize=128)
+def _plan(project, scope, files=()):
+    # Only fixed presets and saved identifiers cross this pipe. Project
+    # contents and results never enter the plan cache.
+    return _review(
+        Path(__file__).parent,
+        "plan",
+        {
+            "project": project,
+            "scope": scope,
+            "files": files,
+            "expandable": EXPANDABLE,
+            "presets": [s.describe(k) for k, s in SCOPES.items()],
+        },
+    )
+
+
 def expansion_key(paths):
-    paths = tuple(paths)
-    if (
-        not paths
-        or any(path not in EXPANDABLE for path in paths)
-        or len(set(paths)) != len(paths)
-    ):
-        raise ValueError("Choose distinct Relay files with registered checks.")
-    return "expanded-" + "".join("1" if path in paths else "0" for path in EXPANDABLE)
+    return _plan(CODE, "", tuple(paths))["key"]
 
 
 def expanded(key):
@@ -87,32 +98,6 @@ def expanded(key):
         isinstance(key, str)
         and "1" in key
         and bool(re.fullmatch("expanded-[01]{6}", key))
-    )
-
-
-def _expanded_scope(key):
-    paths = tuple(
-        sorted(
-            name
-            for name, bit in zip(EXPANDABLE, key.removeprefix("expanded-"), strict=True)
-            if bit == "1"
-        )
-    )
-    suites = [
-        name
-        for name, scope in SCOPES.items()
-        if any(path in paths for path in scope.files)
-        or (name == "navigation" and "source.blood" in paths)
-    ]
-    labels = [SCOPES[name].label for name in suites]
-    if "source.blood" in paths:
-        suites.append("source")
-        labels.append("Range permissions")
-    return CodeScope(
-        "Approved files",
-        paths,
-        "Release build and checks for " + ", ".join(labels),
-        lambda tree: blood.run_engine_cases(tree, suites),
     )
 
 
@@ -180,7 +165,13 @@ def is_pinned(task):
 
 def code_scope(key):
     if expanded(key):
-        return _expanded_scope(key)
+        plan = _plan(CODE, key)
+        return CodeScope(
+            "Approved files",
+            tuple(plan["files"]),
+            plan["checks"],
+            lambda tree: blood.run_engine_cases(tree, plan["suites"]),
+        )
     if not isinstance(key, str) or (key or DEFAULT_SCOPE) not in SCOPES:
         raise ValueError("Choose a registered Relay code scope.")
     return SCOPES[key or DEFAULT_SCOPE]
@@ -198,9 +189,10 @@ def scope_info(task, files):
 def task_scope(task, files):
     key = task.get("scope", "")
     if task["project"] == CODE:
-        if expanded(key) and expansion_key(files) != key:
+        scope = code_scope(key)
+        if expanded(key) and tuple(sorted(files)) != scope.files:
             raise ValueError("Paths differ from the approved Relay scope.")
-        return code_scope(key)
+        return scope
     if selected(key):
         return selected_scope(key, files)
     if key not in EXTERNAL:
@@ -367,32 +359,27 @@ def verify(state, task, files, docs_suite=None):
     """Test a detached checkout. Return a tree ID, never a mutable path."""
     repo = task_repository(state, task)
     project = task["project"]
-    if project == DOCS:
+    scope = scope_id(task) or ""
+    # The host binds selected file names to their saved fingerprint in
+    # writable(). A check plan only needs the profile, never the project name.
+    if project not in PINNED and external(scope):
+        plan = _plan("", scope.partition("-")[0] if selected(scope) else scope)
+    else:
+        plan = _plan(project, scope)
+    runner, title = plan["runner"], plan["suite"]
+    if runner == "docs":
         if not docs_suite:
             raise ValueError("No Markdown checks configured.")
-        return compare(repo, task, files, docs_suite, "Markdown checks")
-    if is_code(task):
-        scope = task_scope(task, files)
-        if selected(task.get("scope")):
-            return compare(
-                repo,
-                task,
-                files,
-                None,
-                "static file checks (no build)",
-                checker="static",
-            )
-        label = (
-            "isolated Relay checks" if project == CODE else "isolated project checks"
+        return compare(repo, task, files, docs_suite, title)
+    if runner in ("fixture", "scope"):
+        suite = (
+            (lambda tree: blood.tests(tree, project))
+            if runner == "fixture"
+            else task_scope(task, files).run
         )
         with BUILD_SLOT:
-            return compare(repo, task, files, scope.run, label)
-    if project in READ_ONLY:
-        with BUILD_SLOT:
-            return compare(
-                repo, task, files, lambda wt: blood.tests(wt, project), "Blood checks"
-            )
-    return compare(repo, task, files, None, "timer tests", checker="timer")
+            return compare(repo, task, files, suite, title)
+    return compare(repo, task, files, None, title, checker=runner)
 
 
 def _review(repo, action, request, *, checkout=None, suite=None):

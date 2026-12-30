@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 import provider_http
 from test_http import http_server
@@ -460,7 +461,7 @@ class Learning(unittest.TestCase):
         )
         manual = self.new("Another task")
         action(manual, "learn", text=OTHER)
-        with host.transaction(True) as c:
+        with board.write() as c:
             # Simulate the pre-index board. A manual rule has no review evidence.
             c.execute("DROP TABLE lesson_sources")
             c.execute("DROP TABLE lesson_keys")
@@ -578,7 +579,7 @@ class Learning(unittest.TestCase):
                 self.assertRaisesRegex(sqlite3.OperationalError, "busy|locked"),
             ):
                 other.execute("BEGIN IMMEDIATE")
-        with host.transaction(True):
+        with board.write():
             pass
 
     def test_repeated_attachment_is_an_explained_target_even_without_word_overlap(self):

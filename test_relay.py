@@ -56,8 +56,18 @@ class Relay(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "relay-worker"):
                 host.init(seed=True)
             self.assertFalse(target.parent.exists())
-            # The offline transcript importer never takes over board recovery.
+            # The importer uses the worker for schema setup and import.
+            with self.assertRaisesRegex(ValueError, "relay-worker"):
+                host.init(recover=False)
+            self.assertFalse(target.parent.exists())
+        with (
+            patch.object(host, "DB", target),
+            patch.object(host, "invoke", wraps=host.invoke) as calls,
+        ):
             host.init(recover=False)
+            self.assertEqual(
+                [call.args[0][-1] for call in calls.call_args_list], ["initialize"]
+            )
             self.assertEqual(host.read("/api/board"), [])
 
     def test_missing_worker_cannot_launch_or_change_ready_task(self):
@@ -175,7 +185,7 @@ class Relay(unittest.TestCase):
 
     def test_recall_and_direction(self):
         phrase = "the narrow size"
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.event(c, 1, "user", "Z" * 2900 + phrase + " is 320px")
             for i in range(15):
                 board.event(c, 1, "assistant", "other")
@@ -249,7 +259,7 @@ class Relay(unittest.TestCase):
         self.assertIn("480px", v["events"][-3]["text"])
 
     def test_failed_evidence_write_rolls_back_read_and_progress(self):
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 """CREATE TRIGGER reject_evidence BEFORE INSERT ON events
                    WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT, 'test'); END"""

@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing, nullcontext
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,10 +79,10 @@ class ProjectPlan(unittest.TestCase):
         self.c.execute(
             "INSERT INTO project_plans VALUES(?,1,'Pending')", (self.project,)
         )
-        # Exercise schema setup on a caller-owned transaction. The worker
-        # uses its own connection, so check the pending write locally.
-        with patch.object(host, "transaction", return_value=nullcontext(self.c)):
+        # A second process cannot take over this uncommitted transaction.
+        with self.assertRaises(subprocess.CalledProcessError) as busy:
             host.init(recover=False)
+        self.assertEqual(busy.exception.returncode, 75)
         self.assertTrue(self.c.in_transaction)
         row = self.c.execute(
             "SELECT rev FROM project_plans WHERE project=?", (self.project,)

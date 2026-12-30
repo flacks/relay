@@ -1,0 +1,131 @@
+namespace relay
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OutboxCommand { op: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeliveryResult { op: str, preview: i64, attempts: i64, sent: bool }
+
+@derive(std.Json)
+priv struct DeliveryTicket { preview: i64, attempts: i64, data: str }
+
+// A wake-up can precede the enqueue commit. Wait for that writer before
+// checking the queue, then release the database before the host sends.
+priv fn next_delivery(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = begin_write(path,0,true)?
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let rows = db.query(r#"SELECT preview,attempts,due-unixepoch(),data
+        FROM matrix_outbox JOIN previews ON id=preview
+        WHERE due IS NOT NULL AND channel='Matrix' ORDER BY due,preview LIMIT 1"#)?
+    if rows.len() == 0 { return r#"{"delay":null}"# }
+    let row = rows.rows[0].vals
+    let .Some(delay) = row[2].as_i64() else { fail bsqlite.Error.Mismatch }
+    if delay > 0 { return "{\"delay\":$delay}" }
+    let .Some(preview) = row[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    let .Some(attempts) = row[1].as_i64() else { fail bsqlite.Error.Mismatch }
+    // Preserve the exact transaction ID across unconfirmed deliveries.
+    let data = row[3].as_str() ?? ""
+    std.json.encode(DeliveryTicket { preview, attempts, data })
+}
+
+priv fn record_delivery(path: str, result: DeliveryResult)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if result.op != "result" || result.preview <= 0 || result.attempts < 0 { fail bsqlite.Error.Mismatch }
+    let delays: [i64; 7] = [15,30,60,120,240,480,900]
+    let delay = delays[std.num.min(result.attempts,6).to_u64()]
+    let retry = if result.sent { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.Int(delay) }
+    let db = begin_write(path,result.preview.to_u64())?
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    // An old sender can return after another attempt has already finished.
+    // Ignore stale results, including failures for an acknowledged delivery.
+    let _ = db.exec_params(r#"UPDATE matrix_outbox SET attempts=attempts+1,due=unixepoch()+?1
+        WHERE preview=?2 AND attempts=?3 AND due IS NOT NULL
+        AND EXISTS (SELECT 1 FROM previews WHERE id=?2 AND channel='Matrix')"#,
+        [retry,.Int(result.preview),.Int(result.attempts)])?
+    let _ = db.exec("COMMIT")?
+}
+
+fn outbox_action(path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if (try std.json.decode<OutboxCommand>(raw)) is .Ok(command) {
+        if command.op == "next" { return next_delivery(path)? }
+        if command.op != "retry" { fail bsqlite.Error.Mismatch }
+        let db = begin_write(path,0)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("UPDATE matrix_outbox SET due=0 WHERE due IS NOT NULL")?
+        let _ = db.exec("COMMIT")?
+    } else {
+        let result = std.json.decode<DeliveryResult>(raw) catch { _ => fail bsqlite.Error.Mismatch }
+        record_delivery(path,result)?
+    }
+    r#"{"ok":true}"#
+}
+
+priv fn outbox_fixture() needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("/board")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE previews(id INTEGER PRIMARY KEY,channel TEXT,data TEXT)")?
+    let _ = db.exec("CREATE TABLE matrix_outbox(preview INTEGER PRIMARY KEY,attempts INTEGER NOT NULL,due INTEGER)")?
+    let _ = db.exec("CREATE INDEX pending_alerts ON matrix_outbox(due) WHERE due IS NOT NULL")?
+    let _ = db.exec(r#"INSERT INTO previews VALUES(1,'Other','private'),(2,'Matrix','sent'),
+        (3,'Matrix','{ "ID": "relay-73" }'),(4,'Matrix','other')"#)?
+    let _ = db.exec("INSERT INTO matrix_outbox VALUES(1,0,0),(2,2,NULL),(3,0,0)")?
+}
+
+test "outbox keeps a stable ticket and applies capped backoff from each failed attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        outbox_fixture()?
+        let poll = r#"{"op":"next"}"#
+        let attempts: i64 = 0
+        for delay in [15i64,30,60,120,240,480,900,900] {
+            let ticket = outbox_action("/board",poll)?
+            assert outbox_action("/board",poll)? == ticket
+            let delivery = std.json.decode<DeliveryTicket>(ticket)?
+            assert delivery.preview == 3 && delivery.attempts == attempts
+            assert delivery.data == r#"{ "ID": "relay-73" }"#
+            std.sys.Clock.Test.advance(std.time.seconds(4))
+            let result = DeliveryResult { op: "result", preview: 3, attempts, sent: false }
+            assert outbox_action("/board",std.json.encode(result))? == r#"{"ok":true}"#
+            assert outbox_action("/board",poll)? == "{\"delay\":$delay}"
+            std.sys.Clock.Test.advance(std.time.seconds(delay-1))
+            assert outbox_action("/board",poll)? == r#"{"delay":1}"#
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            attempts += 1
+        }
+    }
+}
+
+test "outbox orders pending alerts and ignores old results and retries of delivered tickets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        outbox_fixture()?
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO matrix_outbox VALUES(4,0,0)")?
+        }
+        let poll = r#"{"op":"next"}"#
+        let retry = r#"{"op":"retry"}"#
+        let ok = r#"{"ok":true}"#
+        let fail3 = r#"{"op":"result","preview":3,"attempts":0,"sent":false}"#
+        let sent4 = r#"{"op":"result","preview":4,"attempts":0,"sent":true}"#
+        assert std.json.decode<DeliveryTicket>(outbox_action("/board",poll)?)?.preview == 3
+        assert outbox_action("/board",fail3)? == ok
+        assert std.json.decode<DeliveryTicket>(outbox_action("/board",poll)?)?.preview == 4
+        assert outbox_action("/board",sent4)? == ok
+        assert outbox_action("/board",retry)? == ok
+        assert outbox_action("/board",fail3)? == ok
+        let due = std.json.decode<DeliveryTicket>(outbox_action("/board",poll)?)?
+        assert due.preview == 3 && due.attempts == 1
+        let sent3 = r#"{"op":"result","preview":3,"attempts":1,"sent":true}"#
+        assert outbox_action("/board",sent3)? == ok
+        assert outbox_action("/board",fail3)? == ok
+        assert outbox_action("/board",retry)? == ok
+        assert outbox_action("/board",poll)? == r#"{"delay":null}"#
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT attempts FROM matrix_outbox WHERE preview=3")?.rows[0].vals[0].as_i64() == .Some(2)
+    }
+}

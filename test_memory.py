@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 import provider_http
 import test_retrieval as fixtures
@@ -298,7 +299,7 @@ class ProjectMemory(unittest.TestCase):
         t = self.new()
 
         def fill_slots(*args):
-            with host.transaction(True) as c:
+            with board.write() as c:
                 c.executemany(
                     "INSERT INTO task_guides(task,skill,snapshot) VALUES(?,?,'{}')",
                     [(t["id"], "first"), (t["id"], "second")],
@@ -318,7 +319,7 @@ class ProjectMemory(unittest.TestCase):
     def test_failed_memory_event_rolls_back_snapshot_and_task(self):
         t = self.new()
         before = view(t)
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("""CREATE TRIGGER reject_memory BEFORE INSERT ON events
                 WHEN NEW.kind='reference'
                 BEGIN SELECT raise(ABORT,'test'); END""")

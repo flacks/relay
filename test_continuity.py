@@ -135,7 +135,7 @@ class Continuity(unittest.TestCase):
     def test_pauses_are_open_work_and_keep_worker_output_private(self):
         blocked = self.new("Missing dependency")
         paused = action(self.new("Check layout"), "checkpoint", text="Keep margins")
-        with host.transaction(True) as c:
+        with board.write() as c:
             for card, op in [(blocked, "failed"), (paused, "stop")]:
                 run = board.apply(c, card, "start", confirm=True)["task"]
                 read = {"kind": "read", "text": "PRIVATE FILE"}
@@ -192,7 +192,7 @@ class Continuity(unittest.TestCase):
         packet = host.handoff(project=PROJECT)
         self.assertEqual(sources(packet)[pending["id"]], "Failed")
         self.assertNotIn("PENDING REPORT", str(packet))
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("UPDATE git_reviews SET result=json_set(result,'$.base','stale')")
         self.assertEqual(
             sources(host.handoff(project=PROJECT))[pending["id"]], "Review"

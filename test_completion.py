@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import adapters
+import board_fixture as board
 import codex_rpc
 import git_project
 import host
@@ -189,7 +190,7 @@ class Completion(unittest.TestCase):
         self.assert_effects(view(self.card), "Intervention required")
 
     def test_history_and_checkpoint_roll_back_if_evidence_cannot_commit(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_evidence BEFORE INSERT ON events
                 WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT,'test'); END""")
         self.client.saved_turn.return_value = (
@@ -338,7 +339,7 @@ class Completion(unittest.TestCase):
         def replace(*args, **kwargs):
             result = verify(*args, **kwargs)
             # Change one verified input without bumping the task revision.
-            with host.transaction(True) as db:
+            with board.write() as db:
                 db.execute(sql, (value, self.tid))
             return result
 
@@ -360,7 +361,7 @@ class Completion(unittest.TestCase):
         )
 
     def test_late_sql_failure_rolls_back_receipt_lesson_alert_and_pin(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_evidence BEFORE INSERT ON lesson_sources
                 BEGIN SELECT RAISE(ABORT,'fixture'); END""")
         self.assert_publish_failed()

@@ -28,7 +28,7 @@ class TaskDetail(unittest.TestCase):
         host.init(seed=True)
 
     def test_native_snapshot_owns_the_page_and_hides_session_ids(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute(
                 """INSERT INTO codex_sessions VALUES(1,'example','private-thread','private-turn',2,'saved')"""
             )
@@ -118,7 +118,7 @@ class TaskDetail(unittest.TestCase):
         with patch.object(host, "memory_search", side_effect=resolve) as search:
             plain = host.read("/api/task/1")
             search.assert_not_called()
-            with host.transaction(True) as db:
+            with board.write() as db:
                 db.execute(
                     "UPDATE tasks SET data=json_set(data,'$.recall',json('true')) WHERE id=1"
                 )
@@ -131,7 +131,7 @@ class TaskDetail(unittest.TestCase):
         self.assertNotIn(concurrent, host.dump(opted_in))
 
     def test_search_is_scoped_and_uses_character_offsets(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             for i in range(22):
                 board.event(db, 1, "note", f"Δ❄ Clock {i}")
             for kind in ("skill", "reference", "recall", "suggestion"):
@@ -147,7 +147,7 @@ class TaskDetail(unittest.TestCase):
                 host.matches(1, phrase)
 
     def test_worker_keeps_history_local_until_model_request(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             board.event(db, 1, "note", "preserve this decision")
             board.apply(db, host.task(db, 1), "start", confirm=True)
             run = host.last_start(db, 1)

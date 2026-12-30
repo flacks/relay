@@ -18,7 +18,6 @@ from pathlib import Path
 import adapters
 import git_project
 import guides
-import learning
 import library
 import project_bundle
 import provider_http
@@ -125,7 +124,7 @@ def engine(*mode, **data):
     return invoke([ROOT / "relay", "engine", *mode], data)
 
 
-def invoke(command, data, *, pass_fds=()):
+def invoke(command, data, *, pass_fds=(), timeout=8):
     out = subprocess.run(
         command,
         input=dump(data),
@@ -133,7 +132,7 @@ def invoke(command, data, *, pass_fds=()):
         capture_output=True,
         text=True,
         env={"LANG": "C.UTF-8"},
-        timeout=8,
+        timeout=timeout,
         check=True,
     )
     return checked(out.stdout)
@@ -147,13 +146,15 @@ def checked(raw):
 
 
 @contextmanager
-def transaction(write=False):
-    c = sqlite3.connect(DB, timeout=8, isolation_level=None)
+def transaction():
+    """Read one consistent snapshot. Only the Blood worker writes the board."""
+    c = sqlite3.connect(
+        DB.absolute().as_uri() + "?mode=ro", uri=True, timeout=8, isolation_level=None
+    )
     c.row_factory = sqlite3.Row
     try:
-        c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        c.execute("BEGIN")
         yield c
-        c.commit()
     finally:
         c.close()
 
@@ -650,91 +651,15 @@ def recovery_fd():
 
 
 def init(seed=False, recover=True):
+    worker = require_worker()
     if recover:
-        require_worker()
         recovery_fd()
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with transaction(True) as c:
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS scope_requests(task INTEGER PRIMARY KEY, data TEXT NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS repository_snapshots(version TEXT PRIMARY KEY, files TEXT NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, data TEXT, files TEXT)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, task INTEGER, kind TEXT, text TEXT, at INTEGER DEFAULT (unixepoch()))"
-        )
-        c.execute("CREATE INDEX IF NOT EXISTS by_task ON events(task,seq)")
-        # One receipt per task identifies a committed native start even when
-        # the worker process exits before its reply reaches this host.
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS worker_launches(task INTEGER PRIMARY KEY, run INTEGER NOT NULL, receipt TEXT NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, task INTEGER, project TEXT, state TEXT, text TEXT, rev INTEGER DEFAULT 0)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS previews(id INTEGER PRIMARY KEY, task INTEGER, channel TEXT, data TEXT)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS matrix_runs(task INTEGER PRIMARY KEY REFERENCES tasks(id))"
-        )
-        c.execute("""CREATE TABLE IF NOT EXISTS matrix_outbox(
-            preview INTEGER PRIMARY KEY REFERENCES previews(id),
-            attempts INTEGER NOT NULL DEFAULT 0, due INTEGER DEFAULT 0)""")
-        c.execute(
-            "CREATE INDEX IF NOT EXISTS pending_alerts ON matrix_outbox(due) WHERE due IS NOT NULL"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS git_reviews(run INTEGER PRIMARY KEY, result TEXT NOT NULL)"
-        )
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)"
-        )
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS codex_sessions(
-                task INTEGER PRIMARY KEY REFERENCES tasks(id),
-                model TEXT NOT NULL, thread TEXT, turn TEXT,
-                turns INTEGER NOT NULL DEFAULT 0,
-                mode TEXT NOT NULL DEFAULT 'starting',
-                CHECK ((mode='starting' AND turns=0 AND thread IS NULL AND turn IS NULL)
-                    OR (mode IN ('saved','fork') AND turns>0 AND thread IS NOT NULL AND turn IS NOT NULL))
-            )""")
-        c.execute("""CREATE TABLE IF NOT EXISTS project_plans(
-            project TEXT PRIMARY KEY, rev INTEGER NOT NULL, brief TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS milestones(
-            id INTEGER PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL,
-            closed INTEGER NOT NULL DEFAULT 0)""")
-        c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS current_milestone
-            ON milestones(project) WHERE closed=0""")
-        c.execute("""CREATE TABLE IF NOT EXISTS task_plans(
-            task INTEGER PRIMARY KEY REFERENCES tasks(id), milestone INTEGER REFERENCES milestones(id),
-            rev INTEGER NOT NULL, brief TEXT NOT NULL, title TEXT NOT NULL)""")
-        c.execute("CREATE INDEX IF NOT EXISTS milestone_tasks ON task_plans(milestone)")
-        c.execute("""CREATE TABLE IF NOT EXISTS task_memories(
-            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
-        c.execute("""CREATE TABLE IF NOT EXISTS task_guides(
-            task INTEGER REFERENCES tasks(id), skill TEXT, snapshot TEXT NOT NULL,
-            PRIMARY KEY(task,skill))""")
-        c.execute("""CREATE TABLE IF NOT EXISTS task_handoffs(
-            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS task_references(
-                task INTEGER NOT NULL, source INTEGER NOT NULL, snapshot TEXT NOT NULL,
-                PRIMARY KEY(task,source))"""
-        )
-        # One mutable choice per attachment. Text stays in its existing snapshot.
-        c.execute("""CREATE TABLE IF NOT EXISTS guide_feedback(
-            seq INTEGER PRIMARY KEY, task INTEGER NOT NULL, skill TEXT NOT NULL,
-            rating TEXT NOT NULL CHECK(rating IN ('helpful','not-useful')),
-            UNIQUE(task,skill), FOREIGN KEY(task,skill) REFERENCES task_guides(task,skill))""")
-        learning.init(c, engine)
-        related.init(c)
-        empty = seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()
-    if empty:
+    # A first upgrade may index many older lessons. Import performs only
+    # schema setup and never pauses unrelated runs or delivers alerts.
+    with WORKER_LOCK:
+        state = invoke([worker, DB, "initialize"], {}, timeout=60)
+    if seed and state["empty"]:
         samples = [
             ("Sundial", "Fix clock overflow on narrow screens"),
             ("Fieldnotes", "Review the installation guide"),
@@ -778,11 +703,19 @@ def matrix_request(path, body):
         action = MATRIX_ROUTES[path]
         review = adapters.matrix_devices(sender, action, body)
         if action == "approve":
-            with transaction(True) as c:
-                c.execute("UPDATE matrix_outbox SET due=0 WHERE due IS NOT NULL")
-            ALERTS.set()
+            try:
+                worker_action("outbox", {"op": "retry"})
+            finally:
+                ALERTS.set()
         return review
-    except (KeyError, TypeError, ValueError, OSError, RecursionError, sqlite3.Error):
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
         raise ValueError(
             "Matrix devices changed or unavailable. Refresh the list."
         ) from None
@@ -792,16 +725,10 @@ def matrix_request(path, body):
 
 def next_alert():
     """One sender, one durable ticket per opted-in preview. Return seconds to wait."""
-    # A wake-up can arrive before apply commits. Wait for that transaction,
-    # then release the database before touching the sender.
-    with transaction(True) as c:
-        row = c.execute("""SELECT preview,attempts,due-unixepoch() AS delay,data
-            FROM matrix_outbox JOIN previews ON id=preview
-            WHERE due IS NOT NULL AND channel='Matrix' ORDER BY due,preview LIMIT 1""").fetchone()
-    if row is None:
-        return None
-    if row["delay"] > 0:
+    row = worker_action("outbox", {"op": "next"})
+    if "delay" in row:
         return row["delay"]
+    # The queue and database locks are free during the external exchange.
     sent = False
     try:
         alert = json.loads(row["data"])
@@ -811,12 +738,15 @@ def next_alert():
         # An unconfirmed result may already have reached the room. Reuse the
         # exact transaction ID after a timeout, crash or lost acknowledgment.
         pass
-    retry = None if sent else min(900, 15 << min(6, row["attempts"]))
-    with transaction(True) as c:
-        c.execute(
-            "UPDATE matrix_outbox SET attempts=attempts+1,due=unixepoch()+? WHERE preview=?",
-            (retry, row["preview"]),
-        )
+    worker_action(
+        "outbox",
+        {
+            "op": "result",
+            "preview": row["preview"],
+            "attempts": row["attempts"],
+            "sent": sent,
+        },
+    )
     return 0
 
 
@@ -827,7 +757,8 @@ def deliver_alerts():
             # An old failed attempt must not overwrite an approval's immediate retry.
             with MATRIX_LOCK:
                 delay = next_alert()
-        except sqlite3.OperationalError:
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # The durable ticket survives a busy database or lost reply.
             delay = 5
         ALERTS.wait(delay)
 
@@ -2106,8 +2037,8 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         if len(sys.argv) != 4 or sys.argv[1] != "import":
             raise SystemExit("Usage: python3 host.py import PROJECT TITLE < demo.jsonl")
-        init(recover=False)
         try:
+            init(recover=False)
             imported = import_transcript(
                 sys.argv[2], sys.argv[3], sys.stdin.buffer.read(7500001)
             )

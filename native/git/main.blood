@@ -1,7 +1,7 @@
 namespace review
 
 // This helper is private to the board. The host supplies the registered
-// repository and chooses the suite. The helper never accepts shell commands.
+// repository and available test presets. The helper never accepts shell commands.
 fn oid(value: str) -> bool {
     if value.len() != 40 { return false }
     for i in 0..value.len() {
@@ -55,6 +55,7 @@ priv fn dispatch(repo: str, action: str) -> str
         "extract" => project_export(repo,raw)?,
         "history" => history(repo,raw)?,
         "scope" => expand_scope(repo,raw)?,
+        "plan" => check_plan(raw),
         "checks" | "timer" => {
             let request = std.json.decode<Paths>(raw) catch { _ => return rejected("Invalid check request.") }
             let rows = project_checks(repo,request.files,action == "timer")?

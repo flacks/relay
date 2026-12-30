@@ -139,6 +139,27 @@ these decisions separately from prompts, credentials and endpoints.
 The worker still requires explicit confirmation before starting a live run.
 An unavailable configured Codex login cannot silently select a simulation.
 
+## Board storage and Matrix delivery
+
+The Python host opens SQLite snapshots in read-only mode. The Blood worker
+owns the schema, migration and writes. Run `relay-worker PATH initialize`
+with `{}` on stdin to create or upgrade an offline board. Setup indexes
+legacy lessons in batches of 128 and links only matching review evidence.
+An interrupted upgrade rolls back the schema and imported rows together.
+Both the board and the offline transcript importer require the worker.
+Only board startup runs recovery.
+
+For a live project that opts in, the task change and Matrix ticket commit
+together. The host asks `relay-worker PATH outbox` for the next ticket
+and releases the database before contacting the paired sender. A ticket
+contains the stable event ID, project and reason. A lost acknowledgment
+reuses that ID. Retry delays double from 15 seconds to a 15-minute cap.
+
+The host serializes delivery and device approval. A successful approval
+makes pending tickets due immediately. The worker checks the preview ID
+and attempt number on every result so a late reply cannot reopen a
+completed delivery.
+
 ## Worker transactions
 
 The host sends private requests to `relay-worker PATH` over standard input.
@@ -192,14 +213,16 @@ so concurrent replies do not compete for an exclusive SQLite writer lock.
 The worker waits up to two seconds in backoff before giving up on a busy
 database. It retries only before issuing writes.
 If the process exits without confirming a commit, inspect Activity before
-retrying. The host never replays that reply. It chooses a trusted test
-suite and delivers queued alerts. The worker checks for new guidance when
-verification returns.
+retrying. The host never replays that reply. The worker checks for new
+guidance when verification returns.
 
 ## Project repositories and Git reviews
 
-The host locates operator-installed bundles, chooses check profiles and
-cleans up staging directories. The Git helper reads only the requested
+The host locates operator-installed bundles and cleans up staging directories.
+The Blood Git helper chooses a verification runner from the registered
+profiles. For Relay changes, it derives the exact approved file list and
+the suites that exercise those files. Checking related behavior grants
+no extra edit permissions. The host caches only the plan metadata. The Git helper reads only the requested
 blobs from an exact commit. It validates project names, permissions, byte
 budgets and UTF-8 text at export and again when a bundle is loaded.
 A duplicate JSON key or a malformed Unicode escape invalidates the bundle.
@@ -209,15 +232,15 @@ commit or base and shows up to eight commits touching the allowed paths.
 
 When a worker asks to edit a read-only file, `relay-git` resolves
 the proposed edit targets and verifies them against the pinned inputs.
-The host computes version hashes from compact JSON and saves the request
-during the tool turn. On approval or denial, `relay-worker` checks the
+The host computes the version hash from compact JSON. The worker saves
+the request with the matching turn. On approval or denial, `relay-worker` checks the
 pending request and saves the decision, task changes and activity event
 in one transaction.
 
 For review, a private pipe carries the base commit, allowed paths,
 fixed inputs and proposed file contents. The helper checks the base
 tree and opens its own detached checkout. It checks Cadence durations
-and selected-file projects directly. The host selects the Markdown
+and selected-file projects directly. The host runs the requested Markdown
 checks and build suites. Each check runs on the baseline and again
 after staging the edits. An unchanged code snapshot reuses the baseline
 results. An edit with no changes cannot pass.
@@ -267,7 +290,7 @@ BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-wo
 (cd native/runner && blood check && blood test && blood build --release -o ../../build/relay-runner)
 python3 native/check.py build/relay-peek
 python3 -m unittest test_runner test_isolated_build test_source_build test_subq_checks
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review test_completion test_project_bundle
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_schema test_project_plan test_repository test_checkout test_git_review test_completion test_project_bundle
 ```
 
 Build the Git helper with the fourth output path above so it can use

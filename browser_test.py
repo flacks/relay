@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     if os.environ.get("RELAY_TEST_SOURCE"):
         host.SOURCE = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
-    with host.transaction(True) as c:
+    with board.write() as c:
         t = host.task(c, 1)
         t = board.apply(c, t, "start")["task"]
         board.apply(
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as tmp:
     action(checked, "learn", text="Fit small screens.")
     host.new("Sundial", "Check clock boundary dates")
     archived = host.new("Fieldnotes", "Archived discussion")
-    with host.transaction(True) as c:
+    with board.write() as c:
         board.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):
             board.event(c, archived["id"], "assistant", "Sample text " + str(i))
@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def recheck(tid):
         # The first run's edit is still present. Recheck it in a fresh run.
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
             run = host.last_start(c, tid)
         reply = {

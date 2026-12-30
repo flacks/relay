@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ class Actions(unittest.TestCase):
         host.init(seed=True)
 
     def update(self, tid=1, **fields):
-        with host.transaction(True) as c:
+        with board.write() as c:
             task = host.task(c, tid) | fields
             c.execute("UPDATE tasks SET data=? WHERE id=?", (host.dump(task), tid))
             return task
@@ -33,6 +34,20 @@ class Actions(unittest.TestCase):
         return host.invoke(
             [host.WORKER, host.DB, "action"], dict(op=op, id=1, rev=0, **options)
         )
+
+    def test_host_cannot_create_or_edit_the_database_even_with_uri_characters(self):
+        path = host.DB.parent / "board #1 ? mode=rw % λ.sqlite3"
+        with patch.object(host, "DB", path):
+            with self.assertRaises(sqlite3.OperationalError), host.transaction():
+                self.fail("Reading a missing board created it")
+            self.assertFalse(path.exists())
+            host.init(seed=True)
+            self.assertTrue(path.is_file())
+            with host.transaction() as db:
+                before = host.task(db, 1)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                    db.execute("UPDATE tasks SET data='{}' WHERE id=1")
+            self.assertEqual(self.change("priority")["rev"], before["rev"] + 1)
 
     def test_actions_use_stored_task_and_preserve_events(self):
         note = "Use two columns · 漢字"
@@ -64,13 +79,13 @@ class Actions(unittest.TestCase):
             )
 
     def test_demo_memory_uses_stored_values_and_rolls_back_on_preview_failure(self):
-        with host.transaction(True) as db:
+        with board.write() as db:
             before = host.task(db, 1)
             db.execute("""CREATE TRIGGER no_preview BEFORE INSERT ON previews
                 BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
             self.change("memory")
-        with host.transaction(True) as db:
+        with board.write() as db:
             self.assertEqual(host.task(db, 1), before)
             db.execute("DROP TRIGGER no_preview")
         enabled = self.native("memory", task={"title": "untrusted"})["task"]
@@ -151,7 +166,7 @@ class Actions(unittest.TestCase):
 
     def review(self):
         task = self.update(stage="Review", base="a" * 40, commit="b" * 40)
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("INSERT INTO task_guides VALUES(1,'clock','{}')")
             c.execute(
                 "INSERT INTO guide_feedback(task,skill,rating) "
@@ -194,7 +209,7 @@ class Actions(unittest.TestCase):
 
     def test_failed_correction_rolls_back_task_feedback_and_event(self):
         before = self.review()
-        with host.transaction(True) as c:
+        with board.write() as c:
             # A previously accepted correction is immutable. Inserting another
             # for this task violates the primary key after the other writes.
             c.execute("UPDATE review_corrections SET accepted=guide WHERE task=1")
@@ -212,7 +227,7 @@ class Actions(unittest.TestCase):
     def test_stop_retains_only_confirmed_session_and_never_alerts(self):
         for tid in (1, 2):
             self.update(tid, stage="Working", **host.adapters.DEFAULT)
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("INSERT INTO matrix_runs VALUES(1),(2)")
             c.execute("INSERT INTO codex_sessions(task,model) VALUES(1,'test')")
             c.execute("""INSERT INTO codex_sessions(task,model,thread,turn,turns,mode)

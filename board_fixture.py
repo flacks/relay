@@ -1,6 +1,19 @@
 """Stage synthetic task events inside a disposable test board transaction."""
 
+import sqlite3
+from contextlib import closing, contextmanager
+
 import host
+
+
+@contextmanager
+def write():
+    """Only disposable fixtures may mutate board state from Python."""
+    with closing(sqlite3.connect(host.DB, timeout=8, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+        db.commit()
 
 
 def event(c, tid, kind, text):

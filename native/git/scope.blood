@@ -47,6 +47,84 @@ priv fn relay_key(names: Vec<str>, allowed: Vec<str>) -> str {
     if count == names.len() { key } else { "" }
 }
 
+// A saved expansion grants individual files. It activates every matching
+// suite without also granting the rest of that suite's editable files.
+@derive(std.Json)
+priv struct Preset { id: str, label: str, files: Vec<str> }
+
+@derive(std.Json)
+priv struct PlanRequest {
+    project: str
+    scope: str
+    expandable: Vec<str>
+    presets: Vec<Preset>
+    files: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Plan {
+    runner: str
+    suite: str
+    key: str = ""
+    files: Vec<str> = []
+    suites: Vec<str> = []
+    checks: str = ""
+}
+
+priv fn relay_plan(req: PlanRequest) -> Plan fails { GitError } {
+    let plan = Plan { runner: "scope", suite: "isolated Relay checks" }
+    for preset in req.presets {
+        if preset.id == req.scope { return plan }
+    }
+    if req.scope.len() != 15 || !req.scope.starts_with("expanded-") || req.expandable.len() != 6 {
+        fail GitError.Failed
+    }
+    for i in 0..6 {
+        if req.scope.byte(9+i) == 49 { plan.files.push(req.expandable[i].clone()) }
+    }
+    if relay_key(plan.files,req.expandable) != req.scope { fail GitError.Failed }
+    plan.files.sort()
+    let source = plan.files.contains("source.blood")
+    let labels = Vec.new<str>()
+    for preset in req.presets {
+        let include = source && preset.id == "navigation"
+        for name in preset.files { if plan.files.contains(name) { include = true } }
+        if include {
+            plan.suites.push(preset.id.clone())
+            labels.push(preset.label.clone())
+        }
+    }
+    if source {
+        plan.suites.push("source")
+        labels.push("Range permissions")
+    }
+    if labels.is_empty() { fail GitError.Failed }
+    let names = std.text.join(labels,", ")
+    plan.checks = "Release build and checks for $names"
+    plan.key = req.scope.clone()
+    plan
+}
+
+fn check_plan(raw: str) -> str {
+    let req = std.json.decode<PlanRequest>(raw) catch { _ => return rejected("Invalid check plan.") }
+    if req.project == "Relay code" && req.scope.is_empty() {
+        req.scope = relay_key(req.files,req.expandable)
+        if req.scope.is_empty() { return rejected("Choose distinct Relay files with registered checks.") }
+    }
+    let plan = match req.project {
+        "Relay code" => relay_plan(req) catch { _ => return rejected("Choose a registered Relay code scope.") },
+        "Relay docs" => Plan { runner: "docs", suite: "Markdown checks" },
+        "Folio" | "Parcel" => Plan { runner: "fixture", suite: "Blood checks" },
+        "Cadence" => Plan { runner: "timer", suite: "timer tests" },
+        _ => match req.scope {
+            "subq-routing" => Plan { runner: "scope", suite: "isolated project checks" },
+            "files" | "ranges" => Plan { runner: "static", suite: "static file checks (no build)" },
+            _ => return rejected("No registered checks for this scope.")
+        }
+    }
+    std.json.encode(plan)
+}
+
 fn expand_scope(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
     let job = std.json.decode<Expansion>(raw) catch { _ => return rejected("Invalid scope request.") }
     if !oid(job.base) || job.files.is_empty() || job.paths.is_empty() || job.paths.len() > 4 {

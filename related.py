@@ -13,16 +13,6 @@ def enabled():
     return bool(os.environ.get("RELAY_EMBED_URL"))
 
 
-def init(c):
-    # No backfill. The queue is also the record of which acceptances opted in.
-    c.execute("""CREATE TABLE IF NOT EXISTS related_queue(
-        task INTEGER PRIMARY KEY REFERENCES review_corrections(task),
-        state TEXT NOT NULL DEFAULT 'checking')""")
-    c.execute("""CREATE TABLE IF NOT EXISTS related_pairs(
-        older INTEGER REFERENCES related_queue(task), newer INTEGER REFERENCES related_queue(task),
-        score INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(older,newer))""")
-
-
 def scores(texts):
     return provider_http.request("embed", texts)
 

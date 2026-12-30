@@ -1,0 +1,162 @@
+namespace relay
+
+// The table and its imported keys commit together. Never rebuild keys on an
+// indexed board: edits and dismissals reserve more than the visible wording.
+priv fn import_lessons(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lesson_keys'")?.len() > 0 { return }
+    let _ = db.exec(r#"CREATE TABLE lesson_keys(
+        id INTEGER PRIMARY KEY, project TEXT, key TEXT, lesson INTEGER REFERENCES lessons(id),
+        current INTEGER DEFAULT 1, UNIQUE(project,key))"#)?
+    let _ = db.exec("CREATE UNIQUE INDEX current_rule ON lesson_keys(lesson) WHERE current=1")?
+    let _ = db.exec(r#"CREATE TABLE lesson_sources(
+        task INTEGER PRIMARY KEY REFERENCES tasks(id), run INTEGER REFERENCES git_reviews(run),
+        rule INTEGER REFERENCES lesson_keys(id), suggestion INTEGER REFERENCES events(seq),
+        checks INTEGER, passed INTEGER, accepted INTEGER REFERENCES events(seq))"#)?
+    let _ = db.exec("CREATE INDEX evidence_by_rule ON lesson_sources(rule,accepted DESC)")?
+
+    let last = bsqlite.OwnedVal.Null
+    loop {
+        let rows = db.query_params(r#"SELECT id,project,text FROM lessons
+            WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT 128"#,[last.clone()])?
+        if rows.len() == 0 { break }
+        for row in rows.rows {
+            let .Some(id) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+            let .Some(text) = row.vals[2].as_str() else { fail bsqlite.Error.Mismatch }
+            let _ = db.exec_params("INSERT OR IGNORE INTO lesson_keys(project,key,lesson) VALUES(?,?,?)",
+                [row.vals[1].clone(),bsqlite.OwnedVal.text(rule_key(text)),.Int(id)])?
+            last = .Int(id)
+        }
+    }
+    if last is .Null { return }
+
+    // Only the original checks/suggestion pair from the final run qualifies.
+    // Copied fork history and manual suggestions are not review evidence.
+    let evidence = db.query(r#"WITH latest AS (
+            SELECT task, max(CASE WHEN kind='started' THEN seq END) run,
+                   max(CASE WHEN kind='fork' THEN seq END) fork,
+                   max(CASE WHEN kind='accepted' THEN seq END) accepted
+            FROM events WHERE kind IN ('started','fork','accepted') GROUP BY task
+        )
+        SELECT t.id,a.run,k.id,s.seq,json_array_length(r.result,'$.tests'),
+               CASE WHEN a.accepted>s.seq THEN a.accepted END
+        FROM latest a JOIN tasks t ON t.id=a.task JOIN git_reviews r ON r.run=a.run
+        JOIN events h ON h.task=t.id AND h.kind='checks' AND h.seq>a.run
+        JOIN events s ON s.seq=h.seq+1 AND s.task=t.id AND s.kind='suggestion' AND s.at=h.at
+        JOIN lessons l ON l.task=t.id AND l.text=s.text AND l.project=json_extract(t.data,'$.project')
+        JOIN lesson_keys k ON k.lesson=l.id
+        WHERE a.run>coalesce(a.fork,0)
+          AND (coalesce(json_extract(t.data,'$.parent'),0)=0 OR a.fork IS NOT NULL)
+          AND json_extract(r.result,'$.passed')=1
+          AND json_extract(r.result,'$.base')=json_extract(t.data,'$.base')
+          AND json_extract(r.result,'$.commit')=json_extract(t.data,'$.commit')
+          AND ((json_extract(t.data,'$.stage')='Done' AND a.accepted>s.seq)
+               OR (json_extract(t.data,'$.stage')='Review' AND coalesce(a.accepted,0)<a.run))"#)?
+    // Count each receipt separately: do not retain test output or patch
+    // bodies for the full set of accepted reviews in the migration.
+    for row in evidence.rows {
+        let _ = db.exec_params(r#"INSERT OR IGNORE INTO lesson_sources
+            SELECT ?1,?2,?3,?4,?5,count(*),?6
+            FROM json_each((SELECT result FROM git_reviews WHERE run=?2),'$.tests')
+            WHERE json_extract(value,'$.pass')"#,row.vals.view_of())?
+    }
+}
+
+fn initialize(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = begin_write(path,0)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS scope_requests(task INTEGER PRIMARY KEY, data TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS repository_snapshots(version TEXT PRIMARY KEY, files TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, data TEXT, files TEXT)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, task INTEGER, kind TEXT, text TEXT, at INTEGER DEFAULT (unixepoch()))")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS by_task ON events(task,seq)")?
+    // Only a launch receipt identifies a committed start after a lost reply.
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS worker_launches(task INTEGER PRIMARY KEY, run INTEGER NOT NULL, receipt TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, task INTEGER, project TEXT, state TEXT, text TEXT, rev INTEGER DEFAULT 0)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS previews(id INTEGER PRIMARY KEY, task INTEGER, channel TEXT, data TEXT)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS matrix_runs(task INTEGER PRIMARY KEY REFERENCES tasks(id))")?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS matrix_outbox(
+            preview INTEGER PRIMARY KEY REFERENCES previews(id),
+            attempts INTEGER NOT NULL DEFAULT 0, due INTEGER DEFAULT 0)"#)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS pending_alerts ON matrix_outbox(due) WHERE due IS NOT NULL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS git_reviews(run INTEGER PRIMARY KEY, result TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS investigations(task INTEGER PRIMARY KEY, request_key TEXT UNIQUE, data TEXT NOT NULL)")?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS codex_sessions(
+                task INTEGER PRIMARY KEY REFERENCES tasks(id),
+                model TEXT NOT NULL, thread TEXT, turn TEXT,
+                turns INTEGER NOT NULL DEFAULT 0,
+                mode TEXT NOT NULL DEFAULT 'starting',
+                CHECK ((mode='starting' AND turns=0 AND thread IS NULL AND turn IS NULL)
+                    OR (mode IN ('saved','fork') AND turns>0 AND thread IS NOT NULL AND turn IS NOT NULL))
+            )"#)?
+
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS project_plans(
+            project TEXT PRIMARY KEY, rev INTEGER NOT NULL, brief TEXT NOT NULL)"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS milestones(
+            id INTEGER PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL,
+            closed INTEGER NOT NULL DEFAULT 0)"#)?
+    let _ = db.exec(r#"CREATE UNIQUE INDEX IF NOT EXISTS current_milestone
+            ON milestones(project) WHERE closed=0"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS task_plans(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), milestone INTEGER REFERENCES milestones(id),
+            rev INTEGER NOT NULL, brief TEXT NOT NULL, title TEXT NOT NULL)"#)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS milestone_tasks ON task_plans(milestone)")?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS task_memories(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS task_guides(
+            task INTEGER REFERENCES tasks(id), skill TEXT, snapshot TEXT NOT NULL,
+            PRIMARY KEY(task,skill))"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS task_handoffs(
+            task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS task_references(
+                task INTEGER NOT NULL, source INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(task,source))"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS guide_feedback(
+            seq INTEGER PRIMARY KEY, task INTEGER NOT NULL, skill TEXT NOT NULL,
+            rating TEXT NOT NULL CHECK(rating IN ('helpful','not-useful')),
+            UNIQUE(task,skill), FOREIGN KEY(task,skill) REFERENCES task_guides(task,skill))"#)?
+
+    // Historical guide events include steering and retries. Never turn those
+    // into corrections or enqueue old approvals for embedding.
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS review_corrections(
+        task INTEGER PRIMARY KEY REFERENCES tasks(id), guide INTEGER NOT NULL REFERENCES events(seq),
+        project TEXT NOT NULL, fingerprint BLOB, accepted INTEGER REFERENCES events(seq),
+        rule INTEGER REFERENCES lesson_keys(id), checks INTEGER, passed INTEGER)"#)?
+    let _ = db.exec(r#"CREATE INDEX IF NOT EXISTS matching_corrections
+        ON review_corrections(project,fingerprint)"#)?
+    let _ = db.exec(r#"CREATE INDEX IF NOT EXISTS corrections_by_rule
+        ON review_corrections(rule,accepted DESC)"#)?
+    let _ = db.exec(r#"CREATE VIEW IF NOT EXISTS lesson_evidence AS
+        SELECT task,rule,guide suggestion,checks,passed,accepted,1 correction
+        FROM review_corrections WHERE rule IS NOT NULL
+        UNION ALL
+        SELECT task,rule,suggestion,checks,passed,accepted,0 FROM lesson_sources s
+        WHERE accepted IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM review_corrections r WHERE r.task=s.task AND r.rule=s.rule)"#)?
+    import_lessons(mut db)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS related_queue(
+        task INTEGER PRIMARY KEY REFERENCES review_corrections(task),
+        state TEXT NOT NULL DEFAULT 'checking')"#)?
+    let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS related_pairs(
+        older INTEGER REFERENCES related_queue(task), newer INTEGER REFERENCES related_queue(task),
+        score INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(older,newer))"#)?
+
+    let empty = db.query("SELECT 1 FROM tasks LIMIT 1")?.len() == 0
+    let _ = db.exec("COMMIT")?
+    if empty { r#"{"empty":true}"# } else { r#"{"empty":false}"# }
+}
+
+test "board initialization is transactional and never seeds or recovers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert initialize("/board")? == r#"{"empty":true}"#
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"INSERT INTO tasks VALUES(1,'{"id":1,"stage":"Working"}','{}')"#)?
+        }
+        assert initialize("/board")? == r#"{"empty":false}"#
+        let db = bsqlite.Database.open("/board")?
+        defer bsqlite.Database.close(move db)
+        assert db.query(r#"SELECT id FROM tasks WHERE json_extract(data,'$.stage')='Working'"#)?.len() == 1
+        assert db.query("SELECT seq FROM events")?.len() == 0
+    }
+}

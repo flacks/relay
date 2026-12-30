@@ -263,7 +263,7 @@ class SelectedFiles(unittest.TestCase):
     def test_interrupted_runs_recover_atomically_across_pages(self):
         self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET="local.sock"))
         a = host.change(self.add)
-        with host.transaction(True) as c:
+        with board.write() as c:
             for tid in range(2, 35):
                 c.execute(
                     "INSERT INTO tasks VALUES(?,?,?)",
@@ -272,7 +272,7 @@ class SelectedFiles(unittest.TestCase):
         b = host.change(self.add)
         with (
             patch.object(host.adapters, "live", return_value=True),
-            host.transaction(True) as c,
+            board.write() as c,
         ):
             for card in (a, b):
                 board.apply(c, card, "start", confirm=True)
@@ -282,7 +282,7 @@ class SelectedFiles(unittest.TestCase):
         host.init(recover=False)
         with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
             host.init()
-        with host.transaction(True) as c:
+        with board.write() as c:
             for card in (a, b):
                 self.assertEqual(host.task(c, card["id"])["stage"], "Working")
             self.assertEqual(
@@ -330,7 +330,7 @@ class SelectedFiles(unittest.TestCase):
             card = host.change(self.add)
             with (
                 patch.object(host.adapters, "live", return_value=live),
-                host.transaction(True) as c,
+                board.write() as c,
             ):
                 board.apply(c, card, "start", confirm=True)
             with patch.object(host.adapters, "live", return_value=not live):
@@ -349,13 +349,13 @@ class SelectedFiles(unittest.TestCase):
         self.assertIn(self.project, host.read("/api/settings")["matrixProjects"])
         card = host.change(self.add)
         with patch.object(host.adapters, "live", return_value=True):
-            with host.transaction(True) as c:
+            with board.write() as c:
                 started = board.apply(c, card, "start", confirm=True)["task"]
-            with host.transaction(True) as c:
+            with board.write() as c:
                 board.apply(c, started, "failed", text="Private failure")
                 c.rollback()
             self.assertIsNone(host.next_alert())
-            with host.transaction(True) as c:
+            with board.write() as c:
                 board.apply(c, started, "passed", text="Private results")
         host.init()
         with (
@@ -510,7 +510,7 @@ class SelectedFiles(unittest.TestCase):
         version = hashlib.sha256(compact(binding).encode()).hexdigest()
         preview["version"] = version
         self.assertEqual(decision["version"], version)
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute(
                 "UPDATE scope_requests SET data=? WHERE task=?",
                 (compact(preview), task["id"]),
@@ -539,14 +539,14 @@ class SelectedFiles(unittest.TestCase):
     def test_failed_scope_event_rolls_back_files_snapshot_and_request(self):
         _, decision = self.propose(edit=True)
         before = self.scope_rows()
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_approval BEFORE INSERT ON events
                 WHEN NEW.kind='scope-approved'
                 BEGIN SELECT raise(ABORT,'test'); END""")
         with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
             host.change(decision)
         self.assertEqual(self.scope_rows(), before)
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("DROP TRIGGER reject_approval")
         self.assertEqual(host.change(decision)["stage"], "Ready")
 
@@ -571,7 +571,7 @@ class SelectedFiles(unittest.TestCase):
                     nonlocal changed
                     if command[-1] == "scope":
                         self.assertIsNone(changed)
-                        with host.transaction(True) as db:
+                        with board.write() as db:
                             row = db.execute(sql, (value,))
                             self.assertEqual(row.rowcount, 1)
                         changed = self.scope_rows()

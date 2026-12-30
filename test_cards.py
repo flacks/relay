@@ -41,12 +41,12 @@ class Cards(unittest.TestCase):
             "text": "Verify the cost",
             "refs": [1],
         }
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_creation BEFORE INSERT ON events
                 WHEN NEW.kind='created' BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
             host.change(request)
-        with host.transaction(True) as db:
+        with board.write() as db:
             for table in ("tasks", "investigations", "events"):
                 self.assertIsNone(db.execute(f"SELECT 1 FROM {table}").fetchone())
             db.execute("DROP TRIGGER reject_creation")
@@ -62,7 +62,7 @@ class Cards(unittest.TestCase):
         parent = host.change(
             {"op": "add", "project": "Sundial", "text": "Inspect labels"}
         )
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute(
                 """INSERT INTO codex_sessions(task,model,thread,turn,turns,mode)
                 VALUES(?,?,'original','confirmed',2,'saved')""",
@@ -72,12 +72,12 @@ class Cards(unittest.TestCase):
         fork = {"text": "Check smaller widths", "inheritSession": True}
         with self.assertRaises(ValueError):
             action(parent, "fork", **fork)
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_link BEFORE INSERT ON codex_sessions
                 WHEN NEW.mode='fork' BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
             action(current, "fork", **fork)
-        with host.transaction(True) as db:
+        with board.write() as db:
             for table in ("events", "codex_sessions"):
                 self.assertIsNone(
                     db.execute(
@@ -99,12 +99,12 @@ class Cards(unittest.TestCase):
         raw = host.dump(
             {"type": "event_msg", "payload": {"type": "user_message", "message": body}}
         ).encode()
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_import BEFORE INSERT ON events
                 WHEN NEW.kind='import' BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
             host.import_transcript("Sundial", "Unicode", raw)
-        with host.transaction(True) as db:
+        with board.write() as db:
             self.assertIsNone(db.execute("SELECT 1 FROM tasks").fetchone())
             self.assertIsNone(db.execute("SELECT 1 FROM events").fetchone())
             db.execute("DROP TRIGGER reject_import")
@@ -126,7 +126,7 @@ class Cards(unittest.TestCase):
 
         def race(command, payload):
             if command[-1] == "create":
-                with host.transaction(True) as db:
+                with board.write() as db:
                     db.execute("UPDATE tasks SET files='{}' WHERE id=?", (task["id"],))
             return invoke(command, payload)
 
@@ -154,7 +154,7 @@ class Cards(unittest.TestCase):
         def replace_receipt(*args, **kwargs):
             confirm(*args, **kwargs)
             # Same task revision and commit, different receipt before the write.
-            with host.transaction(True) as db:
+            with board.write() as db:
                 db.execute(
                     "UPDATE git_reviews SET result=json_set(result,'$.tree',?) WHERE run=?",
                     ("0" * 40, run),
@@ -173,7 +173,7 @@ class Cards(unittest.TestCase):
     def test_approval_rechecks_read_only_receipt_without_a_commit(self):
         _, reviewed = self.review()
         card = action(reviewed["task"], "fork", text="Inspect the corrected timer")
-        with host.transaction(True) as db:
+        with board.write() as db:
             board.apply(db, card, "start", confirm=True)
             run = host.last_start(db, card["id"])
         with patch.object(
@@ -190,7 +190,7 @@ class Cards(unittest.TestCase):
 
         def race(command, payload):
             if command[-1] == "action":
-                with host.transaction(True) as db:
+                with board.write() as db:
                     db.execute("DELETE FROM git_reviews WHERE run=?", (run,))
             return invoke(command, payload)
 
@@ -204,7 +204,7 @@ class Cards(unittest.TestCase):
     def test_failed_learning_update_rolls_back_approval_and_event(self):
         run, before = self.review()
         card = before["task"]
-        with host.transaction(True) as db:
+        with board.write() as db:
             db.execute("""CREATE TRIGGER reject_evidence BEFORE UPDATE ON lesson_sources
                 BEGIN SELECT RAISE(ABORT,'test'); END""")
         with self.assertRaises(subprocess.CalledProcessError):
@@ -213,7 +213,7 @@ class Cards(unittest.TestCase):
         self.assertEqual(after["task"]["stage"], "Review")
         self.assertEqual(after["events"], before["events"])
         link = "SELECT accepted FROM lesson_sources WHERE run=?"
-        with host.transaction(True) as db:
+        with board.write() as db:
             self.assertIsNone(db.execute(link, (run,)).fetchone()[0])
             db.execute("DROP TRIGGER reject_evidence")
         self.assertEqual(action(card, "accept", oid=card["commit"])["stage"], "Done")

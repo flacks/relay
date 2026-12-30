@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import adapters
+import board_fixture as fixture
 import codex_rpc
 import host
 from test_codex_rpc import ACCOUNT, MODEL, PARENT, TURN, wire_client
@@ -150,7 +151,7 @@ class Providers(unittest.TestCase):
 
     def test_legacy_and_peek(self):
         record = {k: v for k, v in self.ready.items() if k not in ("effort", "speed")}
-        with host.transaction(True) as c:
+        with fixture.write() as c:
             c.execute("UPDATE tasks SET data=? WHERE id=1", (json.dumps(record),))
         self.assertEqual(host.read("/api/board")[0]["effort"], "medium")
         self.assertEqual(
@@ -272,7 +273,7 @@ class Providers(unittest.TestCase):
         listener.bind(path)
         listener.listen()
         listener.settimeout(5)
-        with host.transaction(True) as c:
+        with fixture.write() as c:
             c.executemany(
                 "INSERT INTO previews(task,channel,data) VALUES(1,'Matrix',?)",
                 [("{}",), ("{}",)],
@@ -307,7 +308,7 @@ class Providers(unittest.TestCase):
                 self.assertTrue(line.endswith(b"\n"))
                 self.assertEqual(json.loads(line), wire)
                 self.assertTrue(host.MATRIX_LOCK.locked())
-                with host.transaction(True) as c:
+                with fixture.write() as c:
                     self.assertEqual(
                         c.execute(
                             "SELECT due FROM matrix_outbox WHERE preview=1"

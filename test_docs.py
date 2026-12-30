@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -39,7 +40,7 @@ def add():
 
 def review(card, link="peek/README.md"):
     tid = card["id"]
-    with host.transaction(True) as c:
+    with board.write() as c:
         board.apply(c, card, "start", edit=True, confirm=True)
         run = host.last_start(c, tid)
     replies = [
@@ -99,7 +100,7 @@ class Documentation(unittest.TestCase):
                 line = stream.readline(512)
                 self.assertTrue(line.endswith(b"\n"))
                 self.assertEqual(json.loads(line), expected)
-                with host.transaction(True) as c:
+                with board.write() as c:
                     self.assertEqual(host.task(c, 1), result["task"])
                 conn.sendall(reply)
             send.join(5)
@@ -110,13 +111,49 @@ class Documentation(unittest.TestCase):
                     host.read("/api/task/1")["previews"][0]["delivery"], "retrying"
                 )
                 self.assertGreater(host.next_alert(), 0)
-                with host.transaction(True) as c:
+                with board.write() as c:
                     c.execute("UPDATE matrix_outbox SET due=0")
         latest = host.read("/api/task/1")
         self.assertEqual(latest["previews"][0]["delivery"], "sent")
         self.assertEqual(latest["task"], result["task"])
         self.assertEqual(latest["events"], result["events"])
         self.assertIsNone(host.next_alert())
+
+    def test_sender_rechecks_after_busy_read_and_lost_delivery_receipt(self):
+        self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET="offline"))
+        with patch.object(host.adapters, "live", return_value=True):
+            ticket = review(add())["previews"][0]
+        original = host.worker_action
+        attempts = []
+
+        def worker(command, request):
+            self.assertEqual(command, "outbox")
+            attempts.append(request["op"])
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(75, command)
+            result = original(command, request)
+            if request["op"] == "result":
+                raise OSError("reply lost after commit")
+            return result
+
+        def send(_path, alert):
+            self.assertEqual(alert, json.loads(ticket["data"]))
+            self.assertFalse(host.WORKER_LOCK.locked())
+            return True
+
+        with (
+            patch.object(host.adapters, "send_matrix", side_effect=send) as sender,
+            patch.object(host, "worker_action", side_effect=worker),
+            patch.object(
+                host.ALERTS, "wait", side_effect=[None, None, StopIteration]
+            ) as wait,
+            self.assertRaises(StopIteration),
+        ):
+            host.deliver_alerts()
+        self.assertEqual(attempts, ["next", "next", "result", "next"])
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [5, 5, None])
+        sender.assert_called_once()
+        self.assertEqual(host.read("/api/task/1")["previews"][0]["delivery"], "sent")
 
     def test_matrix_only_queues_new_live_real_project_alerts(self):
         self.enterContext(patch.dict(os.environ, RELAY_MATRIX_SOCKET=""))
@@ -131,7 +168,7 @@ class Documentation(unittest.TestCase):
         self.assertIn("Relay code", host.matrix_projects())
         with patch.object(host.adapters, "live", return_value=True):
             demo = host.new("Canopy", "Demo")
-            with host.transaction(True) as c:
+            with board.write() as c:
                 started = board.apply(c, demo, "start", confirm=True)["task"]
                 board.apply(c, started, "failed", text="Not an alert")
             self.assertIsNone(host.next_alert())
@@ -170,7 +207,7 @@ class Documentation(unittest.TestCase):
 
     def test_fork_keeps_history_without_replaying_parent_instructions(self):
         original = add()
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.event(c, original["id"], "guide", "Only touch Peek this time.")
         child = host.change(
             {
@@ -183,7 +220,7 @@ class Documentation(unittest.TestCase):
         view = host.read(f"/api/task/{child['id']}")
         self.assertNotIn("Only touch Peek", view["context"])
         self.assertTrue(any("Only touch Peek" in e["text"] for e in view["events"]))
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.event(c, child["id"], "guide", "Check the first paragraph.")
         self.assertIn(
             "Check the first paragraph",

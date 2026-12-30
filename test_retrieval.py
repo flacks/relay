@@ -195,7 +195,7 @@ class Retrieval(unittest.TestCase):
         target = self.new()
 
         source = self.accept(self.new("Rollover"), "Older result")
-        with host.transaction(True) as db:
+        with board.write() as db:
             row = db.execute(
                 "SELECT result FROM git_reviews WHERE run=?",
                 (host.last_start(db, source["id"]),),

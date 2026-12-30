@@ -68,7 +68,7 @@ class SourceTask(unittest.TestCase):
 
     def worker(self, task, replies, repair=False):
         tid = task["id"]
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.apply(c, task, "start", edit=True, confirm=True, repair=repair)
             run = host.last_start(c, tid)
         with patch.object(
@@ -257,7 +257,7 @@ class SourceTask(unittest.TestCase):
     def test_read_only_findings_keep_failed_results_without_creating_a_commit(self):
         card = add()
         tid = card["id"]
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.apply(c, card, "start", confirm=True)
             run = host.last_start(c, tid)
         with patch.object(host, "completion", return_value=json.dumps(FINISH)):
@@ -410,7 +410,7 @@ class SourceTask(unittest.TestCase):
         self.assertEqual(set(result["files"]), {"docs.blood"})
         with self.assertRaises(ValueError):
             host.cli(["start", str(tid), "0", "--confirm-cloud"])
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("UPDATE repository_snapshots SET files='{}'")
         with self.assertRaises(ValueError):
             host.inspect_task(["files", str(tid)])
@@ -453,7 +453,7 @@ class SourceTask(unittest.TestCase):
     def test_old_tasks_retain_the_markdown_policy(self):
         old = add()
         del old["scope"]
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 "UPDATE tasks SET data=? WHERE id=?", (json.dumps(old), old["id"])
             )

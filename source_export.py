@@ -41,7 +41,7 @@ BASE_FILES = [
     "parcel.py",
     "project_bundle.py",
     "board_fixture.py",
-    "learning.py",
+    "test_schema.py",
     "library.blood",
     "library.py",
     "library_export.py",
@@ -158,6 +158,8 @@ NATIVE_FILES = [
     "test_worker_pipe.py",
     "native/worker/package.blood",
     "native/worker/recovery.blood",
+    "native/worker/schema.blood",
+    "native/worker/outbox.blood",
     "native/worker/launch.blood",
     "native/worker/storage.blood",
     "test_worker_store.py",
@@ -206,6 +208,7 @@ PREVIOUS_FILES = [
     "reviews.py",
     "continuity.py",
     "project_plan.py",
+    "learning.py",
 ]
 
 ROUTES = {
@@ -669,6 +672,50 @@ ROUTES = {
             "web/app.js",
             "function retainHistory(",
             "Keep earlier events in view when the latest page overlaps the loaded history.",
+        ),
+    ],
+    "Matrix alerts": [
+        (
+            "Storage",
+            "native/worker/schema.blood",
+            "CREATE TABLE IF NOT EXISTS matrix_outbox(",
+            "Each pending alert points to a saved preview. The queue keeps its attempt count and next delivery time across restarts.",
+        ),
+        (
+            "Eligibility",
+            "native/worker/launch.blood",
+            "fn start_run(",
+            "At launch, record whether this live project can send alerts. Simulated runs stay local even if settings change later.",
+        ),
+        (
+            "Queue",
+            "native/worker/recovery.blood",
+            "fn save_alert(",
+            "Save the project, reason and a stable delivery ID with the task update. Recheck eligibility before adding a ticket.",
+        ),
+        (
+            "Next alert",
+            "native/worker/outbox.blood",
+            "fn next_delivery(",
+            "Find the first pending ticket. Release the database before waiting or contacting the sender.",
+        ),
+        (
+            "Send",
+            "adapters.py",
+            "def send_matrix(",
+            "Check the three allowed fields and ask the paired sender to deliver the encrypted notification.",
+        ),
+        (
+            "Retry",
+            "native/worker/outbox.blood",
+            "fn record_delivery(",
+            "A confirmed send clears the due time. Otherwise retry with the same ID after 15 seconds, doubling up to 15 minutes.",
+        ),
+        (
+            "Device approval",
+            "host.py",
+            "def matrix_request(",
+            "After you approve a device change, wake the sender and retry pending tickets. Completed deliveries stay closed.",
         ),
     ],
 }

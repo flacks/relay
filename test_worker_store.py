@@ -22,7 +22,7 @@ class WorkerStore(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(host, "DB", root / "worker test.db"))
         host.init(seed=True)
-        with host.transaction(True) as c:
+        with board.write() as c:
             ready = board.apply(c, host.task(c, 1), "assign", **host.adapters.DEFAULT)
             start = {"session": "save", "confirm": True, "live": True}
             t = board.apply(c, ready["task"], "start", **start)["task"]
@@ -48,7 +48,7 @@ class WorkerStore(unittest.TestCase):
         }
 
     def launch_request(self):
-        with host.transaction(True) as c:
+        with board.write() as c:
             assigned = board.apply(
                 c, host.task(c, 2), "assign", **host.adapters.DEFAULT
             )
@@ -131,7 +131,7 @@ class WorkerStore(unittest.TestCase):
 
     def test_launch_rejects_a_stale_ready_revision(self):
         request = self.launch_request()
-        with host.transaction(True) as c:
+        with board.write() as c:
             board.apply(c, request["task"], "priority")
         before = self.launch_state()
         with self.assertRaises(ValueError):
@@ -145,7 +145,7 @@ class WorkerStore(unittest.TestCase):
             sessionMode="saved",
             sessionModel=request["task"]["model"],
         )
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 """INSERT INTO codex_sessions(task,model,mode,turns,thread,turn)
                    VALUES(2,'another-model','saved',1,?,?)""",
@@ -158,7 +158,7 @@ class WorkerStore(unittest.TestCase):
 
     def test_failed_matrix_route_rolls_back_launch_and_session(self):
         request = self.launch_request()
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 """CREATE TRIGGER reject_route BEFORE INSERT ON matrix_runs
                    BEGIN SELECT RAISE(ABORT, 'test'); END"""
@@ -222,7 +222,7 @@ class WorkerStore(unittest.TestCase):
         self.submit("host", request=dict(self.request, text=finish))
         self.submit("stale", run=self.run_id + 1)
         self.assertEqual(self.snapshot(), before)
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("DELETE FROM codex_sessions WHERE task=1")
         self.submit("stale")
         self.assertEqual(self.snapshot(), (before[0], before[1], None))
@@ -255,7 +255,7 @@ class WorkerStore(unittest.TestCase):
             second = {"path": "b.txt", "before": "Before B", "after": "Edited B"}
             step = {"action": "patch", "edits": [edit, second]}
         self.request.update(text=host.dump(step), snapshots=snapshots)
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 "UPDATE tasks SET data=?, files=? WHERE id=1",
                 (host.dump(task), json.dumps(files)),
@@ -317,14 +317,14 @@ class WorkerStore(unittest.TestCase):
         self.assertEqual(self.files(), files)
         self.request["snapshots"][1]["writable"] = True
         files["b.txt"] = "Concurrent change"
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute("UPDATE tasks SET files=? WHERE id=1", (host.dump(files),))
         self.submit("stale")
         self.assertEqual(self.files(), files)
         self.assertEqual(self.snapshot(), before)
 
     def reject_evidence(self):
-        with host.transaction(True) as c:
+        with board.write() as c:
             c.execute(
                 """CREATE TRIGGER reject_evidence BEFORE INSERT ON events
                    WHEN NEW.kind='evidence' BEGIN SELECT RAISE(ABORT, 'test'); END"""
@@ -346,14 +346,14 @@ class WorkerStore(unittest.TestCase):
 
     def test_busy_writer_leaves_no_partial_result(self):
         before = self.snapshot()
-        with host.transaction(True):
+        with board.write():
             self.submit(75)
         self.assertEqual(self.snapshot(), before)
         self.submit("saved")
 
     def test_recall_returns_only_bounded_matching_activity(self):
         phrase = "D'après"
-        with host.transaction(True) as c:
+        with board.write() as c:
             for i in range(5):
                 board.event(c, 1, "note", "é" * 240 + phrase + str(i) + "z" * 300)
             for kind in ("reference", "recall", "suggestion", "skill"):
@@ -412,7 +412,7 @@ class WorkerStore(unittest.TestCase):
         starts = []
         for i in range(size):
             t = host.new("Sundial", f"Review {i}", assignment=host.adapters.LOCAL)
-            with host.transaction(True) as c:
+            with board.write() as c:
                 board.apply(c, t, "start")
                 starts.append((t["id"], host.last_start(c, t["id"])))
         together = threading.Barrier(size, timeout=10)

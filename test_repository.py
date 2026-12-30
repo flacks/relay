@@ -5,6 +5,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
 
 import git_project as project
 from git_project import git
@@ -65,6 +66,28 @@ class Repository(unittest.TestCase):
         with self.assertRaises(ValueError):
             project.seed(self.state, project.PROJECT)
         self.assertEqual(list(self.repo.iterdir()), [])
+
+    def test_approval_runs_related_suites_without_granting_sibling_files(self):
+        for key, names, suites in [
+            ("expanded-000100", ("source.blood",), ["navigation", "source"]),
+            (
+                "expanded-101101",
+                ("docs.blood", "tools.blood", "source.blood", "contracts.blood"),
+                ["markdown", "navigation", "context", "source"],
+            ),
+        ]:
+            with (
+                self.subTest(key=key),
+                patch.object(project.blood, "run_engine_cases") as run,
+            ):
+                self.assertEqual(project.expansion_key(reversed(names)), key)
+                task = {"project": project.CODE, "scope": key}
+                scope = project.task_scope(task, names)
+                self.assertEqual(scope.files, tuple(sorted(names)))
+                scope.run(self.state)
+                run.assert_called_once_with(self.state, suites)
+                with self.assertRaisesRegex(ValueError, "approved Relay scope"):
+                    project.task_scope(task, (*names, "navigation.blood"))
 
     def test_history_limits_matching_commits_at_task_tip_and_clips_unicode(self):
         base = project.seed(self.state, project.PROJECT)

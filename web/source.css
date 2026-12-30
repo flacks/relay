@@ -292,6 +292,31 @@ body.source {
     monospace;
   color: var(--soft);
 }
+/* Long guides use numbered steps. The caption below names the current
+   step, and every link keeps its descriptive text for screen readers. */
+#stops.compact {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(36px, 1fr));
+  padding: 10px;
+  gap: 5px;
+}
+#stops.compact .stop {
+  justify-content: center;
+  align-items: center;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 7px;
+}
+#stops.compact .stop + .stop:before,
+#stops.compact .stop + .stop:after,
+#stops.compact small {
+  display: none;
+}
+#stops.compact b {
+  display: block;
+  font-size: 13px;
+  margin: 0;
+}
 .source .stop:hover {
   background-color: var(--hover);
 }
@@ -525,6 +550,31 @@ body.source {
   #source .gutter {
     left: 2px;
     width: 26px;
+  }
+}
+@media (min-width: 1081px) and (min-height: 700px) {
+  #stops.compact {
+    grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+  }
+  #stops.compact .stop {
+    gap: 1px;
+    padding: 4px;
+  }
+  #stops.compact strong {
+    font-size: 12px;
+    text-align: center;
+  }
+  #stops.compact b {
+    font-size: 11px;
+  }
+}
+@media (max-width: 1080px), (max-height: 699px) {
+  #stops.compact strong {
+    position: absolute;
+    clip-path: inset(50%);
+    overflow: hidden;
+    height: 1px;
+    width: 1px;
   }
 }
 @media (max-width: 460px) {

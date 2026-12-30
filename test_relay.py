@@ -201,8 +201,11 @@ class Relay(unittest.TestCase):
             patch.object(host.worker_pipe, "exchange", side_effect=trace),
         ):
             self.run_worker()
-        (proc,) = processes
-        self.assertIsNotNone(proc.poll())
+        # The preview is its own read. Both model turns must still belong
+        # to one persistent driver, and both processes must have exited.
+        self.assertCountEqual([p.args[-1] for p in processes], ["detail", "drive"])
+        for proc in processes:
+            self.assertIsNotNone(proc.poll())
         self.assertEqual(answers, ["prepare", "done"])
         self.assertEqual(provider.call_count, 2)
         self.assertEqual(models, [call.args[1] for call in provider.call_args_list])

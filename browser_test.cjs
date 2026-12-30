@@ -595,7 +595,8 @@ const assert = require("node:assert/strict");
           if (
             data.task.stage === "Review" &&
             data.previews.some((row) => row.channel === "Matrix")
-          ) return data;
+          )
+            return data;
           await new Promise((resolve) => setTimeout(resolve, 150));
         }
       }, clockStart.id);
@@ -1040,12 +1041,24 @@ const assert = require("node:assert/strict");
             text.split("\n")[s.line - 1],
           );
         }
+        // Check every guide at the narrowest width with the browser pane open.
+        await viewport(876);
+        assert.equal(
+          await p.locator(".stop[aria-current] b").textContent(),
+          String(route.steps.length).padStart(2, "0"),
+        );
         const previous = route.steps.at(-2);
         if (previous) {
           await button("Previous step").click();
-          await p.locator("#which").filter({ hasText: previous.name }).waitFor();
+          await p
+            .locator("#which")
+            .filter({ hasText: previous.name })
+            .waitFor();
           assert.equal(await p.locator("#path").textContent(), previous.path);
-          assert.equal(await target.getAttribute("data-line"), String(previous.line));
+          assert.equal(
+            await target.getAttribute("data-line"),
+            String(previous.line),
+          );
         }
       }
       for (const w of [320, 390, 510, 620, 800, 876, 920, 1220, 1560, 390]) {
@@ -1087,7 +1100,10 @@ const assert = require("node:assert/strict");
       const saved = p.url();
       await p.reload();
       await target.waitFor();
-      assert.equal(await p.locator("#path").textContent(), "native/worker/completion.blood");
+      assert.equal(
+        await p.locator("#path").textContent(),
+        "native/worker/completion.blood",
+      );
       assert.ok((await target.textContent()).includes(publish));
       await button("Browse").click();
       await button("History").click();

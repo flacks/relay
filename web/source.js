@@ -400,12 +400,14 @@ function show({ revision, files, routes, history: commits }) {
   function guide(r, i) {
     const { steps } = routes[r],
       here = steps[i];
+    $("#stops").classList.toggle("compact", steps.length > 7);
     $("#stops").replaceChildren(
       ...steps.map((s, k) => {
         const a = link(null, step(r, k), "stop");
         if (i === k) a.setAttribute("aria-current", "step");
+        a.title = s.name + " · " + s.path;
         a.append(
-          node("b", "0" + (k + 1)),
+          node("b", String(k + 1).padStart(2, "0")),
           node("strong", s.name),
           node("small", s.path),
         );

@@ -94,7 +94,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 142)
+        self.assertEqual(len(latest), 149)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
@@ -106,6 +106,13 @@ class Source(unittest.TestCase):
             "provider_http.py",
             "native/http/main.blood",
             "native/git/checks.blood",
+            "native/runner/build.blood",
+            "native/runner/fixtures.blood",
+            "native/runner/isolation.blood",
+            "native/runner/main.blood",
+            "native/runner/package.blood",
+            "native/runner/process.blood",
+            "test_runner.py",
             "native/git/export.blood",
             "native/git/registration.blood",
             "native/git/seed.blood",

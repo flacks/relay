@@ -1,0 +1,77 @@
+namespace runner
+
+// The host owns this private directory, outside all sandbox mounts. A
+// sequential suite can reuse the two files. Stream.File truncates at spawn.
+priv fn capture_path(dir: str, name: str) -> str needs { std.sys.Fs } fails { RunnerError } {
+    let path = "$dir/$name"
+    let exists = std.sys.Fs.exists(path) catch { _ => fail RunnerError.Failed }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { _ => fail RunnerError.Failed }
+        if !(st.kind is std.sys.FileKind.File) || st.nlink != 1 { fail RunnerError.Failed }
+    }
+    path
+}
+
+// prlimit bounds file growth. Read only a small prefix even if a compiler
+// produced a very large diagnostic. Engine JSON must fit in full.
+priv fn captured(path: str, strict: bool) -> str needs { std.sys.Fs } fails { RunnerError } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) catch { _ => fail RunnerError.Failed }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail RunnerError.Failed }
+    if !(st.kind is std.sys.FileKind.File) || st.nlink != 1 { fail RunnerError.Failed }
+    if strict {
+        if st.len > 4096 { return "Invalid engine output." }
+        let data = std.sys.Fs.read_regular_bounded_fd(fd,4096) catch { _ => fail RunnerError.Failed }
+        return data.to_str() ?? "Invalid engine output."
+    }
+    let data = std.bytes.Bytes.with_capacity(4096)
+    let size = std.num.min(st.len,4096)
+    while data.len() < size {
+        let n = std.sys.Fs.read_at(fd,data.len(),size-data.len(),mut data) catch { _ => fail RunnerError.Failed }
+        if n == 0 { fail RunnerError.Failed }
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn timeout_result() -> Result {
+    Result { status: -1, stdout: "", stderr: "Time limit reached." }
+}
+
+fn invoke(args: Vec<str>, timeout_ms: u64, payload: str, strict: bool, capture: str) -> Result
+    needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    if args.is_empty() || !args[0].starts_with("/") || timeout_ms == 0 || timeout_ms > std.u64.MAX / 1_000_000 ||
+        payload.len() > 4096 || (!strict && !payload.is_empty()) ||
+        !capture.starts_with("/") || capture.ends_with("/") || capture.contains("\u{0}") { fail RunnerError.Failed }
+    let dir = std.sys.Fs.lstat(capture) catch { _ => fail RunnerError.Failed }
+    if !(dir.kind is std.sys.FileKind.Dir) || (dir.mode & 63u16) != 0 { fail RunnerError.Failed }
+    let out = capture_path(capture,"stdout")?
+    let err = capture_path(capture,"stderr")?
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { cmd.args.push(args[i].clone()) }
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let options = std.sys.SpawnOptions.piped()
+    if !strict { options.stdin = .Null }
+    options.stdout = .File { path: out.clone() }
+    options.stderr = .File { path: err.clone() }
+    let child = std.sys.spawn_io(cmd,options) catch { _ => fail RunnerError.Failed }
+    if strict {
+        child.write_all(payload) catch { e => {
+            child.abort()
+            if e.kind is std.sys.IoKind.TimedOut { return timeout_result() }
+            fail RunnerError.Failed
+        } }
+        child.close_stdin()
+    }
+    let exit = child.close_exit() catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return timeout_result(),
+        _ => fail RunnerError.Failed
+    }
+    let status = match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => fail RunnerError.Failed
+    }
+    Result { status, stdout: captured(out,strict)?, stderr: captured(err,strict)? }
+}

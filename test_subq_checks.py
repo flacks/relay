@@ -51,7 +51,7 @@ pub fn apply(kind: u32, input: [u8], mut output: [u8]) -> u64 {
         self.routing.symlink_to("package.blood")
         with (
             self.assertRaises(ValueError),
-            patch.object(checks.build, "invoke") as launch,
+            patch.object(checks.build, "_runner") as launch,
         ):
             checks.tests(self.root)
         launch.assert_not_called()

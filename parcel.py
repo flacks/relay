@@ -40,15 +40,3 @@ Shipping is free at 5000 and above. The checkout total includes
 the shipping fee exactly once. Keep the rule in shipping_cents.
 """,
 }
-CASES = (
-    ("Small order", 1),
-    ("Below threshold", 4999),
-    ("At threshold", 5000),
-    ("Above threshold", 5001),
-    ("Max u64", 2**64 - 1),
-)
-
-
-def expected(subtotal):
-    fee = 500 if subtotal < 5000 else 0
-    return f"{fee} {subtotal + fee}"

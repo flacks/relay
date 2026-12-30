@@ -1,0 +1,87 @@
+namespace runner
+
+enum RunnerError { Failed }
+
+@derive(std.Json)
+struct Result { status: i64, stdout: str, stderr: str }
+
+// One private call per build or synthetic case. Neither an action nor a
+// manifest is ever taken from model output or from a project bundle.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    action: str
+    capture: str
+    target: str = ""
+    source: str = ""
+    dest: str = ""
+    program: str = ""
+    args: Vec<str> = []
+    input: str = ""
+    timeout: u64 = 4000
+}
+
+fn directory(path: str) needs { std.sys.Fs } fails { RunnerError } {
+    if !path.starts_with("/") || path == "/" || path.contains("\u{0}") { fail RunnerError.Failed }
+    let real = std.sys.Fs.resolve(path) catch { _ => fail RunnerError.Failed }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail RunnerError.Failed }
+    if real != path || !(stat.kind is std.sys.FileKind.Dir) { fail RunnerError.Failed }
+}
+
+priv fn empty_dir(path: str) needs { std.sys.Fs } fails { RunnerError } {
+    directory(path)?
+    let entries = std.sys.Fs.list_lossless(path) catch { _ => fail RunnerError.Failed }
+    if !entries.entries.is_empty() || !entries.invalid.is_empty() { fail RunnerError.Failed }
+}
+
+priv fn dispatch(tools: Tools, req: Request) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    empty_dir(req.capture)?
+    let stat = std.sys.Fs.lstat(req.capture) catch { _ => fail RunnerError.Failed }
+    if (stat.mode & 63u16) != 0 { fail RunnerError.Failed }
+    if req.action == "inspect" {
+        // The boundary tests exercise these same namespace settings.
+        if req.target != "compiler" && req.target != "runtime" { fail RunnerError.Failed }
+        let prefix = sandbox(tools,req.target == "compiler")
+        return "{\"prefix\":${std.json.encode(prefix)}}"
+    }
+    if req.action == "case" {
+        return std.json.encode(run_case(tools,req.program,req.args,req.input,true,req.timeout,req.capture)?)
+    }
+    directory(req.source)?
+    empty_dir(req.dest)?
+    if req.source == req.dest || req.capture == req.dest || req.capture.starts_with("${req.dest}/") ||
+        req.dest.starts_with("${req.capture}/") { fail RunnerError.Failed }
+    match req.action {
+        "fixtures" => fixtures(tools,req.target,req.source,req.dest,req.capture)?,
+        "build" => std.json.encode(compile(tools,req.target,req.source,req.dest,req.capture)?),
+        "policy" => std.json.encode(compile_policy(tools,req.source,req.dest,req.capture)?),
+        _ => fail RunnerError.Failed
+    }
+}
+
+priv fn request() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { RunnerError } {
+    let args = std.os.args()
+    if args.len() != 1 || !args[0].starts_with("/") { fail RunnerError.Failed }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(args[0],1048576) catch { _ => fail RunnerError.Failed }
+    let tools = std.json.decode_bytes<Tools>(data.view_of()) catch { _ => fail RunnerError.Failed }
+    validate_tools(tools)?
+    let frame = std.bytes.Bytes.new()
+    while frame.len() < 65536 {
+        let n = std.sys.Stdio.read_in_max(mut frame,65536-frame.len()) catch { _ => fail RunnerError.Failed }
+        if n == 0 { fail RunnerError.Failed }
+        if frame.view_of()[frame.len()-1] == 10 {
+            let req = std.json.decode_bytes<Request>(frame.view_of()) catch { _ => fail RunnerError.Failed }
+            return dispatch(tools,req)?
+        }
+    }
+    fail RunnerError.Failed
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let result = request() catch { _ => return 1 }
+        std.sys.Stdio.write_out("{\"op\":\"done\",\"result\":$result}\n") catch { _ => return 1 }
+        0
+    }
+}

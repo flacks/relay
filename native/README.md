@@ -153,8 +153,8 @@ in one transaction.
 For review, a private pipe carries the base commit, allowed paths,
 fixed inputs and proposed file contents. The helper checks the base
 tree and opens its own detached checkout. It checks Cadence durations
-and selected-file projects directly. The host still coordinates Markdown
-checks and sandboxed builds. Each check runs on the baseline and again
+and selected-file projects directly. The host selects the Markdown
+checks and build suites. Each check runs on the baseline and again
 after staging the edits. An unchanged code snapshot reuses the baseline
 results. An edit with no changes cannot pass.
 
@@ -165,6 +165,22 @@ parent and tree. Download regenerates the diff from Git and compares the
 full patch and every file with the review. These operations never advance
 the project's main branch or push to a remote.
 
+## Isolated builds
+
+The host checks fixed fixture contents and supplies temporary directories.
+A private pipe asks `relay-runner` to build a registered target or run a
+synthetic case. The runner validates the Nix tool manifest on each call.
+It mounts only the target's listed inputs and compiler closure for a build.
+Each program runs in a fresh namespace with its executable and libc.
+Neither stage has network access. The runner captures both streams outside
+the writable build directory and enforces a wall deadline for each process.
+
+Blood runs the Folio and Parcel cases and skips them after a failed build.
+Python still prepares the synthetic Relay and SubQ requests and checks
+their responses. The runner rejects malformed UTF-8 and responses over
+4 KiB. Registered project reports omit compiler diagnostics and raw output
+so a retry cannot expose extra source files to a model.
+
 ## Build and verify
 
 Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
@@ -172,7 +188,9 @@ source tree. Tests use disposable databases.
 
 ```sh
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git
+(cd native/runner && blood check && blood test && blood build --release -o ../../build/relay-runner)
 python3 native/check.py build/relay-peek
+python3 -m unittest test_runner test_isolated_build test_source_build test_subq_checks
 python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan test_repository test_checkout test_git_review test_project_bundle
 ```
 

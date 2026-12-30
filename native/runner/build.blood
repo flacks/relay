@@ -1,0 +1,148 @@
+namespace runner
+
+// Only these inputs can enter the compiler namespace. In particular an
+// extra .blood file in a checkout never changes a test or the driver.
+priv fn inputs(target: str) -> Vec<str> fails { RunnerError } {
+    match target {
+        "folio" => ["pages.blood","package.blood","main.blood"],
+        "parcel" => ["src/shipping.blood","src/checkout.blood","package.blood","main.blood"],
+        "relay" => [
+            "archive.blood","context.blood","contracts.blood","docs.blood",
+            "domain.blood","engine.blood","guides.blood","investigation.blood",
+            "library.blood","main.blood","navigation.blood","package.blood",
+            "source.blood","tests.blood","tools.blood"
+        ],
+        "policy.apply" | "policy.main" => ["package.blood","routing.blood"],
+        _ => fail RunnerError.Failed
+    }
+}
+
+priv fn regular(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    stat.kind is std.sys.FileKind.File && stat.len > 0 && stat.nlink == 1
+}
+
+priv fn mount_source(mut cmd: Vec<str>, base: str, name: str) needs { std.sys.Fs } fails { RunnerError } {
+    let path = "$base/$name"
+    let real = std.sys.Fs.resolve(path) catch { _ => fail RunnerError.Failed }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail RunnerError.Failed }
+    if path != real || !(stat.kind is std.sys.FileKind.File) { fail RunnerError.Failed }
+    cmd.push("--ro-bind")
+    cmd.push(path.clone())
+    cmd.push("/src/$name")
+}
+
+priv fn compile_target(tools: Tools, target: str, src: str, dest: str, capture: str)
+    -> Result needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    let names = inputs(target)?
+    let cmd = sandbox(tools,true)
+    for name in names { mount_source(mut cmd,src,name)? }
+    if target == "policy.main" {
+        let parent = std.path.parent(dest) catch { _ => fail RunnerError.Failed }
+        mount_source(mut cmd,parent,"main.blood")?
+    }
+    for arg in ["--bind",dest.clone(),"/out","--remount-ro","/","--",tools.blood.clone(),"build"] {
+        cmd.push(arg.clone())
+    }
+    let output = "folio"
+    if target == "policy.apply" {
+        cmd.push("policy.apply")
+        cmd.push("--emit")
+        cmd.push("staticlib")
+        output = "libpolicy.a"
+    } else if target == "policy.main" {
+        cmd.push("policy.main")
+        output = "check"
+    }
+    cmd.push("--release")
+    cmd.push("-o")
+    cmd.push("/out/$output")
+    let result = invoke(cmd,35000,"",false,capture)?
+    if result.status == 0 && !regular("$dest/$output") { result.status = 1 }
+    // Compiler diagnostics from registered repositories can include
+    // read-only sources. Only fixture builds return diagnostic text.
+    if target != "folio" && target != "parcel" {
+        result.stdout = ""
+        result.stderr = ""
+    }
+    result
+}
+
+fn compile(tools: Tools, target: str, src: str, dest: str, capture: str)
+    -> Result needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    if target != "folio" && target != "parcel" && target != "relay" { fail RunnerError.Failed }
+    compile_target(tools,target,src,dest,capture)?
+}
+
+// Compile the same exported policy for the static library and the CLI.
+// Never mount the first build's output into the second compiler.
+fn compile_policy(tools: Tools, src: str, dest: str, capture: str)
+    -> Result needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    let lib = "$dest/library"
+    let cli = "$dest/client"
+    std.sys.Fs.create_dir_mode(lib,448u32) catch { _ => fail RunnerError.Failed }
+    let first = compile_target(tools,"policy.apply",src,lib,capture)?
+    if first.status != 0 { return first }
+    std.sys.Fs.create_dir_mode(cli,448u32) catch { _ => fail RunnerError.Failed }
+    std.sys.write_text("$dest/main.blood",policy_driver()) catch { _ => fail RunnerError.Failed }
+    compile_target(tools,"policy.main",src,cli,capture)?
+}
+
+priv fn valid_case(program: str, args: Vec<str>) -> bool {
+    if args.is_empty() || args.len() > 2 { return false }
+    if program.ends_with("/check") {
+        let routes: Vec<str> = ["responses","chat","decisions","catalog"]
+        return args.len() == 1 && routes.contains(args[0])
+    }
+    if !program.ends_with("/folio") { return false }
+    if args[0] == "engine" { return args.len() == 1 || args[1] == "docs" }
+    if args.len() != 1 || args[0].is_empty() || args[0].len() > 20 { return false }
+    for c in args[0].chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+fn run_case(tools: Tools, program: str, args: Vec<str>, payload: str, strict: bool, timeout_ms: u64, capture: str)
+    -> Result needs { std.sys.Process, std.sys.Fs } fails { RunnerError } {
+    if !valid_case(program,args) || timeout_ms == 0 || timeout_ms > 4000 || payload.len() > 4096 {
+        fail RunnerError.Failed
+    }
+    let parent = std.path.parent(program) catch { _ => fail RunnerError.Failed }
+    directory(parent)?
+    if !regular(program) { fail RunnerError.Failed }
+    let cmd = sandbox(tools,false)
+    for arg in ["--ro-bind",program.clone(),"/folio","--remount-ro","/","--","/folio"] { cmd.push(arg.clone()) }
+    for arg in args { cmd.push(arg.clone()) }
+    invoke(cmd,timeout_ms,payload,strict,capture)?
+}
+
+test "program arguments are registered independently of the submitted files" {
+    assert valid_case("/dir/folio",["engine","docs"])
+    assert valid_case("/dir/folio",["18446744073709551615"])
+    assert valid_case("/dir/check",["chat"])
+    assert !valid_case("/dir/folio",["--version"])
+    assert !valid_case("/dir/check",["engine"])
+    assert !valid_case("/dir/folio",["engine","docs","extra"])
+    assert !valid_case("/dir/other",["42"])
+    assert (try inputs("unregistered")).is_err()
+}
+
+priv fn policy_driver() -> str {
+    r#"namespace policy
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let kind = match std.os.args()[0] {
+        "chat" => 1u32,
+        "responses" => 2u32,
+        "decisions" => 3u32,
+        "catalog" => 4u32,
+        _ => return
+    }
+    let input = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+    let output: [u8; 4096] = [0; 4096]
+    let count = apply(kind, input, mut output)
+    if count > 0 && count <= output.len() {
+        std.sys.Stdio.write_out(output[0..count])?
+    }
+}
+"#
+}

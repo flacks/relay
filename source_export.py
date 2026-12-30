@@ -118,6 +118,13 @@ PROVIDER_FILES = [
     "web/providers.js",
 ]
 NATIVE_FILES = [
+    "native/runner/build.blood",
+    "native/runner/fixtures.blood",
+    "native/runner/isolation.blood",
+    "native/runner/main.blood",
+    "native/runner/package.blood",
+    "native/runner/process.blood",
+    "test_runner.py",
     "native/README.md",
     "native/build.sh",
     "native/check.py",
@@ -284,6 +291,30 @@ ROUTES = {
             "native/git/checks.blood",
             "fn project_checks(",
             "The helper reads the approved files in the detached checkout and reports syntax errors or merge conflicts.",
+        ),
+        (
+            "Isolation",
+            "native/runner/isolation.blood",
+            "fn sandbox(",
+            "The compiler gets its toolchain. Test programs get only the runtime libraries.",
+        ),
+        (
+            "Compile",
+            "native/runner/build.blood",
+            "fn compile_target(",
+            "The runner mounts the registered inputs and builds into a fresh output directory.",
+        ),
+        (
+            "Run case",
+            "native/runner/build.blood",
+            "fn run_case(",
+            "A fresh sandbox runs the compiled program with a single test input.",
+        ),
+        (
+            "Limits",
+            "native/runner/process.blood",
+            "fn invoke(",
+            "The runner enforces the deadline and checks output before the host sees a reply.",
         ),
     ],
     "Learning": [

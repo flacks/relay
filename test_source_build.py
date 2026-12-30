@@ -89,21 +89,10 @@ class ApprovedScope(unittest.TestCase):
 
 class SourceBuild(unittest.TestCase):
     def test_input_bounded_before_launch(self):
-        with patch.object(build.subprocess, "run") as launch:
+        with patch.object(build, "_runner") as launch:
             with self.assertRaises(ValueError):
-                build.invoke([], 1, payload=b"x" * 4097)
+                build.execute(None, Path("folio"), "engine", payload=b"x" * 4097)
             launch.assert_not_called()
-
-    def test_output_rejects_truncation_and_invalid_bytes(self):
-        def write_output(cmd, *, stdout, **kwargs):
-            stdout.write(cmd[0])
-            return build.subprocess.CompletedProcess(cmd, 0)
-
-        with patch.object(build.subprocess, "run", side_effect=write_output):
-            for data in [b"[]".ljust(4096) + b"extra", b'["\xff"]']:
-                _, out, _ = build.invoke([data], 1, payload=b"{}")
-                with self.assertRaises(ValueError):
-                    json.loads(out)
 
     def test_compile_failure_skips_cases_and_hides_output(self):
         with (

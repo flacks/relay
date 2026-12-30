@@ -8,24 +8,6 @@ from pathlib import Path
 import isolated_build as build
 
 POLICY_FILES = ("package.blood", "routing.blood")
-HARNESS = """namespace policy
-
-pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
-    let kind = match std.os.args()[0] {
-        "chat" => 1u32,
-        "responses" => 2u32,
-        "decisions" => 3u32,
-        "catalog" => 4u32,
-        _ => return
-    }
-    let input = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
-    let output: [u8; 4096] = [0; 4096]
-    let count = apply(kind, input, mut output)
-    if count > 0 && count <= output.len() {
-        std.sys.Stdio.write_out(output[0..count])?
-    }
-}
-"""
 SAVANT = "subq-savant-1.5"
 LEGACY = "subq-savant-1.4"
 SNAP = "subq-snap-1.3"
@@ -122,47 +104,10 @@ def valid(raw, expected):
 
 
 def compile_policy(config, src, tmp) -> Path | None:
-    # Build the actual static target first. The CLI calls the same @export
-    # with a bounded buffer and lives in its own compiler namespace.
-    harness = tmp / "main.blood"
-    harness.write_text(HARNESS)
-    for name, args in (
-        ("libpolicy.a", ["policy.apply", "--emit", "staticlib"]),
-        ("check", ["policy.main"]),
-    ):
-        out = tmp / (name + "-out")
-        out.mkdir()
-        cmd = build.namespace(config, compile_stage=True)
-        for path in POLICY_FILES:
-            cmd.extend(["--ro-bind", src / path, "/src/" + path])
-        if name == "check":
-            cmd.extend(["--ro-bind", harness, "/src/main.blood"])
-        cmd.extend(
-            [
-                "--bind",
-                out,
-                "/out",
-                "--remount-ro",
-                "/",
-                "--",
-                config["blood"],
-                "build",
-                *args,
-                "--release",
-                "-o",
-                "/out/" + name,
-            ]
-        )
-        status, _, _ = build.invoke(cmd, 35)
-        artifact = out / name
-        if (
-            status
-            or artifact.is_symlink()
-            or not artifact.is_file()
-            or not artifact.stat().st_size
-        ):
-            return None
-    return artifact
+    result = build._runner(
+        config, "policy", source=str(src.absolute()), dest=str(tmp.absolute())
+    )
+    return tmp / "client" / "check" if result["status"] == 0 else None
 
 
 def tests(worktree: Path) -> list[dict]:

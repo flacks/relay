@@ -1,0 +1,128 @@
+namespace runner
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Tools {
+    prlimit: str
+    bwrap: str
+    compile: Vec<str>
+    runtime: Vec<str>
+    utils: str
+    shell: str
+    blood: str
+}
+
+// Bind whole store outputs only. In particular, neither the store itself
+// nor a path through a package's symlink or parent is a closure entry.
+priv fn store_name(root: str) -> str fails { RunnerError } {
+    let prefix = "/nix/store/"
+    if !root.starts_with(prefix) || root.contains("\u{0}") { fail RunnerError.Failed }
+    let leaf = root[prefix.len()..root.len()]
+    let parts = leaf.split_once("-") catch { _ => fail RunnerError.Failed }
+    if parts.before.len() != 32 || parts.after.is_empty() || leaf.contains("/") { fail RunnerError.Failed }
+    for c in parts.before.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) { fail RunnerError.Failed }
+    }
+    parts.after
+}
+
+priv fn tool_root(path: str, suffix: str) -> str needs { std.sys.Fs } fails { RunnerError } {
+    if !path.ends_with(suffix) { fail RunnerError.Failed }
+    let root = path[0..path.len()-suffix.len()].clone()
+    let _ = store_name(root)?
+    let target = std.sys.Fs.resolve(path) catch { _ => fail RunnerError.Failed }
+    if !target.starts_with("/nix/store/") { fail RunnerError.Failed }
+    let stat = std.sys.Fs.lstat(target) catch { _ => fail RunnerError.Failed }
+    if suffix == "/bin" {
+        if !(stat.kind is std.sys.FileKind.Dir) { fail RunnerError.Failed }
+    } else if !(stat.kind is std.sys.FileKind.File) || (stat.mode & 73u16) == 0 {
+        fail RunnerError.Failed
+    }
+    root
+}
+
+fn validate_tools(tools: Tools) needs { std.sys.Fs } fails { RunnerError } {
+    if tools.compile.is_empty() || tools.runtime.len() != 1 { fail RunnerError.Failed }
+    let store = std.sys.Fs.resolve("/nix/store") catch { _ => fail RunnerError.Failed }
+    if store != "/nix/store" { fail RunnerError.Failed }
+    let roots = Set.new<str>()
+    for path in tools.compile {
+        let _ = store_name(path)?
+        if !roots.insert(path.clone()) { fail RunnerError.Failed }
+        // A direct child of the canonical store needs only one lstat.
+        let stat = std.sys.Fs.lstat(path) catch { _ => fail RunnerError.Failed }
+        if !(stat.kind is std.sys.FileKind.Dir) &&
+            (path == tools.runtime[0] || !(stat.kind is std.sys.FileKind.File)) {
+            fail RunnerError.Failed
+        }
+    }
+    let _ = tool_root(tools.prlimit,"/bin/prlimit")?
+    let _ = tool_root(tools.bwrap,"/bin/bwrap")?
+    if !roots.contains(tool_root(tools.blood,"/bin/blood")?) ||
+        !roots.contains(tool_root(tools.shell,"/bin/bash")?) ||
+        !roots.contains(tool_root(tools.utils,"/bin")?) { fail RunnerError.Failed }
+
+    // Both manifest generators select just the glibc runtime output.
+    let runtime = tools.runtime[0]
+    let libc = store_name(runtime)?
+    if !roots.contains(runtime) || !libc.starts_with("glibc-") || libc.len() == 6 { fail RunnerError.Failed }
+    for c in libc[6..libc.len()].chars() {
+        if !(c >= 48 && c <= 57) && c != 46 && c != 45 { fail RunnerError.Failed }
+    }
+}
+
+// The caller adds the fixed input and output mounts, remounts / read-only
+// and appends the program. Generated programs never get the build mounts.
+fn sandbox(tools: Tools, compiler: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        tools.prlimit.clone(), "--core=0", "--nofile=256", "--nproc=2048",
+        if compiler { "--cpu=25" } else { "--cpu=2" },
+        if compiler { "--as=4294967296" } else { "--as=134217728" },
+        if compiler { "--fsize=201326592" } else { "--fsize=8192" },
+        "--", tools.bwrap.clone(), "--die-with-parent", "--new-session",
+        "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-ipc",
+        "--unshare-net", "--unshare-uts", "--cap-drop", "ALL", "--clearenv",
+        "--setenv", "LANG", "C", "--hostname", "relay-build",
+    ]
+    let mounts = if compiler { tools.compile.view_of() } else { tools.runtime.view_of() }
+    for path in mounts {
+        args.push("--ro-bind")
+        args.push(path.clone())
+        args.push(path.clone())
+    }
+    if compiler {
+        for arg in [
+            "--setenv", "PATH", tools.utils.clone(), "--setenv", "HOME", "/tmp",
+            "--dir", "/bin", "--symlink", tools.shell.clone(), "/bin/sh",
+            "--proc", "/proc", "--dev", "/dev", "--size", "234881024",
+            "--tmpfs", "/tmp", "--dir", "/src", "--chdir", "/src",
+        ] { args.push(arg.clone()) }
+    }
+    args
+}
+
+test "mounts require individual Nix store outputs" {
+    let root = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-glibc-2.44"
+    assert store_name(root)? == "glibc-2.44"
+    for path in ["/","/nix/store","/nix/store/","/nix/store/.links","/nix/store-other/hash-name",
+        "$root/bin","$root/../other","$root\u{0}"] {
+        assert (try store_name(path)).is_err()
+    }
+}
+
+test "the runtime keeps namespace protections but only mounts libc" {
+    let tools = Tools { prlimit: "limit", bwrap: "wrap", compile: ["libc","compiler"],
+        runtime: ["libc"], utils: "utils", shell: "shell", blood: "blood" }
+    let build = sandbox(tools,true)
+    let run = sandbox(tools,false)
+    for flag in ["--die-with-parent","--new-session","--unshare-user","--disable-userns",
+        "--unshare-pid","--unshare-ipc","--unshare-net","--unshare-uts","--cap-drop",
+        "ALL","--clearenv","--ro-bind","libc"] {
+        assert build.contains(flag) && run.contains(flag)
+    }
+    for path in ["compiler","shell","utils","/proc","/dev","/tmp","/src"] {
+        assert build.contains(path) && !run.contains(path)
+    }
+    assert build.contains("--cpu=25") && run.contains("--cpu=2")
+    assert build.contains("--fsize=201326592") && run.contains("--fsize=8192")
+}

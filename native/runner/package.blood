@@ -1,0 +1,6 @@
+Package {
+    name: "runner"
+    src: "."
+    entry: "runner.main"
+    ffi: Ffi {}
+}

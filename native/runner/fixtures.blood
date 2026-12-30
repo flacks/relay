@@ -1,0 +1,129 @@
+namespace runner
+
+// Keep quantities as decimal strings all the way to the browser, including
+// values beyond JavaScript's exact integer range.
+@derive(std.Json)
+priv struct Measurement { label: str, path: str, actual: str = "", expected: str }
+
+@derive(std.Json)
+priv struct FixtureSample { input: str, label: str, values: Vec<Measurement> }
+
+@derive(std.Json)
+priv struct FixtureCheck {
+    name: str
+    pass: bool
+    detail: str
+    @std.Json(omit_empty) skipped: Option<bool> = .None
+    @std.Json(omit_empty) sample: Option<FixtureSample> = .None
+}
+
+priv fn fixture_cases(target: str) -> Vec<(str,u64)> fails { RunnerError } {
+    match target {
+        "folio" => [("Empty",0),("One item",1),("Full page",20),("Partial page",21),("Max u64",std.u64.MAX)],
+        "parcel" => [("Small order",1),("Below threshold",4999),("At threshold",5000),("Above threshold",5001),("Max u64",std.u64.MAX)],
+        _ => fail RunnerError.Failed
+    }
+}
+
+priv fn expected_sample(parcel: bool, count: u64) -> FixtureSample {
+    if parcel {
+        let fee: u64 = if count < 5000 { 500 } else { 0 }
+        let total = count + fee
+        return FixtureSample { input: "$count", label: "Subtotal · cents", values: [
+            Measurement { label: "Shipping", path: "src/shipping.blood", expected: "$fee" },
+            Measurement { label: "Total", path: "src/checkout.blood", expected: "$total" },
+        ] }
+    }
+    let pages: u64 = if count == 0 { 0 } else { 1 + (count - 1) / 20 }
+    FixtureSample { input: "$count", label: "Items", values: [
+        Measurement { label: "Pages", path: "pages.blood", expected: "$pages" },
+    ] }
+}
+
+// One line, one space between fields, and no signs, extra whitespace or
+// diagnostic text. A wrong but numeric answer still makes a useful comparison.
+priv fn measured(mut sample: FixtureSample, text: str) -> bool {
+    if !text.ends_with("\n") || text.len() > 42 { return false }
+    let parts = text[0..text.len()-1].clone().split(" ")
+    if parts.len() != sample.values.len() { return false }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.len() > 20 { return false }
+        for j in 0..part.len() {
+            if part.byte(j) < 48 || part.byte(j) > 57 { return false }
+        }
+        sample.values[i].actual = part.clone()
+    }
+    true
+}
+
+priv fn fixture_result(name: str, parcel: bool, count: u64, result: Result) -> FixtureCheck {
+    let sample = expected_sample(parcel,count)
+    let expected = sample.values[0].expected.clone()
+    if parcel { expected.push(" "); expected.push(sample.values[1].expected) }
+    let row = FixtureCheck { name: name.clone(), pass: false, detail: "" }
+    let actual = "Invalid output"
+    if result.status == -1 && result.stderr == "Time limit reached." { actual = "Time limit reached." }
+    else if result.status != 0 || !result.stderr.is_empty() { actual = "Program failed" }
+    else if measured(mut sample,result.stdout) {
+        actual = result.stdout.trim().clone()
+        row.pass = actual == expected
+        row.sample = .Some(sample)
+    }
+    row.detail = "Input $count, expected $expected, got '$actual'"
+    row
+}
+
+priv fn build_detail(result: Result) -> str {
+    if result.status == 0 { return "Release build succeeded" }
+    let detail = if result.stderr.is_empty() { result.stdout.trim() } else { result.stderr.trim() }
+    if detail.is_empty() { return "Compiler exited ${result.status}" }
+    let end: u64 = 0
+    for _ in 0..1400 {
+        if end == detail.len() { break }
+        end += std.text.decode_char(detail,end).len
+    }
+    detail[0..end].clone()
+}
+
+fn fixtures(tools: Tools, target: str, src: str, dest: str, capture: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { RunnerError } {
+    let cases = fixture_cases(target)?
+    let build = compile(tools,target,src,dest,capture)?
+    let checks = Vec.new<FixtureCheck>()
+    checks.push(FixtureCheck { name: "Blood build", pass: build.status == 0, detail: build_detail(build) })
+    for (name,count) in cases {
+        if build.status != 0 {
+            checks.push(FixtureCheck { name: name.clone(), pass: false, skipped: .Some(true),
+                detail: "Skipped after build failure" })
+            continue
+        }
+        let result = run_case(tools,"$dest/folio",["$count"],"",false,4000,capture)?
+        checks.push(fixture_result(name,target == "parcel",count,result))
+    }
+    let rows = std.json.encode(checks)
+    "{\"checks\":$rows}"
+}
+
+test "fixture expectations include exact ceilings and the free shipping threshold" {
+    assert expected_sample(false,0).values[0].expected == "0"
+    assert expected_sample(false,std.u64.MAX).values[0].expected == "922337203685477581"
+    assert expected_sample(true,4999).values[1].expected == "5499"
+    assert expected_sample(true,5000).values[1].expected == "5000"
+    assert expected_sample(true,std.u64.MAX).values[1].expected == "18446744073709551615"
+}
+
+test "only clean numeric fixture output becomes a sample" {
+    let result = Result { status: 0, stdout: "500 5000\n", stderr: "" }
+    let wrong = fixture_result("At threshold",true,5000,result)
+    assert !wrong.pass && wrong.sample.is_some()
+    let ok = fixture_result("At threshold",true,5000,Result { stdout: "0 5000\n", ..result.clone() })
+    assert ok.pass && ok.sample.is_some()
+    let noisy = fixture_result("One item",false,1,Result { status: 0,stdout: "1\n",stderr: "private" })
+    assert !noisy.pass && !noisy.sample.is_some() && !noisy.detail.contains("private")
+    for text in ["0 5000","0 5000\n\n","0  5000\n","0 5000 \n","-1 5000\n","0 123456789012345678901\n","private\n"] {
+        let row = fixture_result("At threshold",true,5000,Result { stdout: text.clone(), ..result.clone() })
+        assert !row.pass && !row.sample.is_some()
+        assert !std.json.encode(row).contains("sample") && !row.detail.contains("private")
+    }
+}

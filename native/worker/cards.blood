@@ -1,0 +1,211 @@
+namespace relay
+
+// The host verifies Git objects and scope policy outside the write lock.
+// Bind that check to the exact row and receipt we will use under the lock.
+@derive(std.Json)
+struct CheckedSource {
+    data: str = ""
+    run: i64 = 0
+    report: str = ""
+}
+
+fn source_matches(mut db: bsqlite.Database, id: i64, data: str, committed: bool, proof: CheckedSource)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if proof.data != data { return false }
+    if committed && (proof.run <= 0 || proof.report.is_empty()) { return false }
+    // Findings also have receipts, even though there is no commit to verify.
+    let matchRows = db.query_params(r#"SELECT 1 WHERE
+        ?=coalesce((SELECT max(seq) FROM events WHERE task=? AND kind='started'),0)
+        AND ?=coalesce((SELECT result FROM git_reviews WHERE run=?),'')"#,
+        [.Int(proof.run), .Int(id), bsqlite.OwnedVal.text(proof.report), .Int(proof.run)])?
+    matchRows.len() == 1
+}
+
+// files and references are ordered JSON from the trusted project loader.
+// Keep them opaque here so path order and the checked bytes survive a fork.
+@derive(std.Json)
+priv struct Card {
+    project: str
+    title: str
+    files: str
+    worker: str = ""
+    model: str = ""
+    effort: str = ""
+    speed: str = "standard"
+    base: str = ""
+    sourceRev: str = ""
+    scope: str = ""
+    repository: str = ""
+    references: str = ""
+    withPlan: bool = false
+    planRev: i64 = 0
+    key: str = ""
+    investigation: str = ""
+    parent: i64 = 0
+    tracked: bool = false
+    inheritSession: bool = false
+    proof: CheckedSource = CheckedSource {}
+}
+
+priv fn parent_card(mut db: bsqlite.Database, card: Card) -> BoardResult
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = card.parent
+    let rows = db.query_params("SELECT data,files FROM tasks WHERE id=?", [.Int(id)])?
+    if rows.len() != 1 { return BoardResult { error: "Unknown task" } }
+    let row = rows.rows[0].vals
+    let .Some(data) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let job = stored_task(data)?
+    if job.id != id.to_u64() || row[1].as_str() != .Some(card.files.clone()) ||
+        !source_matches(mut db,id,data,!job.commit.is_empty(),card.proof)? {
+        return BoardResult { error: "Task changed. Refresh and try again." }
+    }
+    if !job.pendingScope.is_empty() {
+        return BoardResult { error: "Decide the pending scope request before forking." }
+    }
+    if job.stage == "Working" || job.project != card.project {
+        return BoardResult { error: "Stop the parent first." }
+    }
+    let child = Task { project: job.project.clone(), title: card.title.clone(), parent: job.id,
+        worker: job.worker.clone(), model: job.model.clone(), effort: job.effort.clone(), speed: job.speed.clone(),
+        sourceRev: job.sourceRev.clone(), scope: card.scope.clone(), registration: job.registration.clone(),
+        repository: job.repository.clone(), base: if job.commit.is_empty() { job.base.clone() } else { job.commit.clone() } }
+    if !card.tracked { child.brief = job.brief.clone() }
+    BoardResult { task: child }
+}
+
+priv fn fork_history(mut db: bsqlite.Database, task: Task, inherit: bool) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = task.id.to_i64()
+    let parent = task.parent.to_i64()
+    if task.project == "Relay" {
+        let _ = db.exec_params("INSERT INTO investigations(task,data) SELECT ?,data FROM investigations WHERE task=?",
+            [.Int(id), .Int(parent)])?
+    }
+    let _ = db.exec_params(r#"INSERT INTO events(task,kind,text,at)
+        SELECT ?,kind,text,at FROM events WHERE task=? ORDER BY seq"#, [.Int(id), .Int(parent)])?
+    // Save the cutoff, never start a new provider session while forking.
+    if inherit {
+        let copied = db.exec_params(r#"INSERT INTO codex_sessions(task,model,thread,turn,turns,mode)
+            SELECT ?,model,thread,turn,turns,'fork' FROM codex_sessions
+            WHERE task=? AND mode='saved' AND model=?"#, [.Int(id), .Int(parent), bsqlite.OwnedVal.text(task.model)])?
+        if task.worker != "openai" || copied != 1 {
+            return "Choose a task with a confirmed Codex turn and its original model."
+        }
+    }
+    ""
+}
+
+priv fn insert_card(mut db: bsqlite.Database, card: Card) -> BoardResult
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if card.project.is_empty() || card.title.trim().is_empty() || first_chars(card.title,240) != card.title {
+        return BoardResult { error: "Choose a project and a short task title." }
+    }
+    let job = Task { project: card.project.clone(), title: card.title.clone(),
+        worker: card.worker.clone(), model: card.model.clone(), effort: card.effort.clone(),
+        speed: card.speed.clone(), base: card.base.clone(), sourceRev: card.sourceRev.clone(),
+        scope: card.scope.clone(), repository: card.repository.clone() }
+    if card.parent > 0 {
+        let result = parent_card(mut db,card)?
+        if !result.error.is_empty() { return result }
+        job = result.task.clone()
+    } else if card.parent < 0 || card.worker.is_empty() || card.inheritSession {
+        return BoardResult { error: "Invalid request" }
+    }
+    if !card.key.is_empty() {
+        let previous = db.query_params(r#"SELECT t.data,i.data FROM investigations i
+            JOIN tasks t ON t.id=i.task WHERE i.request_key=?"#, [bsqlite.OwnedVal.text(card.key)])?
+        if previous.len() == 1 {
+            let row = previous.rows[0].vals
+            let .Some(data) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
+            let saved = stored_task(data)?
+            if saved.title != card.title || row[1].as_str() != .Some(card.investigation.clone()) {
+                return BoardResult { error: "This answer already has a task. Check the board." }
+            }
+            return BoardResult { task: saved }
+        }
+    }
+    if !job.repository.is_empty() {
+        if card.parent == 0 {
+            let _ = db.exec_params("INSERT OR IGNORE INTO repository_snapshots(version,files) VALUES(?,?)",
+                [bsqlite.OwnedVal.text(job.repository), bsqlite.OwnedVal.text(card.references)])?
+        }
+        let found = db.query_params("SELECT 1 FROM repository_snapshots WHERE version=? AND files=?",
+            [bsqlite.OwnedVal.text(job.repository), bsqlite.OwnedVal.text(card.references)])?
+        if card.references.is_empty() || found.len() != 1 {
+            return BoardResult { error: "The saved repository snapshot is unavailable." }
+        }
+    }
+    let n = db.exec_params("INSERT INTO tasks(files) VALUES(?)", [bsqlite.OwnedVal.text(card.files)])?
+    if n != 1 { fail bsqlite.Error.Mismatch }
+    let id = db.last_insert_rowid()
+    job.id = id.to_u64()
+    let saved = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(job)), .Int(id)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    if !card.key.is_empty() {
+        let _ = db.exec_params("INSERT INTO investigations(task,request_key,data) VALUES(?,?,?)",
+            [.Int(id), bsqlite.OwnedVal.text(card.key), bsqlite.OwnedVal.text(card.investigation)])?
+    }
+    if card.parent > 0 {
+        let error = fork_history(mut db,job,card.inheritSession)?
+        if !error.is_empty() { return BoardResult { error } }
+    }
+    append_observation(mut db,id,if card.parent > 0 { "fork" } else { "created" },card.title)?
+    if card.withPlan {
+        let error = attach_plan(mut db,id,job.project,card.planRev)?
+        if !error.is_empty() { return BoardResult { error } }
+    }
+    BoardResult { task: job }
+}
+
+priv fn import_messages(mut db: bsqlite.Database, id: i64, messages: Vec<Event>)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for message in messages {
+        let part = ""
+        let count: u64 = 0
+        for c in message.text.chars() {
+            part.push(std.text.from_scalar(c))
+            count += 1
+            if count == 4000 {
+                append_observation(mut db,id,message.kind,part)?
+                count = 0
+                part = ""
+            }
+        }
+        if count > 0 { append_observation(mut db,id,message.kind,part)? }
+    }
+    append_observation(mut db,id,"import","${messages.len()} visible messages. No native session state or tools.")?
+}
+
+fn create_cards(path: str, action: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let cards = Vec.new<Card>()
+    let messages = Vec.new<Event>()
+    if action == "seed" {
+        cards = std.json.decode<Vec<Card>>(raw) catch { _ => return action_error("Invalid request") }
+    } else if action == "import" {
+        let input = raw.split_once("\n") catch { _ => return action_error("Invalid request") }
+        let card = std.json.decode<Card>(input.before) catch { _ => return action_error("Invalid request") }
+        messages = archive(input.after)
+        if messages.is_empty() { return action_error("No visible messages in export.") }
+        cards.push(card)
+    } else {
+        let card = std.json.decode<Card>(raw) catch { _ => return action_error("Invalid request") }
+        cards.push(card)
+    }
+    if cards.is_empty() { return action_error("Invalid request") }
+    let db = begin_write(path,0)?
+    defer bsqlite.Database.close(move db)
+    if action == "seed" {
+        let rows = db.query("SELECT 1 FROM tasks LIMIT 1")?
+        if rows.len() != 0 { return "{}" }
+    }
+    let result = BoardResult {}
+    for card in cards {
+        result = insert_card(mut db,card)?
+        if !result.error.is_empty() { return std.json.encode(result) }
+    }
+    if !messages.is_empty() { import_messages(mut db,result.task.id.to_i64(),messages)? }
+    let _ = db.exec("COMMIT")?
+    std.json.encode(result)
+}

@@ -62,12 +62,15 @@ class Actions(unittest.TestCase):
             )
 
     def test_private_entry_point_rejects_internal_actions_and_untrusted_state(self):
-        for op in ("start", "resume", "worker", "passed", "accept", "memory"):
+        for op in ("start", "resume", "worker", "passed", "memory"):
             with (
                 self.subTest(op=op),
                 self.assertRaisesRegex(ValueError, "Unknown action"),
             ):
                 self.native(op, text="Untrusted")
+        # Approval is now a native action but needs a host-verified snapshot.
+        with self.assertRaisesRegex(ValueError, "Task changed"):
+            self.native("accept", task={"id": 1, "stage": "Review"})
         with self.assertRaisesRegex(ValueError, "Action unavailable"):
             self.native("stop", task={"id": 1, "stage": "Working"}, effect="generate")
         with self.assertRaisesRegex(ValueError, "Unknown task"):

@@ -1,0 +1,171 @@
+namespace relay
+
+@derive(std.Json)
+priv struct Milestone { id: i64, title: str, total: i64, done: i64 }
+
+@derive(std.Json)
+priv struct ProjectPlan {
+    project: str
+    rev: i64 = 0
+    brief: str = ""
+    current: Option<Milestone> = .None
+    history: Vec<Milestone> = []
+}
+
+// Keep the project overview and its task counts on the same snapshot as
+// the change. The extended milestone summary stays with the review reader.
+priv fn load_plan(mut db: bsqlite.Database, project: str) -> ProjectPlan
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = ProjectPlan { project: project.clone() }
+    let data = db.query_params("SELECT rev,brief FROM project_plans WHERE project=?",
+        [bsqlite.OwnedVal.text(project)])?
+    for row in data.rows {
+        let .Some(rev) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(brief) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        plan.rev = rev
+        plan.brief = brief
+    }
+    let rows = db.query_params(r#"SELECT m.id,m.title,m.closed,count(t.id),
+        count(CASE WHEN json_extract(t.data,'$.stage')='Done' THEN 1 END)
+        FROM milestones m LEFT JOIN task_plans a ON a.milestone=m.id
+        LEFT JOIN tasks t ON t.id=a.task
+        WHERE m.project=? GROUP BY m.id ORDER BY m.id DESC"#, [bsqlite.OwnedVal.text(project)])?
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(title) = row.vals[1].as_str() else { fail bsqlite.Error.Mismatch }
+        let .Some(closed) = row.vals[2].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(total) = row.vals[3].as_i64() else { fail bsqlite.Error.Mismatch }
+        let .Some(done) = row.vals[4].as_i64() else { fail bsqlite.Error.Mismatch }
+        let item = Milestone { id, title, total, done }
+        if closed != 0 { plan.history.push(item) } else { plan.current = .Some(item) }
+    }
+    plan
+}
+
+// Board text uses Python's strip(), including ASCII information separators.
+priv fn plan_trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) && !(ch.c >= 28 && ch.c <= 31) {
+            if start == s.len() { start = i }
+            end = i + ch.len
+        }
+        i += ch.len
+    }
+    if end == 0 { return "" }
+    s[start..end].clone()
+}
+
+priv fn plan_text(value: std.json.Value, limit: u64) -> Option<str> {
+    let .Some(text) = value.as_str() else { return .None }
+    if text.len() > limit { return .None }
+    for ch in text.chars() { if ch == 0 { return .None } }
+    .Some(plan_trim(text))
+}
+
+priv fn plan_line(title: str) -> bool {
+    for c in title.chars() {
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233 {
+            return false
+        }
+    }
+    true
+}
+
+// The caller owns the task creation transaction. A rejected attachment
+// rolls back with the task, and a later rename cannot change this snapshot.
+fn attach_plan(mut db: bsqlite.Database, id: i64, project: str, rev: i64) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if id <= 0 { return "Invalid task ID." }
+    if plan_trim(project).is_empty() { return "Choose a project." }
+    let plan = load_plan(mut db, project)?
+    if rev != plan.rev { return "Project plan changed. Refresh and retry." }
+    let milestone = bsqlite.OwnedVal.Null
+    let title = ""
+    if plan.current is .Some(current) {
+        milestone = .Int(current.id)
+        title = current.title.clone()
+    } else if plan.brief.is_empty() { return "No plan to attach." }
+    let n = db.exec_params(r#"INSERT INTO task_plans(task,milestone,rev,brief,title)
+        SELECT id,?,?,?,? FROM tasks WHERE id=? AND json_extract(data,'$.project')=?
+        ON CONFLICT(task) DO NOTHING"#,
+        [milestone, .Int(rev), bsqlite.OwnedVal.text(plan.brief), bsqlite.OwnedVal.text(title),
+         .Int(id), bsqlite.OwnedVal.text(project)])?
+    if n != 1 { return "Choose an unattached task from this project." }
+    ""
+}
+
+priv fn plan_error(message: str) -> str {
+    "{\"error\":${std.json.encode(message)}}"
+}
+
+fn plan_action(path: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let data = std.json.decode<std.Map<str, std.json.Value>>(raw) catch { _ => return plan_error("Invalid plan.") }
+    let .Some(op) = data.get_view("op") else { return plan_error("Invalid plan.") }
+    let project = (data.get_cloned("project") ?? std.json.Value.Null).as_str() ?? ""
+    if plan_trim(project).is_empty() { return plan_error("Choose a project.") }
+    let db = begin_write(path, 0)?
+    defer bsqlite.Database.close(move db)
+    let plan = load_plan(mut db, project)?
+    let rev = (data.get_cloned("rev") ?? std.json.Value.Null).as_i64()
+    if rev != .Some(plan.rev) { return plan_error("Project plan changed. Refresh and retry.") }
+    if plan.rev == 9223372036854775807i64 { fail bsqlite.Error.Mismatch }
+    let brief = plan.brief.clone()
+    if op.as_str() == .Some("close-milestone") && data.len() == 3 {
+        let .Some(current) = plan.current else { return plan_error("No open milestone.") }
+        let n = db.exec_params("UPDATE milestones SET closed=1 WHERE id=?", [.Int(current.id)])?
+        if n != 1 { fail bsqlite.Error.Mismatch }
+    } else if op.as_str() == .Some("plan") && data.len() == 5 && data.contains("title") && data.contains("brief") {
+        let .Some(title) = plan_text(data.get_cloned("title") ?? std.json.Value.Null, 160) else {
+            return plan_error("Expected text of at most 160 UTF-8 bytes.")
+        }
+        let .Some(text) = plan_text(data.get_cloned("brief") ?? std.json.Value.Null, 480) else {
+            return plan_error("Expected text of at most 480 UTF-8 bytes.")
+        }
+        brief = text
+        if !plan_line(title) { return plan_error("Keep the milestone on one line.") }
+        if title.is_empty() && plan.current.is_some() {
+            return plan_error("Close the open milestone before clearing its title.")
+        }
+        if !title.is_empty() {
+            let n = db.exec_params(r#"INSERT INTO milestones(project,title) VALUES(?,?)
+                ON CONFLICT(project) WHERE closed=0 DO UPDATE SET title=excluded.title"#,
+                [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(title)])?
+            if n != 1 { fail bsqlite.Error.Mismatch }
+        }
+    } else { return plan_error("Invalid plan action.") }
+    let saved = db.exec_params(r#"INSERT INTO project_plans(project,rev,brief) VALUES(?,?,?)
+        ON CONFLICT(project) DO UPDATE SET rev=excluded.rev, brief=excluded.brief"#,
+        [bsqlite.OwnedVal.text(project), .Int(plan.rev + 1), bsqlite.OwnedVal.text(brief)])?
+    if saved != 1 { fail bsqlite.Error.Mismatch }
+    let result = load_plan(mut db, project)?
+    let _ = db.exec("COMMIT")?
+    std.json.encode(result)
+}
+
+test "plan snapshots require one matching unattached task and stay in the caller transaction" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/board")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY, data TEXT)")?
+        let _ = db.exec("CREATE TABLE project_plans(project TEXT PRIMARY KEY, rev INTEGER, brief TEXT)")?
+        let _ = db.exec("CREATE TABLE milestones(id INTEGER PRIMARY KEY, project TEXT, title TEXT, closed INTEGER)")?
+        let _ = db.exec("CREATE TABLE task_plans(task INTEGER PRIMARY KEY, milestone INTEGER, rev INTEGER, brief TEXT, title TEXT)")?
+        let _ = db.exec("INSERT INTO project_plans VALUES('A',1,'Original'),('B',1,'Other')")?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec(r#"INSERT INTO tasks VALUES(1,'{"project":"A"}')"#)?
+        assert attach_plan(mut db, 0, "A", 1)? == "Invalid task ID."
+        assert !attach_plan(mut db, 1, "B", 1)?.is_empty()
+        assert !attach_plan(mut db, 2, "A", 1)?.is_empty()
+        assert !attach_plan(mut db, 1, "A", 0)?.is_empty()
+        assert attach_plan(mut db, 1, "A", 1)?.is_empty()
+        assert !attach_plan(mut db, 1, "A", 1)?.is_empty()
+        let _ = db.exec("ROLLBACK")?
+        assert db.query("SELECT task FROM task_plans")?.len() == 0
+        assert db.query("SELECT id FROM tasks")?.len() == 0
+    }
+}

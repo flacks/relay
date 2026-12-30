@@ -99,68 +99,6 @@ def suggestion(c, tid, project, text, key, reuse):
     return rule
 
 
-def accept(c, engine, task, run, seq, compare=False):
-    tid, project = task["id"], task["project"]
-    c.execute(
-        "UPDATE lesson_sources SET accepted=? WHERE task=? AND run=?",
-        (seq, tid, run),
-    )
-    pending = c.execute(
-        """SELECT e.text, r.guide, g.result FROM review_corrections r
-           JOIN events e ON e.seq=r.guide JOIN git_reviews g ON g.run=?
-           WHERE r.task=? AND r.accepted IS NULL""",
-        (run, tid),
-    ).fetchone()
-    if not pending:
-        return
-    report = json.loads(pending["result"])
-    if (
-        pending["guide"] >= run
-        or not report["passed"]
-        or report["base"] != task["base"]
-        or report["commit"] != task["commit"]
-    ):
-        c.execute("DELETE FROM review_corrections WHERE task=?", (tid,))
-        return
-    text = pending["text"]
-    (key,) = engine("rules", rules=[text])
-    # Until the second independent acceptance store only a grouping key and
-    # event references. Nothing is added to skills, activity or worker input.
-    fingerprint = hashlib.sha256(key.encode()).digest()
-    tests = report["tests"]
-    c.execute(
-        """UPDATE review_corrections SET fingerprint=?,accepted=?,checks=?,passed=?
-           WHERE task=?""",
-        (fingerprint, seq, len(tests), sum(t["pass"] for t in tests), tid),
-    )
-    if not c.execute(
-        """SELECT 1 FROM review_corrections WHERE project=? AND fingerprint=?
-           AND task!=? LIMIT 1""",
-        (project, fingerprint, tid),
-    ).fetchone():
-        if compare and key.startswith("prose:"):
-            c.execute("INSERT INTO related_queue(task) VALUES(?)", (tid,))
-        return
-    # A confirmed alternate remains evidence for the chosen proposal, even
-    # when it recurs verbatim. Never revive an edited or dismissed rule.
-    existing = c.execute(
-        """SELECT r.rule FROM review_corrections r
-        JOIN lesson_keys k ON k.id=r.rule JOIN lessons l ON l.id=k.lesson
-        WHERE r.project=? AND r.fingerprint=? AND k.current=1
-        AND l.state='Suggested' LIMIT 1""",
-        (project, fingerprint),
-    ).fetchone()
-    rule = (
-        existing[0] if existing else suggestion(c, tid, project, text, key, reuse=True)
-    )
-    if rule:
-        c.execute(
-            """UPDATE review_corrections SET rule=? WHERE project=?
-               AND fingerprint=? AND rule IS NULL""",
-            (rule, project, fingerprint),
-        )
-
-
 def propose(c, engine, event, task, text, run=None, tests=()):
     if not text.strip():
         return

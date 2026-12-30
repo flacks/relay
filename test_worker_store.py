@@ -407,11 +407,9 @@ class WorkerStore(unittest.TestCase):
     def test_concurrent_workers_queue_commits_without_serializing_model_calls(self):
         size = 6
         starts = []
-        with host.transaction(True) as c:
-            for i in range(size):
-                t = host.new(
-                    c, "Sundial", f"Review {i}", assignment=host.adapters.LOCAL
-                )
+        for i in range(size):
+            t = host.new("Sundial", f"Review {i}", assignment=host.adapters.LOCAL)
+            with host.transaction(True) as c:
                 host.apply(c, t, "start")
                 starts.append((t["id"], host.last_start(c, t["id"])))
         together = threading.Barrier(size, timeout=10)

@@ -111,7 +111,6 @@ def load_source(path):
 
 
 BOARD_ACTIONS = {"note", "checkpoint", "priority", "assign", "revise", "stop", "guide"}
-PUBLIC = {"memory", "accept"}
 
 
 def dump(x):
@@ -136,7 +135,11 @@ def invoke(command, data):
         timeout=8,
         check=True,
     )
-    result = json.loads(out.stdout)
+    return checked(out.stdout)
+
+
+def checked(raw):
+    result = json.loads(raw)
     if isinstance(result, dict) and result.get("error"):
         raise ValueError(result["error"])
     return result
@@ -189,30 +192,19 @@ def matches(tid, phrase):
 def import_transcript(project, title, raw):
     if len(raw) > 7500000:
         raise ValueError("Choose a JSONL export under 7.5 MB.")
-    result = subprocess.run(
-        [ROOT / "relay", "engine", "archive"],
-        input=raw,
-        env={"LANG": "C.UTF-8"},
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    messages = json.loads(result.stdout)
-    if not messages:
-        raise ValueError("No visible messages in export.")
-    with transaction(True) as c:
-        t = new(c, project, title)
-        for msg in messages:
-            text = msg["text"]
-            for i in range(0, len(text), 4000):
-                event(c, t["id"], msg["kind"], text[i : i + 4000])
-        event(
-            c,
-            t["id"],
-            "import",
-            f"{len(messages)} visible messages. No native session state or tools.",
+    # Keep the bytes out of JSON. The native archive parser discards tools and
+    # hidden messages before the worker opens a write transaction.
+    with WORKER_LOCK:
+        header = dump(prepare(project, title)).encode()
+        out = subprocess.run(
+            [require_worker(), DB, "import"],
+            input=header + b"\n" + raw,
+            env={"LANG": "C.UTF-8"},
+            capture_output=True,
+            timeout=30,
+            check=True,
         )
-        return t
+    return checked(out.stdout)["task"]
 
 
 def pinned_snapshot(project, scope=""):
@@ -511,23 +503,22 @@ def decide_scope(c, t, data):
     return apply(c, t, data["op"], text=direction + " — " + ", ".join(paths))["task"]
 
 
-def new(
-    c,
+def prepare(
     project,
     title,
-    parent=0,
     *,
     investigation=None,
     assignment=None,
     source_rev="",
     scope="",
     repository="",
+    plan_rev=None,
 ):
+    """Resolve only trusted files and routes. The worker owns the new task."""
     snapshot = None
     bundle = PROJECT_BUNDLES.get(project)
     tracked = project in git_project.PINNED or bundle is not None
-    pinned = project == "Relay" and (bool(parent) or investigation is not None)
-    if (project not in PROJECTS and not pinned and not tracked) or not 1 <= len(
+    if (project not in PROJECTS and not investigation and not tracked) or not 1 <= len(
         title.strip()
     ) <= 240:
         raise ValueError("Choose a project and a short task title.")
@@ -535,17 +526,15 @@ def new(
     if bundle is not None:
         if not available(bundle):
             raise ValueError("Project checks unavailable.")
-        if not parent and (
-            scope != bundle_key(bundle) or source_rev != bundle["revision"]
-        ):
+        if scope != bundle_key(bundle) or source_rev != bundle["revision"]:
             raise ValueError("Project snapshot changed. Refresh the project list.")
-    elif project == git_project.CODE and not parent:
+    elif project == git_project.CODE:
         scope = scope or git_project.DEFAULT_SCOPE
         if scope not in git_project.SCOPES:
             raise ValueError("Choose a registered Relay code scope.")
     elif scope:
         raise ValueError("Select a scope only when creating a code task.")
-    if tracked and not parent:
+    if tracked:
         snapshot = (
             bundle["files"] if bundle is not None else pinned_snapshot(project, scope)
         )
@@ -555,112 +544,128 @@ def new(
             path: snapshot[path]
             for path in git_project.writable(project, scope, snapshot)
         }
-    elif not tracked and source_rev:
+    elif source_rev:
         raise ValueError("This project has no source snapshot.")
-    choice = assignment or adapters.DEFAULT
+    request = {
+        **(assignment or adapters.DEFAULT),
+        "project": project,
+        "title": title.strip(),
+        "sourceRev": source_rev,
+        "scope": scope,
+    }
     if investigation:
         info, files, key = investigation
-        previous = c.execute(
-            "SELECT task,data FROM investigations WHERE request_key=?", (key,)
-        ).fetchone()
-        if previous:
-            saved = task(c, previous["task"])
-            if saved["title"] != title.strip() or json.loads(previous["data"]) != info:
-                raise ValueError("This answer already has a task. Check the board.")
-            return saved
-    if parent:
-        source = task(c, parent)
-        if source.get("pendingScope"):
-            raise ValueError("Decide the pending scope request before forking.")
-        if source["stage"] == "Working" or source["project"] != project:
-            raise ValueError("Stop the parent first.")
-        source_rev = source.get("sourceRev", "")
-        if git_project.is_code(source):
-            scope = source.get("scope") or git_project.DEFAULT_SCOPE
-        choice = {k: source[k] for k in adapters.DEFAULT if k in source}
-        files = json.loads(
-            c.execute("SELECT files FROM tasks WHERE id=?", (parent,)).fetchone()[0]
-        )
-        if bundle is not None and not registration_matches(source, bundle, files):
-            raise ValueError("Project policy changed. Start a new task.")
+        request.update(key=key, investigation=dump(info))
     if tracked and not valid_edit(project, files, scope):
         raise ValueError("These files do not match the selected scope.")
-    if parent:
-        repository = source.get("repository", "")
     if repository:
         if not scope or not tracked or not fits_repository(files, scope):
             raise ValueError(
                 "Repository access requires a registered scope within its byte limit."
             )
-        if parent:
-            saved_repository(c, source)
-        else:
-            version, extra = repository_candidate(project, source_rev, scope, files)
-            if not extra or version != repository or files.keys() & extra.keys():
-                raise ValueError(
-                    "Repository changed. Review the read-only files again."
-                )
-            c.execute(
-                "INSERT OR IGNORE INTO repository_snapshots VALUES(?,?)",
-                (version, dump(extra)),
-            )
-    base = ""
+        version, extra = repository_candidate(project, source_rev, scope, files)
+        if not extra or version != repository or files.keys() & extra.keys():
+            raise ValueError("Repository changed. Review the read-only files again.")
+        request.update(repository=version, references=dump(extra))
     if tracked or project in git_project.REGISTERED:
-        if parent and source.get("commit"):
-            run = last_start(c, parent)
-            base = source["commit"]
-            git_project.confirm(DB.parent, source, run, receipt(c, run), base)
-        else:
-            base = (
-                source["base"]
-                if parent
-                else git_project.seed(DB.parent, project, source_rev, snapshot, scope)
+        request["base"] = git_project.seed(
+            DB.parent, project, source_rev, snapshot, scope
+        )
+    if plan_rev is not None:
+        request.update(withPlan=True, planRev=plan_rev)
+    request["files"] = dump(files)
+    return request
+
+
+def new(project, title, **options):
+    with WORKER_LOCK:
+        return invoke(
+            [require_worker(), DB, "create"], prepare(project, title, **options)
+        )["task"]
+
+
+def fork_source(c, t, row, data):
+    project = t["project"]
+    bundle = PROJECT_BUNDLES.get(project)
+    tracked = project in git_project.PINNED or bundle is not None
+    if not tracked and project not in PROJECTS and project != "Relay":
+        raise ValueError("Choose a project and a short task title.")
+    files = json.loads(row["files"])
+    if bundle is not None and not registration_matches(t, bundle, files):
+        raise ValueError("Project policy changed. Start a new task.")
+    scope = t.get("scope") or (
+        git_project.DEFAULT_SCOPE if git_project.is_code(t) else ""
+    )
+    if tracked and not valid_edit(project, files, scope):
+        raise ValueError("These files do not match the selected scope.")
+    refs = ""
+    if t.get("repository"):
+        if not scope or not tracked or not fits_repository(files, scope):
+            raise ValueError(
+                "Repository access requires a registered scope within its byte limit."
             )
-    tid = c.execute("INSERT INTO tasks(files) VALUES(?)", (dump(files),)).lastrowid
-    record = {
-        "id": tid,
-        "title": title.strip(),
-        "stage": "Ready",
-        **choice,
+        stored = c.execute(
+            "SELECT files FROM repository_snapshots WHERE version=?",
+            (t["repository"],),
+        ).fetchone()
+        refs = stored[0] if stored else ""
+        check_repository(t, refs)
+    return {
+        "parent": t["id"],
+        "title": data["text"].strip(),
         "project": project,
-        "sourceRev": source_rev,
         "scope": scope,
-        "parent": parent,
-        "rev": 0,
-        "brief": "",
-        "priority": False,
-        "turn": 0,
-        "budget": 6,
-        "paused": False,
-        "progress": "",
-        "edit": False,
-        "base": base,
-        "commit": "",
+        "tracked": tracked,
+        "files": row["files"],
+        "references": refs,
+        "inheritSession": data.get("inheritSession", False),
     }
-    if parent and source.get("registration"):
-        record["registration"] = source["registration"]
-    if repository:
-        record["repository"] = repository
-    if investigation:
-        c.execute(
-            "INSERT INTO investigations(task,request_key,data) VALUES(?,?,?)",
-            (tid, key, dump(info)),
+
+
+def review_action(data):
+    # Git runs without a board write lock. Reject any intervening change to
+    # the verified task, source files or review receipt inside the worker.
+    fork = data["op"] == "fork"
+    tid = data["id"]
+    with transaction() as c:
+        row = c.execute("SELECT data,files FROM tasks WHERE id=?", (tid,)).fetchone()
+        if not row:
+            raise ValueError("Unknown task")
+        t = decode_task(row["data"])
+        if data["rev"] != t["rev"]:
+            raise ValueError("Task changed. Refresh and try again.")
+        run = last_start(c, tid)
+        report = c.execute(
+            "SELECT result FROM git_reviews WHERE run=?", (run,)
+        ).fetchone()
+        proof = {
+            "data": row["data"],
+            "run": run or 0,
+            "report": report[0] if report else "",
+        }
+        if fork:
+            request = fork_source(c, t, row, data)
+        else:
+            request = {
+                "op": "accept",
+                "oid": data.get("oid", "") if t.get("commit") else "",
+                "id": tid,
+                "rev": data["rev"],
+                "compare": related.enabled(),
+            }
+    request["proof"] = proof
+    if t.get("commit"):
+        oid = t["commit"] if fork else request["oid"]
+        git_project.confirm(
+            DB.parent, t, run, json.loads(proof["report"]) if report else None, oid
         )
-    if parent:
-        if pinned:
-            c.execute(
-                "INSERT INTO investigations(task,data) SELECT ?,data FROM investigations WHERE task=?",
-                (tid, parent),
-            )
-        if not tracked:
-            record["brief"] = source["brief"]
-        c.execute(
-            "INSERT INTO events(task,kind,text,at) SELECT ?,kind,text,at FROM events WHERE task=? ORDER BY seq",
-            (tid, parent),
-        )
-    c.execute("UPDATE tasks SET data=? WHERE id=?", (dump(record), tid))
-    event(c, tid, "fork" if parent else "created", title.strip())
-    return record
+    with WORKER_LOCK:
+        saved = invoke([require_worker(), DB, "create" if fork else "action"], request)[
+            "task"
+        ]
+    if not fork and request["compare"]:
+        related.WAKE.set()
+    return saved
 
 
 def require_worker():
@@ -729,22 +734,23 @@ def init(seed=False, recover=True):
         guides.init(c)
         learning.init(c, engine)
         related.init(c)
-        if seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone():
-            new(
-                c,
-                "Sundial",
-                "Fix clock overflow on narrow screens",
-                assignment=adapters.LOCAL,
+        empty = seed and not c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()
+    if empty:
+        samples = [
+            ("Sundial", "Fix clock overflow on narrow screens"),
+            ("Fieldnotes", "Review the installation guide"),
+            ("Canopy", "Check card sizing on mobile"),
+        ]
+        with WORKER_LOCK:
+            invoke(
+                [require_worker(), DB, "seed"],
+                [
+                    prepare(project, title, assignment=adapters.LOCAL)
+                    for project, title in samples
+                ],
             )
-            new(
-                c,
-                "Fieldnotes",
-                "Review the installation guide",
-                assignment=adapters.LOCAL,
-            )
-            new(c, "Canopy", "Check card sizing on mobile", assignment=adapters.LOCAL)
-        if not recover:
-            return
+    if not recover:
+        return
     # Release the schema transaction first. Recovery pauses all incomplete
     # runs in one native commit before the host accepts requests.
     if invoke([WORKER, DB, "recover"], matrix_projects()):
@@ -805,8 +811,6 @@ def record(c, t, op, d, inspected=()):
     seq = event(c, tid, d["kind"], d["text"])
     for extra in d["following"]:
         event(c, tid, extra["kind"], extra["text"])
-    if d["kind"] == "accepted":
-        learning.accept(c, engine, t, last_start(c, tid), seq, related.enabled())
     if op == "memory" and d["task"]["recall"]:
         req, _ = memory_search(t["project"], t["title"])
         c.execute(
@@ -1041,14 +1045,26 @@ def change(data):
             raise ValueError("Invalid source task. Reopen the answer.")
         selected = source_ask.provider(data["query"])
         info, files = source_ask.handoff(SOURCE, data["query"], data["refs"], engine)
-        with transaction(True) as c:
-            return new(
-                c,
-                "Relay",
-                data["text"],
-                investigation=(info, files, data["key"]),
-                assignment=selected,
-            )
+        return new(
+            "Relay",
+            data["text"],
+            investigation=(info, files, data["key"]),
+            assignment=selected,
+        )
+    if op == "add":
+        return new(
+            data["project"],
+            data["text"],
+            source_rev=data.get("sourceRev", ""),
+            scope=data.get("scope", ""),
+            repository=data.get("repository", ""),
+            plan_rev=data.get("planRev"),
+        )
+    if op in ("fork", "accept"):
+        return review_action(data)
+    if op in ("plan", "close-milestone"):
+        with WORKER_LOCK:
+            return invoke([require_worker(), DB, "plan"], data)
     if op == "include-guide" and LIBRARY_EDITOR:
         refresh_library()
     if op == "assign":
@@ -1084,22 +1100,6 @@ def change(data):
         adapters.check_route(current["worker"], data)
         return schedule(data, current)
     with transaction(True) as c:
-        if op in ("plan", "close-milestone"):
-            return project_plan.change(c, data)
-        if op == "add":
-            created = new(
-                c,
-                data["project"],
-                data["text"],
-                source_rev=data.get("sourceRev", ""),
-                scope=data.get("scope", ""),
-                repository=data.get("repository", ""),
-            )
-            if "planRev" in data:
-                project_plan.attach(
-                    c, created["id"], created["project"], data["planRev"]
-                )
-            return created
         if op == "related":
             return related.decide(c, engine, data)
         if op == "skill":
@@ -1150,43 +1150,15 @@ def change(data):
         if op in ("include-review", "remove-review"):
             reviews.change(c, t, data)
             return apply(c, t, op, text=str(data["source"]))["task"]
-        if op == "fork":
-            child = new(c, t["project"], data["text"], tid)
-            if data.get("inheritSession"):
-                # Freeze the cutoff now. Only an explicit launch creates the child in Codex.
-                head = session_head(c, tid)
-                if (
-                    not head
-                    or head["mode"] != "saved"
-                    or t["worker"] != "openai"
-                    or t["model"] != head["model"]
-                ):
-                    raise ValueError(
-                        "Choose a task with a confirmed Codex turn and its original model."
-                    )
-                c.execute(
-                    """INSERT INTO codex_sessions(task,model,thread,turn,turns,mode)
-                          SELECT ?,model,thread,turn,turns,'fork' FROM codex_sessions WHERE task=?""",
-                    (child["id"], tid),
-                )
-            return child
         if op == "learn":
             text = data["text"].strip()
             if not 1 <= len(text.encode()) <= 1200:
                 raise ValueError("Keep the rule under 1,200 bytes.")
             suggest(c, t, text)
             return t
-        if op not in PUBLIC:
+        if op != "memory":
             raise ValueError("Unknown action.")
-        extra = {}
-        if op == "accept" and t.get("commit"):
-            run = last_start(c, tid)
-            git_project.confirm(DB.parent, t, run, receipt(c, run), data.get("oid"))
-            extra = {"oid": data["oid"]}
-        d = apply(c, t, op, **extra)
-    if op == "accept" and related.enabled():
-        related.WAKE.set()
-    return d["task"]
+        return apply(c, t, op)["task"]
 
 
 def schedule(data, current):

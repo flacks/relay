@@ -61,11 +61,29 @@ the operator's task history. A worker on a pinned fork only sees events
 from its own fork boundary onward. During a run, the selected history
 stays inside the worker until it builds the model request.
 
+`relay-worker PATH create` writes a Ready card and its first event together.
+The host resolves source files and checks Git objects. On a fork the worker
+checks that the parent, files and any verified receipt still match, copies
+its activity and optionally saves the confirmed Codex turn. Only an
+explicit start contacts the provider. A new card can pin a project plan
+by revision. A concurrent plan edit cancels the entire creation.
+`plan` handles changes to the brief and open milestone.
+
+`seed` adds the demo cards as one batch only on an empty board. For
+`import`, the host sends one JSON header line followed by the original
+JSONL bytes. The worker keeps visible user and assistant messages in
+chunks of up to 4,000 characters. The import never starts recovery.
+
 `relay-worker PATH action` handles notes, checkpoints, pinning, assignment,
-guidance, revision requests and stopping. Each action checks the revision
+guidance, revision requests, stopping and approval. Each action checks the revision
 under the write lock and saves the resulting task, event and related
 changes together. A stale request leaves the database unchanged. If the
 response is lost, reopen the task before deciding whether to retry.
+
+Approval checks the exact task and any Git receipt again under the lock.
+The same transaction links learning evidence to the accepted review and
+queues eligible corrections for local comparison if configured. Enabling
+a suggested skill, exporting a patch and merging remain separate actions.
 
 ## Worker transactions
 
@@ -121,7 +139,7 @@ source tree. Tests use disposable databases.
 ```sh
 BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web
 python3 native/check.py build/relay-peek
-python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions
+python3 -m unittest test_worker_pipe test_worker_store test_relay test_sessions test_detail test_actions test_cards test_project_plan
 ```
 
 The build checks the Blood package and runs its projection test. The separate

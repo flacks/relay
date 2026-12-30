@@ -12,15 +12,18 @@ priv struct BoardAction {
     model: str = ""
     effort: str = ""
     speed: str = "standard"
+    oid: str = ""
+    proof: CheckedSource = CheckedSource {}
+    compare: bool = false
 }
 
 @derive(std.Json)
-priv struct BoardResult {
+struct BoardResult {
     error: str = ""
     task: Task = Task {}
 }
 
-priv fn action_error(message: str) -> str {
+fn action_error(message: str) -> str {
     std.json.encode(BoardResult { error: message.clone() })
 }
 
@@ -43,6 +46,7 @@ fn board_action(path: str, raw: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let a = std.json.decode<BoardAction>(raw) catch { _ => return action_error("Invalid request") }
     let kind = match a.op {
+        "accept" => "accepted",
         "note" => "note",
         "priority" => "priority",
         "checkpoint" => "checkpoint",
@@ -65,7 +69,10 @@ fn board_action(path: str, raw: str) -> str
         return action_error("Task changed. Refresh and try again.")
     }
 
-    let d = act(Input { op: a.op.clone(), task: job.clone(), rev: job.rev, text: a.text.clone(),
+    if a.op == "accept" && !source_matches(mut db,id,data,!job.commit.is_empty(),a.proof)? {
+        return action_error("Task changed. Refresh and try again.")
+    }
+    let d = act(Input { op: a.op.clone(), oid: a.oid.clone(), task: job.clone(), rev: job.rev, text: a.text.clone(),
         worker: a.worker.clone(), model: a.model.clone(), effort: a.effort.clone(), speed: a.speed.clone() })
     if !d.error.is_empty() { return action_error(d.error) }
     if d.kind != kind || d.task.id != job.id || d.task.rev != job.rev + 1 ||
@@ -77,7 +84,10 @@ fn board_action(path: str, raw: str) -> str
         [bsqlite.OwnedVal.text(std.json.encode(d.task)), .Int(id)])?
     if saved != 1 { fail bsqlite.Error.Mismatch }
     append_observation(mut db,id,d.kind,d.text)?
-    if d.kind == "guide" {
+    if d.kind == "accepted" {
+        let seq = db.last_insert_rowid()
+        accept_lessons(mut db,job,a.proof.run,seq,a.compare)?
+    } else if d.kind == "guide" {
         save_direction(mut db,id,d,a.op == "revise")?
     } else if a.op == "stop" {
         // Preserve only the last confirmed turn. A late reply cannot be resumed.

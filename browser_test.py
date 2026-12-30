@@ -52,8 +52,9 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         host.apply(c, t, "passed", text="Demo.")
         host.suggest(c, t, "Fit small screens.")
-        host.new(c, "Sundial", "Check clock boundary dates")
-        archived = host.new(c, "Fieldnotes", "Archived discussion")
+    host.new("Sundial", "Check clock boundary dates")
+    archived = host.new("Fieldnotes", "Archived discussion")
+    with host.transaction(True) as c:
         host.event(c, archived["id"], "user", "earliest decision")
         for i in range(78):
             host.event(c, archived["id"], "assistant", "Sample text " + str(i))

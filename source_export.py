@@ -130,9 +130,13 @@ NATIVE_FILES = [
     "test_worker_store.py",
     "native/worker/actions.blood",
     "native/worker/activity.blood",
+    "native/worker/approval.blood",
+    "native/worker/cards.blood",
+    "native/worker/plan.blood",
     "native/worker/detail.blood",
     "native/worker/history.blood",
     "test_actions.py",
+    "test_cards.py",
     "test_detail.py",
     "peek/README.md",
     "peek/browser_test.cjs",
@@ -322,6 +326,18 @@ ROUTES = {
     ],
     "Task activity": [
         (
+            "Create",
+            "native/worker/cards.blood",
+            "fn insert_card(",
+            "A new card, its first event and any selected plan are saved in one transaction.",
+        ),
+        (
+            "Fork",
+            "native/worker/cards.blood",
+            "fn fork_history(",
+            "A fork copies activity and can save a confirmed Codex turn for a later start.",
+        ),
+        (
             "Snapshot",
             "native/worker/detail.blood",
             "fn read_snapshot(",
@@ -344,6 +360,12 @@ ROUTES = {
             "native/worker/actions.blood",
             "fn board_action(",
             "An action checks the stored revision before saving the task and its event together.",
+        ),
+        (
+            "Approve",
+            "native/worker/approval.blood",
+            "fn accept_lessons(",
+            "An accepted review supplies evidence for suggestions. You decide which skills to enable.",
         ),
     ],
 }

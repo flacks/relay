@@ -129,8 +129,8 @@ class Documentation(unittest.TestCase):
         self.assertFalse(set(host.PROJECTS) & set(host.matrix_projects()))
         self.assertIn("Relay code", host.matrix_projects())
         with patch.object(host.adapters, "live", return_value=True):
+            demo = host.new("Canopy", "Demo")
             with host.transaction(True) as c:
-                demo = host.new(c, "Canopy", "Demo")
                 started = host.apply(c, demo, "start", confirm=True)["task"]
                 host.apply(c, started, "failed", text="Not an alert")
             self.assertIsNone(host.next_alert())

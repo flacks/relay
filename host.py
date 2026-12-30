@@ -23,6 +23,7 @@ import learning
 import library
 import project_bundle
 import project_plan
+import provider_http
 import related
 import reviews
 import source_ask
@@ -875,6 +876,98 @@ def deliver_alerts():
         ALERTS.wait(delay)
 
 
+def memory_projects(registered):
+    if not os.getenv("RELAY_MEMORY_URL"):
+        return {}
+    try:
+        mapping = json.loads(os.getenv("RELAY_MEMORY_PROJECTS", "{}"))
+    except ValueError:
+        return {}
+    if not isinstance(mapping, dict):
+        return {}
+    registered = {p["project"] for p in registered}
+    return {
+        name: key
+        for name, key in mapping.items()
+        if name in registered
+        and isinstance(key, str)
+        and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", key)
+    }
+
+
+def memory_slot(c, tid):
+    row = c.execute(
+        "SELECT snapshot FROM task_memories WHERE task=?", (tid,)
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def memory_target(c, tid, rev):
+    if type(tid) is not int or not 0 < tid < 2**63 or type(rev) is not int:
+        raise ValueError("Choose a Ready task.")
+    t = task(c, tid)
+    if t["rev"] != rev or t["stage"] != "Ready":
+        raise ValueError("Task changed. Refresh before choosing a memory.")
+    return t
+
+
+def find_memories(tid, rev, query):
+    if not isinstance(query, str) or not 3 <= len(query.strip().encode()) <= 160:
+        raise ValueError("Use a search phrase of 3 to 160 bytes.")
+    with transaction() as c:
+        t = memory_target(c, tid, rev)
+        project = memory_projects(registered_projects()).get(t["project"])
+        if not project:
+            raise ValueError("Project memory is unavailable.")
+        if memory_slot(c, tid) or reviews.slots(c, tid) >= 2:
+            raise ValueError("Free a context slot before searching.")
+    # Only the typed phrase and operator-mapped key leave the board.
+    # Never hold a database lock across the embedding request.
+    try:
+        hits = provider_http.request(
+            "memory", {"project": project, "query": query.strip()}
+        )
+    except ValueError:
+        raise ValueError("Local memory search unavailable. Try again later.") from None
+    return [
+        {
+            "text": text,
+            "version": hashlib.sha256(
+                dump([tid, rev, project, text]).encode()
+            ).hexdigest(),
+        }
+        for text in hits
+    ]
+
+
+def change_memory(data):
+    add = data["op"] == "include-memory"
+    fields = {"op", "id", "rev", "version"}
+    if set(data) != (fields | {"query"} if add else fields) or not isinstance(
+        data["version"], str
+    ):
+        raise ValueError("Select a project memory.")
+    tid, rev = data["id"], data["rev"]
+    if add:
+        # Revalidate the exact preview. The browser supplies no excerpt or project.
+        hits = find_memories(tid, rev, data["query"])
+        hit = next((h for h in hits if h["version"] == data["version"]), None)
+        if not hit:
+            raise ValueError("Memory changed. Search again and review the new excerpt.")
+    with transaction(True) as c:
+        t = memory_target(c, tid, rev)
+        saved = memory_slot(c, tid)
+        if add:
+            if saved or reviews.slots(c, tid) >= 2:
+                raise ValueError("Free a context slot first.")
+            c.execute("INSERT INTO task_memories VALUES(?,?)", (tid, dump(hit)))
+        else:
+            if not saved or saved["version"] != data["version"]:
+                raise ValueError("Reopen the task to remove its saved memory.")
+            c.execute("DELETE FROM task_memories WHERE task=?", (tid,))
+        return apply(c, t, data["op"])["task"]
+
+
 def find_guides(tid, rev, query=""):
     if type(tid) is not int or not 0 < tid < 2**63 or type(rev) is not int:
         raise ValueError("Choose a Ready task.")
@@ -1036,6 +1129,8 @@ def change(data):
     if op in ("plan", "close-milestone"):
         with WORKER_LOCK:
             return invoke([require_worker(), DB, "plan"], data)
+    if op in ("include-memory", "remove-memory"):
+        return change_memory(data)
     if op == "include-guide" and LIBRARY_EDITOR:
         refresh_library()
     if op == "assign":
@@ -1053,6 +1148,12 @@ def change(data):
                     "Reopen the task and confirm the read-only repository."
                 )
             saved_repository(check_db, current)
+            if data.get("withMemory", False) is not bool(
+                memory_slot(check_db, current["id"])
+            ):
+                raise ValueError(
+                    "Check the selected project memory before starting. Use --with-memory in the CLI."
+                )
             if git_project.scope_id(current) and current["project"] != git_project.CODE:
                 active = PROJECT_BUNDLES.get(current["project"])
                 files = json.loads(
@@ -1493,6 +1594,16 @@ def cli(args):
             "previous": "" if args[5] == "none" else args[5],
             "rating": "" if args[6] == "clear" else args[6],
         }
+    if (op == "include-memory" and len(args) == 5) or (
+        op == "remove-memory" and len(args) == 4
+    ):
+        return {
+            "op": op,
+            "id": int(args[1]),
+            "rev": int(args[2]),
+            "version": args[3],
+            **({"query": args[4]} if len(args) == 5 else {}),
+        }
     if op in ("include-guide", "remove-guide"):
         if len(args) != 6:
             raise ValueError("Use ID REV SKILL LINE VERSION from a guide preview.")
@@ -1556,13 +1667,15 @@ def cli(args):
                 raise ValueError("Use --budget 6, 12 or 24.")
             options["budget"] = int(flags[i + 1])
             del flags[i : i + 2]
-        allowed = {"--confirm-cloud", "--repository"}
+        allowed = {"--confirm-cloud", "--repository", "--with-memory"}
+        if "--with-memory" in flags:
+            options["withMemory"] = True
         if op == "resume":
             allowed.add("--edit")
             options["edit"] = "--edit" in flags
         if len(args) < 3 or len(set(flags)) != len(flags) or set(flags) - allowed:
             raise ValueError(
-                "Use ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
+                "Use ID REV [--budget 6|12|24] [--with-memory] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
             )
         with transaction() as c:
             current = task(c, int(args[1]))
@@ -1810,6 +1923,8 @@ def task_view(tid, before):
         if frame.get("op") != "done" or not isinstance(frame.get("view"), dict):
             raise BoardUnavailable
         view = frame["view"]
+        if view.get("projectMemory") is None:
+            view.pop("projectMemory", None)
         if view.get("error"):
             raise ValueError(view["error"])
         if view.get("task", {}).get("id") != tid:
@@ -1891,6 +2006,7 @@ def read(path, before=2**63 - 1):
                 "source": SOURCE["revision"] if SOURCE else None,
                 "live": os.environ.get("RELAY_STRATA") == "live",
                 "skills": learning.skills(c),
+                "memoryProjects": list(memory_projects(registered)),
                 "related": related.read(c),
                 "guideFeedback": guides.recent(c),
                 "library": {
@@ -1939,6 +2055,8 @@ def cli_request(data):
     op = data[0]
     if op == "library":
         return library_request("/api/cli", data)
+    if op == "memories" and len(data) == 4:
+        return find_memories(int(data[1]), int(data[2]), data[3])
     if op == "guides" and len(data) in (3, 4):
         return find_guides(int(data[1]), int(data[2]), *data[3:])
     if op == "reviews" and len(data) in (2, 3):
@@ -2010,6 +2128,11 @@ def serve_request(
                 result = ask_source(json.loads(body))
             elif path == "/api/lesson-guides":
                 result = lesson_guides(json.loads(body))
+            elif path == "/api/memories":
+                data = json.loads(body)
+                if not isinstance(data, dict) or set(data) != {"id", "rev", "query"}:
+                    raise ValueError("Choose a task and a search phrase.")
+                result = find_memories(data["id"], data["rev"], data["query"])
             elif path == "/api/guides":
                 data = json.loads(body)
                 if not isinstance(data, dict) or set(data) != {"id", "rev", "query"}:

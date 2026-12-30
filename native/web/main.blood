@@ -9,7 +9,7 @@ layer Board(move authority: str): http.App needs { std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let paths = [
             "/api/action", "/api/cli", "/api/history", "/api/lesson-guides",
-            "/api/reviews", "/api/guides", "/api/source/ask",
+            "/api/reviews", "/api/guides", "/api/memories", "/api/source/ask",
             "/api/library/lesson", "/api/library/search", "/api/library/read",
             "/api/library/history", "/api/library/version", "/api/library/preview", "/api/library/commit",
             "/api/matrix/devices", "/api/matrix/approve"

@@ -2363,7 +2363,7 @@ article h2 {
   font-weight: 580;
 }
 .review-tools,
-:is(#guide-picker, #review-picker, #lesson-guides) form {
+:is(#guide-picker, #review-picker, #memory-picker, #lesson-guides) form {
   display: flex;
   align-items: center;
   margin-top: 9px;
@@ -2379,13 +2379,14 @@ article h2 {
 #review-picker {
   margin-block: 12px;
 }
-:is(#guide-picker, #review-picker, #lesson-guides) form {
+:is(#guide-picker, #review-picker, #memory-picker, #lesson-guides) form {
   gap: 6px;
 }
-:is(#guide-picker, #review-picker, #lesson-guides) input {
+:is(#guide-picker, #review-picker, #memory-picker, #lesson-guides) input {
   flex: 1;
 }
-:is(#guide-picker, #review-picker, #lesson-guides) [role="status"] {
+:is(#guide-picker, #review-picker, #memory-picker, #lesson-guides)
+  [role="status"] {
   margin-top: 14px;
   color: var(--soft);
   font-size: 13px;
@@ -2469,6 +2470,13 @@ article h2 {
   max-width: 100%;
 }
 
+#memory-picker {
+  margin-top: 16px;
+  padding-bottom: 6px;
+}
+#memory-picker input {
+  min-width: 0;
+}
 .task-guides {
   margin: 18px 0;
 }

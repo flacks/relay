@@ -33,6 +33,7 @@ BASE_FILES = [
     "guides.blood",
     "guides.py",
     "test_guides.py",
+    "test_memory.py",
     "host.py",
     "isolated_build.py",
     "main.blood",
@@ -70,6 +71,8 @@ BASE_FILES = [
     "tools.blood",
     "web/app.js",
     "web/board_test.cjs",
+    "web/learning_test.cjs",
+    "peek/learning.blood",
     "web/detail_test.cjs",
     "web/index.html",
     "web/mark.svg",
@@ -115,6 +118,7 @@ PROVIDER_FILES = [
     "test_checkout.py",
     "test_repository.py",
     "native/http/transport.blood",
+    "native/http/memory.blood",
     "test_http.py",
     "test_sessions.py",
     "test_providers.py",
@@ -399,6 +403,18 @@ ROUTES = {
             "Approved project skill:",
             "The context builder bounds each selected skill before adding it to the prompt.",
         ),
+        (
+            "Learning list",
+            "peek/learning.blood",
+            "fn learning_projection(",
+            "Group pending suggestions and choose the first comparison or skill using metadata only.",
+        ),
+        (
+            "Rule editor",
+            "peek/learning.blood",
+            "fn rule_projection(",
+            "Check the byte limit and active rule count before enabling actions.",
+        ),
     ],
     "Codex session": [
         (
@@ -506,6 +522,18 @@ ROUTES = {
             "native/worker/history.blood",
             "fn task_history(",
             "The preview and the worker select the same context independently of the page you are reading.",
+        ),
+        (
+            "Memory search",
+            "native/http/memory.blood",
+            "fn memory_search(",
+            "Search only on request. Limit active matches to the mapped project and discard private metadata.",
+        ),
+        (
+            "Save excerpt",
+            "host.py",
+            "def change_memory(",
+            "Check the selected text again before saving a copy with this task.",
         ),
         (
             "Assemble",

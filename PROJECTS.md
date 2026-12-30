@@ -75,6 +75,30 @@ Only selected excerpts are added to the worker input. Check the preview before s
 
 Use the Ready task’s numeric ID and latest revision for `ID` and `REV`. Each selection change advances that revision. For `SOURCE` and `SOURCE_REV`, use the numeric `id` and `rev` on the search result or the attached copy.
 
+## Search project memory
+
+On a Ready code task, open **Context → Search project memory**. Enter a phrase and choose **Search**. Relay sends the phrase and the configured project key to a local memory-mcp server. It never submits the task title or files for search. The server may use its own embedding service, so check that service before entering private text.
+
+Review up to three active matches. **Include excerpt** checks the result again and saves that exact excerpt in one of the two shared context slots. You can include one memory per task, up to 420 UTF-8 bytes. The query and unselected results are discarded. A later change to the original memory leaves this copy intact. Remove it from a Ready task to search again.
+
+Check the excerpt in the start dialog. Starting or resuming sends it to the selected worker, including a cloud provider if selected. A fork starts without the attachment. An inherited Codex session can still contain earlier prompts. Learning can preview an outgoing memory, but Relay has no live write operation.
+
+To enable search for a registered code project, set both variables on the board host. Use the exact, case-sensitive memory project key. Unmapped projects have no search. The client accepts only HTTP on IPv4 loopback at the path below and calls only `search_memories`.
+
+```sh
+export RELAY_MEMORY_URL=http://127.0.0.1:8646/mcp
+export RELAY_MEMORY_PROJECTS='{"Example":"example"}'
+```
+
+The CLI uses the same task revisions and previews. Read the new revision after including or removing an excerpt. Confirm an attached memory with `--with-memory` when starting or resuming. CLI search phrases may appear in shell history.
+
+```sh
+./relay memories ID REV "clock tests"
+./relay include-memory ID REV VERSION "clock tests"
+./relay show ID
+./relay remove-memory ID REV VERSION
+```
+
 ## Review project skills
 
 Open **Learning** or run `./relay skills` to see proposals. A worker can suggest a rule when checks pass. A second accepted task with the same rule in the same project moves the proposal to the top. One-offs stay available. Open the source tasks to see the original wording and checks. Relay shows up to six recent examples and counts all qualifying tasks.

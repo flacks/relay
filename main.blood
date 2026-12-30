@@ -5,7 +5,9 @@ namespace relay
 fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let cmd = std.sys.command("curl")
     let url = "http://127.0.0.1:8492"
-    let flags: Vec<str> = ["-q","--noproxy","*","--silent","--show-error","--max-time","15","-H","X-Relay: 1"]
+    // Allow the full local MCP deadline plus a database write and response.
+    let timeout = if args.len()>0 && (args[0]=="memories" || args[0]=="include-memory") { "40" } else { "15" }
+    let flags: Vec<str> = ["-q","--noproxy","*","--silent","--show-error","--max-time",timeout,"-H","X-Relay: 1"]
     if args.len()==0 || args[0]=="board" {
         flags.push("$url/api/board")
     } else if args[0]=="providers" {
@@ -107,7 +109,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | fork ID REV TITLE [--inherit-session]\n")?
+        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | fork ID REV TITLE [--inherit-session]\n")?
         return
     }
     let raw=client(args)?

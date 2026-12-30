@@ -530,6 +530,10 @@ fn act(input: Input) -> Decision {
         let verb=if op=="include-guide" {"Included"} else {"Removed"}
         return Decision{task:job,kind:"reference",text:"$verb skill excerpt"}
     }
+    if (op=="include-memory" || op=="remove-memory") && job.stage=="Ready" && pinned_code(job) {
+        let verb=if op=="include-memory" {"Included"} else {"Removed"}
+        return Decision {task:job,kind:"reference",text:"$verb project memory"}
+    }
     if (op=="include-handoff" || op=="remove-handoff") && job.stage=="Ready" && pinned_code(job) {
         let verb=if op=="include-handoff" {"Included"} else {"Removed"}
         return Decision {task:job,kind:"reference",text:"$verb project handoff"}
@@ -640,4 +644,14 @@ fn act(input: Input) -> Decision {
 fn route(job: Task) -> str {
     if job.worker == "openai" { return "${job.worker} · ${job.model} · ${job.effort} · ${job.speed}" }
     "${job.worker} · ${job.model}"
+}
+
+test "shared memory attachment requires a ready code task and leaves no text in activity" {
+    let job = Task { project:"Relay code", scope:"context" }
+    for op in ["include-memory","remove-memory"] {
+        let choice=act(Input{task:job.clone(),op:op.clone(),text:"private excerpt"})
+        assert choice.kind=="reference" && !choice.text.contains("private")
+        assert !act(Input{task:Task{stage:"Working",..job.clone()},op:op.clone()}).error.is_empty()
+        assert !act(Input{task:Task{project:"Sundial"},op:op.clone()}).error.is_empty()
+    }
 }

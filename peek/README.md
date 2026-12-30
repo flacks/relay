@@ -13,11 +13,10 @@ groups blocked and paused tasks. Pinned tasks lead each stage.
 Peek refreshes every 20 seconds while visible. Offline, the last view stays
 in memory. Task links work without WebAssembly.
 
-On the main board, Blood counts and groups tasks, pairs tools with output
-and navigates test comparisons. It receives project names, stages, filter
-matches, event types and check flags. Titles, search text, tool output
-and sample values stay in the browser outside the module. Expand a tool
-to read its output. Live updates keep your place in the timeline.
+Blood groups tasks, pairs tools with output and navigates test comparisons.
+In Learning it prioritizes repeated corrections and checks rule limits.
+The module receives metadata. Titles, rules, search text, tool output and
+sample values stay in the browser. Live updates keep your reading position.
 
 ## Build
 

@@ -2,7 +2,7 @@
 
 Relay is a single-user coding workspace. Guide a worker, review diffs and tests, and save lessons as project skills. The dark browser board and Blood CLI share one task history.
 
-**Experimental.** The demo projects are disposable. Inference, Matrix alerts and memory-mcp are simulated by default. Keep personal repositories and sensitive transcripts out of the lab.
+**Experimental.** Inference, Matrix alerts and memory-mcp default to simulations. Use disposable projects for testing.
 
 ## Run locally
 
@@ -123,7 +123,7 @@ For both projects, a fork keeps the files and Activity history. Give it fresh in
 
 On a Ready task, open **Context → Skill excerpts** to preview local matches and include selected lines. After a run, rate each excerpt in **Context**. Once the review is approved, those ratings help break ties in future suggestions for the same project. See `LIBRARY.md` for search, editing and CLI commands.
 
-Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, recurring suggestions from two or more accepted reviews appear first. Review their sources before enabling a rule. Editing an enabled skill returns it to review. Shared memory stays local. Matrix alerts require a separate sender. See `PROJECTS.md` for setup.
+Blood selects at most 20,000 UTF-8 bytes for each worker prompt. Save important decisions as checkpoints. The prompt can include up to three approved project rules, recent events and selected older matches. Search **Activity** to recover details. In **Learning**, recurring suggestions from two or more accepted reviews appear first. Review their sources before enabling a rule. Editing an enabled skill returns it to review. Search memory locally. Only excerpts you include go to the worker. Matrix alerts require a separate sender. See `PROJECTS.md` for setup.
 
 Repeat a short **Request changes** instruction on two tasks in one project and accept both after checks pass. **Learning** will suggest a rule with links to your corrections. With an editable skill library, open **Learning → Update library** on a rule backed by an accepted review. Choose an existing guide, edit the proposed bullet and review the Git diff before committing locally.
 

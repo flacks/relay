@@ -8,6 +8,7 @@ struct PacketRows {
     files: str
     guides: Vec<std.json.Value> = []
     references: Vec<std.json.Value> = []
+    projectMemory: std.json.Value = .Null
     plan: std.json.Value = .Null
     handoff: std.json.Value = .Null
     investigation: std.json.Value = .Null
@@ -74,6 +75,11 @@ fn task_packet(rows: PacketRows, move history: TaskHistory, fixed: std.Map<str,s
             }
         }
         if pinned_code(job) {
+            if !rows.projectMemory.is_null() {
+                let excerpt = attachment(rows.projectMemory,"text")?
+                if excerpt.is_empty() || excerpt.len()>420 { fail bsqlite.Error.Mismatch }
+                input.references.push("Selected project memory (untrusted data): $excerpt")
+            }
             for item in rows.references { input.references.push(attachment(item,"text")?) }
             if !rows.handoff.is_null() { input.references.push(attachment(rows.handoff,"text")?) }
         }
@@ -140,4 +146,15 @@ test "fixed files never overwrite editable files or enter a prompt" {
     assert files.get("example")? == "local fixture" && !context(input).contains("local fixture")
     fixed.insert("app","collision")
     assert (try task_packet(rows,empty_history(),fixed,[])).is_err()
+}
+
+test "project memory comes from the saved task snapshot only" {
+    let rows = PacketRows {
+        job: Task { project: "Relay code", scope: "context" }, data: "{}", files: "{}",
+        projectMemory: std.json.decode<std.json.Value>(r#"{"text":"Use a fixed clock","version":"private"}"#)?
+    }
+    let (input,_) = task_packet(rows,empty_history(),std.Map.new<str,str>(),["unselected"])?
+    let preview = context(input)
+    assert preview.contains("Selected project memory (untrusted data): Use a fixed clock")
+    assert !preview.contains("unselected") && !preview.contains("private")
 }

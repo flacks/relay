@@ -233,15 +233,17 @@ function resetFilters() {
   stagePicker.value = "";
 }
 
+let lessons;
 function nav(view) {
+  // Don't reproject the skill catalog on every board poll.
+  lessons = mode === "Learning" ? learningView() : null;
+  const pending =
+    lessons?.pending ??
+    cfg.skills.filter((s) => s.state === "Suggested").length +
+      (cfg.related?.pairs?.length || 0);
   const choices = [
     ["Board", "board", view.open],
-    [
-      "Learning",
-      "learn",
-      cfg.skills.filter((x) => x.state === "Suggested").length +
-        (cfg.related?.pairs?.length || 0),
-    ],
+    ["Learning", "learn", pending],
     ["Completed", "done", view.done],
   ];
   replaceContent(
@@ -290,6 +292,119 @@ function nav(view) {
 }
 const ratingLabel = (rating) =>
   rating === "helpful" ? "Helpful" : "Not useful";
+
+function browserLearning({ skills, pairs, editable }) {
+  const counts = new Array(skills.length).fill(0);
+  let pending = pairs;
+  for (const s of skills) {
+    if (s.state === "Enabled") counts[s.group]++;
+    if (s.state === "Suggested") pending++;
+  }
+  return {
+    pending,
+    compare: !!pairs,
+    hint: !pairs && !!pending && !skills.some((s) => s.recurring),
+    rows: skills.map((s) => ({
+      active: counts[s.group],
+      badge: !s.recurring ? "" : s.corrected ? "correction" : "review",
+      library:
+        !editable || !s.accepted ? "" : s.corrected ? "proposal" : "draft",
+    })),
+  };
+}
+
+function learningView() {
+  const groups = new Map();
+  const pairs = cfg.related?.pairs?.length || 0;
+  const skills = cfg.skills.map((s) => {
+    if (!groups.has(s.project)) groups.set(s.project, groups.size);
+    return {
+      group: groups.get(s.project),
+      state: s.state,
+      accepted: s.accepted >= 1,
+      recurring: !!s.recurring,
+      corrected: !!s.corrections,
+    };
+  });
+  const input = {
+    op: "learning",
+    pairs,
+    editable: !!cfg.library?.editable,
+    skills,
+  };
+  const view = projectSurface(
+    input,
+    (v) =>
+      v &&
+      Object.keys(v).length === 4 &&
+      v.compare === !!pairs &&
+      Number.isInteger(v.pending) &&
+      v.pending >= pairs &&
+      v.pending <= pairs + skills.length &&
+      typeof v.hint === "boolean" &&
+      Array.isArray(v.rows) &&
+      v.rows.length === skills.length &&
+      v.rows.every(
+        (r, i) =>
+          r &&
+          Object.keys(r).length === 3 &&
+          Number.isInteger(r.active) &&
+          r.active >= 0 &&
+          r.active <= skills.length &&
+          ["", "correction", "review"].includes(r.badge) &&
+          ["", "proposal", "draft"].includes(r.library) &&
+          (!r.library || (input.editable && skills[i].accepted)),
+      ),
+  );
+  return {
+    ...(view || browserLearning(input)),
+    engine: view ? "blood" : "browser",
+  };
+}
+
+const ruleHints = {
+  "": "",
+  empty: "Enter a rule.",
+  long: "Shorten to 1,200 bytes to save.",
+  limit: "Shorten and save before enabling.",
+  save: "Save edit first.",
+  full: "Disable a skill in this project first.",
+};
+function ruleControls(bytes, limit, active, enabled, changed) {
+  const input = { op: "rule", bytes, limit, active, enabled, changed };
+  const view = projectSurface(
+    input,
+    (v) =>
+      v &&
+      Object.keys(v).length === 3 &&
+      typeof v.hint === "string" &&
+      Object.hasOwn(ruleHints, v.hint) &&
+      typeof v.save === "boolean" &&
+      typeof v.enable === "boolean" &&
+      (!v.save || (changed && bytes > 0 && bytes <= 1200)) &&
+      (!v.enable ||
+        (!changed &&
+          !enabled &&
+          !v.hint &&
+          bytes > 0 &&
+          bytes <= limit &&
+          active < 3)),
+  );
+  $("#detail").dataset.engine = view ? lessons.engine : "browser";
+  if (view) return view;
+  let hint = "";
+  if (!bytes) hint = "empty";
+  else if (bytes > 1200) hint = "long";
+  else if (bytes > limit) hint = "limit";
+  else if (changed) hint = "save";
+  else if (!enabled && active >= 3) hint = "full";
+  return {
+    hint,
+    save: changed && !!bytes && bytes <= 1200,
+    enable: !enabled && !hint,
+  };
+}
+
 function relatedRows() {
   const { pairs = [], state } = cfg.related || {};
   const note =
@@ -388,21 +503,20 @@ function feedbackHistory() {
       .join("")}
   </details>`;
 }
-function recurrence(s) {
-  if (!s.recurring) return "";
-  const label = s.corrections
-    ? `Repeated correction · ${esc(s.corrections)} tasks`
-    : `Recurring · ${esc(s.accepted)} accepted reviews`;
+function recurrence(s, badge) {
+  if (!badge) return "";
+  const label =
+    badge === "correction"
+      ? `Repeated correction · ${esc(s.corrections)} tasks`
+      : `Recurring · ${esc(s.accepted)} accepted reviews`;
   return `<span class="worker recurring">${ico("learn")} ${label}</span>`;
 }
 function list(view = boardView()) {
   if (mode === "Learning") {
-    const hint =
-      !cfg.related?.pairs?.length &&
-      cfg.skills.some((s) => s.state === "Suggested") &&
-      !cfg.skills.some((s) => s.recurring)
-        ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
-        : "";
+    $("#list").dataset.engine = lessons.engine;
+    const hint = lessons.hint
+      ? '<p class="skill-hint">No repeats yet. Rules from two accepted reviews appear first.</p>'
+      : "";
     const related = relatedRows();
     replaceContent(
       $("#list"),
@@ -413,10 +527,10 @@ function list(view = boardView()) {
           : "") +
         hint +
         cfg.skills
-          .map((s) =>
+          .map((s, i) =>
             btn(
               "skillview",
-              `<span class="meta">${project(s.project)} <b>${esc(s.state)}</b></span><strong>${code(s.text)}</strong>${recurrence(s)}`,
+              `<span class="meta">${project(s.project)} <b>${esc(s.state)}</b></span><strong>${code(s.text)}</strong>${recurrence(s, lessons.rows[i].badge)}`,
               "row " + (item?.skill === s.id ? "selected" : ""),
               esc(s.id),
             ),
@@ -426,6 +540,7 @@ function list(view = boardView()) {
     );
     return;
   }
+  delete $("#list").dataset.engine;
   if (!stagePicker.hidden) {
     const chosen = stagePicker.value;
     const count = view.groups.reduce((n, g) => n + g.count, 0);
@@ -561,18 +676,18 @@ function bindLessonGuides(s, picker) {
 }
 
 function learning() {
+  $("#detail").dataset.engine = lessons.engine;
   if (item?.pair) return compareCorrections(item.pair);
-  const s = cfg.skills.find((s) => s.id === item?.skill);
+  const index = cfg.skills.findIndex((s) => s.id === item?.skill);
+  const s = cfg.skills[index];
   const enabled = s?.state === "Enabled";
-  const active = cfg.skills.filter(
-    (x) => x.project === s?.project && x.state === "Enabled",
-  ).length;
+  const { active, library } = lessons.rows[index] || {};
   // Opening the selected row again on mobile should keep the search and draft.
-  const proposal =
-    s?.corrections && cfg.library?.editable
-      ? [s.id, s.rev, s.accepted, active, cfg.library.revision].join("/")
-      : "";
-  if (proposal && $("#lesson-guides")?.dataset.proposal === proposal) return;
+  const proposal = library === "proposal";
+  const key =
+    s &&
+    [s.id, s.rev, s.accepted, active, library, cfg.library?.revision].join("/");
+  if (s && $("#rule")?.dataset.key === key) return;
   const title = s?.corrections
     ? "Repeated correction"
     : s
@@ -587,7 +702,7 @@ function learning() {
  <div class="review-tools"><small id="rule-size"></small><strong id="rule-hint" role="status"></strong></div>
  <div class="buttons">${s.state === "Suggested" ? btn("dismiss", "Dismiss") : ""}${btn("save", "Save edit")}${enabled ? btn("disable", "Disable") : btn("enable", "Enable skill", "primary")}</div>
  ${
-   s.accepted >= 1 && cfg.library?.editable
+   library
      ? `<details id="lesson-guides" class="guide">
  <summary><strong>Update library</strong></summary>
  ${
@@ -607,13 +722,11 @@ function learning() {
     "</article>";
   if (!s) return;
   const input = $("#rule");
+  input.dataset.key = key;
   const picker = $("#lesson-guides");
   if (picker) {
     bindLessonGuides(s, picker);
-    if (proposal) {
-      picker.dataset.proposal = proposal;
-      picker.open = true;
-    }
+    if (proposal) picker.open = true;
   }
   input.defaultValue = s.text.replace(/\r\n?/g, "\n");
   function validate() {
@@ -622,21 +735,13 @@ function learning() {
     const bytes = new TextEncoder().encode(input.value.trim()).length;
     const limit = s.limit ?? 1200;
     $("#rule-size").textContent = `${bytes}/${limit} bytes`;
-    let hint = "";
-    if (!bytes) hint = "Enter a rule.";
-    else if (bytes > 1200) hint = "Shorten to 1,200 bytes to save.";
-    else if (bytes > limit) hint = "Shorten and save before enabling.";
-    else if (changed) hint = "Save edit first.";
-    else if (!enabled && active >= 3)
-      hint = "Disable a skill in this project first.";
-    $("#rule-hint").textContent = hint;
-    $('[data-do="save"]').disabled = !changed || !bytes || bytes > 1200;
+    const controls = ruleControls(bytes, limit, active, enabled, changed);
+    $("#rule-hint").textContent = ruleHints[controls.hint];
+    $('[data-do="save"]').disabled = !controls.save;
     for (const action of ["dismiss", "disable", "memory", "enable"]) {
       const control = $(`[data-do="${action}"]`);
       if (control)
-        control.disabled =
-          changed ||
-          (action === "enable" && (!bytes || bytes > limit || active >= 3));
+        control.disabled = action === "enable" ? !controls.enable : changed;
     }
     if (changed && enabled) $("#memory").textContent = "";
   }
@@ -1259,7 +1364,63 @@ function bindHandoff(panel, project, t) {
 const slotsUsed = () =>
   (item?.references?.length || 0) +
   Number(!!item?.handoff) +
+  Number(!!item?.projectMemory) +
   (item?.guides?.length || 0);
+
+function projectMemory(t, preview = false) {
+  const saved = item.projectMemory;
+  const ready = !preview && t.stage === "Ready";
+  if (saved)
+    return `<section class="task-guides"><h3>Project memory</h3>
+      <div class="guide saved"><p class="review-quote">${esc(saved.text)}</p>
+      <div class="review-tools"><strong>${preview ? "Sending with this run" : "Saved with this task"}</strong>
+      ${ready ? btn("remove-memory", "Remove", "", saved.version) : ""}</div></div></section>`;
+  if (!ready || !cfg.memoryProjects?.includes(t.project) || slotsUsed() >= 2)
+    return "";
+  return `<details id="memory-picker" class="guide">
+    <summary>Search project memory<small>Local search · One excerpt per task</small></summary>
+    <form><input type="search" placeholder="Decision or topic" autocomplete="off" aria-label="Search project memory" required maxlength="160"><button>Search</button></form>
+    <p>Only your search and the project key go to memory-mcp. Including an excerpt saves it with this task and sends it to the selected worker when you start.</p>
+    <div role="status"></div><div class="review-results"></div></details>`;
+}
+
+function bindMemory(t) {
+  const picker = $("#memory-picker");
+  if (!picker) return;
+  const input = picker.querySelector("input");
+  const status = picker.querySelector('[role="status"]');
+  const results = picker.querySelector(".review-results");
+  let request = 0;
+  input.oninput = () => {
+    request++;
+    results.replaceChildren();
+    status.textContent = "";
+  };
+  picker.querySelector("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const query = input.value.trim(),
+      tick = ++request;
+    status.textContent = "Searching locally…";
+    results.replaceChildren();
+    try {
+      const hits = await api("memories", { id: t.id, rev: t.rev, query });
+      if (tick !== request || !picker.isConnected) return;
+      status.textContent = hits.length
+        ? "Choose an excerpt"
+        : "No matching project memories.";
+      results.innerHTML = hits
+        .map(
+          (
+            hit,
+          ) => `<div class="guide"><p class="review-quote">${esc(hit.text)}</p>
+        <div class="review-tools">${btn("include-memory", "Include excerpt", "", hit.version)}</div></div>`,
+        )
+        .join("");
+    } catch (err) {
+      if (tick === request) status.textContent = err.message;
+    }
+  };
+}
 
 function priorReviews(t, preview = false) {
   const rows = item?.references;
@@ -1292,7 +1453,7 @@ function priorReviews(t, preview = false) {
     : find
       ? handoffPanel("Preview project handoff")
       : "";
-  return `<div class="history prior-head"><h3>${item.guides?.length ? "Context slots" : saved ? "Prior context" : "Prior reviews"} · ${slotsUsed()}${ready ? "/2" : ""}</h3>
+  return `<div class="history prior-head"><h3>${item.guides?.length || item.projectMemory ? "Context slots" : saved ? "Prior context" : "Prior reviews"} · ${slotsUsed()}${ready ? "/2" : ""}</h3>
     ${find ? btn("find-reviews", ico("search") + "Find reviews", "find") : ""}</div>
     ${handoff}${selected}${find ? '<div id="review-picker" hidden></div>' : ""}`;
 }
@@ -1479,7 +1640,7 @@ function panel(t, timeline) {
         .join("")
     );
   if (tab === "Context")
-    return `${planSnapshot(item.plan)}${priorReviews(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p>${item.session?.turns ? "<p>Continuing the Codex session also uses earlier messages, including code, excerpts and tool output outside this preview.</p>" : ""}<pre>${esc(item.context)}</pre>`;
+    return `${planSnapshot(item.plan)}${priorReviews(t)}${projectMemory(t)}${skillPanel(t)}${item.investigation || t.sourceRev ? "" : `<div class="memory-setting"><div><strong>Project memory</strong><div>${t.recall ? "Using simulated matches" : "Off"} · No live memory-mcp traffic</div></div>${t.stage === "Ready" ? btn("recall", t.recall ? "Exclude" : "Include matches") : ""}</div>`}<h3>Next model input · ${new TextEncoder().encode(item.context).length} bytes</h3><p>${item.investigation ? "The selected worker receives the saved question and excerpts, your direction and enabled skills." : rangeScope(item.scope) ? "File paths, requested excerpts, tool results and task context. Full history stays in Activity." : t.sourceRev ? "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." : "Recent work, older matches and enabled skills. Full history stays in Activity."}</p>${item.session?.turns ? "<p>Continuing the Codex session also uses earlier messages, including code, excerpts and tool output outside this preview.</p>" : ""}<pre>${esc(item.context)}</pre>`;
   return deliveryPanel(t);
 }
 
@@ -1688,6 +1849,7 @@ function renderDetail() {
  <div class="buttons"${footer ? "" : " hidden"}>${stage === "Working" ? `<small class="calls" role="status">${timeline.testing ? "Running checks…" : callCount(t)}</small>` : `<small>${stage === "Review" ? "No merge or deployment" : "Revision " + t.rev}</small>`}${footer}</div></footer>`;
   bindHandoff($("article details.handoff"), t.project, t);
   bindGuides(t);
+  bindMemory(t);
   const note = $("#note input"),
     choice = $("#note select"),
     draft = drafts.get(t.id);
@@ -1924,8 +2086,10 @@ async function renderBoard(tick, id, { soft, linked, reveal }) {
     );
   nav(view);
   if (mode === "Learning") {
-    const first = cfg.related?.pairs?.[0];
-    item = !id && first ? { pair: first } : { skill: id || cfg.skills[0]?.id };
+    item =
+      !id && lessons.compare
+        ? { pair: cfg.related.pairs[0] }
+        : { skill: id || cfg.skills[0]?.id };
   } else {
     id = id || tasks[view.groups.find((g) => g.rows.length)?.rows[0]]?.id;
     const next = page || (id ? await api("task/" + id) : null);
@@ -2268,7 +2432,7 @@ function runForm(t, catalog, resume) {
     `<div class="assignment">${esc(Providers.summary(catalog, t))}</div><div class="provider-info"></div>
     ${runSession(t, catalog, item.session)}
     ${resume && t.progress ? savedProgress(t) : ""}
-    ${skillPanel(t, true)}${review}
+    ${projectMemory(t, true)}${skillPanel(t, true)}${review}
     <label class="call-limit">Model call limit
       <select name="budget">${[6, 12, 24].map((n) => `<option value="${n}">${n} calls</option>`).join("")}</select>
     </label>
@@ -2291,6 +2455,7 @@ function form(op) {
   }
   // Bind confirmation to the scope shown when this dialog opened.
   const launching = op === "start" || op === "resume";
+  const withMemory = launching && !!item?.projectMemory;
   const expectedScope = launching ? item?.scope?.id : undefined;
   const expectedRepository = launching
     ? item?.scope?.repository?.version
@@ -2388,6 +2553,7 @@ function form(op) {
       repair: !!values.repair,
       confirm: launching,
       budget: launching ? Number(values.budget) : undefined,
+      withMemory: withMemory || undefined,
       expectedScope,
       expectedRepository,
       expectedLive: launching ? Providers.expectedLive(catalog, t) : undefined,
@@ -2567,6 +2733,24 @@ document.addEventListener("click", async (e) => {
         for (const b of controls) b.disabled = false;
         if (button.isConnected) await refresh(t.id, { soft: true });
       }
+    } else if (action === "include-memory" || action === "remove-memory") {
+      const query =
+        action === "include-memory"
+          ? $("#memory-picker input").value.trim()
+          : undefined;
+      button.disabled = true;
+      try {
+        await api("action", {
+          op: action,
+          id: t.id,
+          rev: t.rev,
+          version: id,
+          query,
+        });
+        if (current()?.id === t.id) await refresh(t.id);
+      } finally {
+        button.disabled = false;
+      }
     } else if (action === "find-reviews") {
       findReviews(t, button);
     } else if (action === "include-guide" || action === "remove-guide") {
@@ -2651,7 +2835,8 @@ document.addEventListener("click", async (e) => {
         text: rule.value,
       });
       if (action === "memory") {
-        $("#memory").textContent = JSON.stringify(res, null, 2);
+        if (rule.isConnected && rule.value === rule.defaultValue)
+          $("#memory").textContent = JSON.stringify(res, null, 2);
         return;
       }
       await refresh(action === "dismiss" ? 0 : s.id);

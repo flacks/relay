@@ -1,4 +1,4 @@
-"""One private pipe per live Strata, SubQ or embedding request."""
+"""One private pipe per live Strata, SubQ, memory or embedding request."""
 
 import json
 import os
@@ -12,13 +12,13 @@ BINARY = next(
 
 
 def request(worker, payload):
-    if not BINARY or worker not in ("strata", "subq", "embed"):
+    if not BINARY or worker not in ("strata", "subq", "embed", "memory"):
         raise ValueError("Provider client unavailable.")
     url = os.environ.get("RELAY_" + worker.upper() + "_URL")
     if not url:
         raise ValueError("Provider configuration unavailable.")
     env = {"PATH": os.environ.get("PATH", os.defpath)}
-    if worker != "embed":
+    if worker in ("strata", "subq"):
         env["CREDENTIALS_DIRECTORY"] = os.environ.get("CREDENTIALS_DIRECTORY", "")
     try:
         data = json.dumps(
@@ -33,7 +33,7 @@ def request(worker, payload):
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=15 if worker == "embed" else 155,
+            timeout={"embed": 15, "memory": 25}.get(worker, 155),
             check=True,
         )
         return json.loads(result.stdout)

@@ -2,7 +2,7 @@ namespace provider
 
 // Curl's quoted config format interprets backslashes. Escape those first
 // so JSON escapes reach the server intact. Each option occupies one line.
-priv fn quoted(text: str) -> str fails { Unavailable } {
+fn quoted(text: str) -> str fails { Unavailable } {
     for c in text.chars() {
         if c < 32 || c == 127 { fail Unavailable {} }
     }
@@ -58,8 +58,14 @@ priv fn post(url: str, token: str, body: str, embedding: bool) -> str
     } else if url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/") {
         "=http"
     } else { fail Unavailable {} }
+    curl(config,protocol,seconds,limit)?
+}
+
+// Endpoints, headers and request data travel only on stdin.
+fn curl(config: str, protocol: str, seconds: u64, limit: u64) -> str
+    needs { std.sys.Process } fails { Unavailable } {
     let cmd = std.sys.command("curl")
-    cmd.args = ["-q","--noproxy","*","--globoff","--proto",protocol,
+    cmd.args = ["-q","--noproxy","*","--globoff","--proto",protocol.clone(),
         "--max-time","$seconds","--silent","--fail","--max-filesize","$limit",
         "--config","-","--write-out","%{response_code}"]
     cmd.env = .Some([])

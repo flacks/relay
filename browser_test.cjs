@@ -30,6 +30,50 @@ const assert = require("node:assert/strict");
       );
       assert.deepEqual(over, [], String(width) + "px " + over.join(","));
     };
+    if (process.argv[3] === "--memory") {
+      const id = Number(process.argv[4]);
+      const queries = [],
+        changes = [];
+      p.on("request", (req) => {
+        const path = new URL(req.url()).pathname;
+        if (path === "/api/memories") queries.push(req.postDataJSON());
+        if (path === "/api/action") changes.push(req.postDataJSON().op);
+      });
+      await viewport(320);
+      await p.locator(`#list [data-do="open"][data-id="${id}"]`).click();
+      await button("Context").click();
+      const picker = p.locator("#memory-picker");
+      const context = p.locator("article > pre");
+      await picker.locator("summary").click();
+      await picker.locator("input").fill("timer tests");
+      assert.deepEqual(queries, []);
+      await picker.locator("button").click();
+      const hit = picker.locator(".review-quote");
+      await hit.waitFor();
+      const excerpt = await hit.innerText();
+      assert.match(excerpt, /<b>fixed clocks<\/b>/);
+      assert.doesNotMatch(await context.innerText(), /fixed clocks/);
+      await viewport(320);
+      await picker.locator('[data-do="include-memory"]').click();
+      const remove = p.locator('[data-do="remove-memory"]');
+      await remove.waitFor();
+      assert.ok((await context.innerText()).includes(excerpt));
+      assert.equal(await picker.count(), 0);
+      await button("Start worker").click();
+      const sending = p.locator("#fields .task-guides");
+      assert.match(await sending.innerText(), /Sending with this run/);
+      assert.equal(await sending.locator(".review-quote").innerText(), excerpt);
+      await viewport(320);
+      await button("Cancel").click();
+      await remove.click();
+      await picker.waitFor();
+      assert.doesNotMatch(await context.innerText(), /fixed clocks/);
+      assert.deepEqual(queries, [{ id, rev: 0, query: "timer tests" }]);
+      assert.deepEqual(changes, ["include-memory", "remove-memory"]);
+      assert.deepEqual(errors, []);
+      console.log("Project memory search, disclosure and removal passed");
+      return;
+    }
     const catalog = await p.evaluate(async () =>
       (await fetch("/api/providers")).json(),
     );

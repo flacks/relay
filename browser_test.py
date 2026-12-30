@@ -5,16 +5,22 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import host
 import library_git
 from git_project import git
 from test_git_review import replay
-from test_retrieval import action, view
+from test_retrieval import PROJECT, action, view
 
 os.environ["RELAY_STRATA"] = "mock"
-for key in ("RELAY_CODEX_SOCKET", "RELAY_SUBQ_URL", "RELAY_MATRIX_SOCKET"):
+for key in (
+    "RELAY_CODEX_SOCKET",
+    "RELAY_SUBQ_URL",
+    "RELAY_MATRIX_SOCKET",
+    "RELAY_MEMORY_URL",
+    "RELAY_MEMORY_PROJECTS",
+):
     os.environ.pop(key, None)
 with tempfile.TemporaryDirectory() as tmp:
     host.DB = Path(tmp) / "state.sqlite3"
@@ -161,3 +167,34 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert host.read("/api/settings")["skills"] == lessons
         assert not git(repo, "status", "--porcelain")
+
+        # Register one throwaway snapshot for this browser run only. The
+        # adapter must see exactly the search and the inclusion recheck.
+        bundle = {
+            "project": PROJECT,
+            "profile": "files",
+            "revision": "a" * 40,
+            "files": {"guide.md": "Original\n"},
+        }
+        with (
+            patch.dict(host.PROJECT_BUNDLES, {PROJECT: bundle}),
+            patch.dict(
+                os.environ,
+                RELAY_MEMORY_URL="http://127.0.0.1:1/mcp",
+                RELAY_MEMORY_PROJECTS=json.dumps({PROJECT: "demo.docs"}),
+            ),
+            patch.object(
+                host.provider_http,
+                "request",
+                return_value=["Use <b>fixed clocks</b> in " + "a" * 100],
+            ) as lookup,
+            patch.object(host, "work") as worker,
+        ):
+            card = host.change(host.cli(["add", PROJECT, "Review the manual"]))
+            subprocess.run([*test, "--memory", str(card["id"])], check=True, timeout=30)
+            worker.assert_not_called()
+            expected = call("memory", {"project": "demo.docs", "query": "timer tests"})
+            assert lookup.call_args_list == [expected, expected]
+            final = view(card)
+            assert final["task"]["stage"] == "Ready" and "projectMemory" not in final
+            assert "fixed clocks" not in final["context"]

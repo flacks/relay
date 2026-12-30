@@ -59,13 +59,14 @@ priv fn packet_rows(mut db: bsqlite.Database, job: Task, move data: str, move fi
     } else {
         documents(mut db, "SELECT snapshot FROM task_guides WHERE task=? ORDER BY skill", id)?
     }
+    let projectMemory = optional_row(mut db, "SELECT snapshot FROM task_memories WHERE task=?", id)?
     let references = documents(mut db, "SELECT snapshot FROM task_references WHERE task=? ORDER BY source", id)?
     let handoff = optional_row(mut db, "SELECT snapshot FROM task_handoffs WHERE task=?", id)?
     let plan = optional_row(mut db, "SELECT json_object('rev',rev,'brief',brief,'title',title) FROM task_plans WHERE task=?", id)?
     let investigation = if job.project == "Relay" {
         optional_row(mut db, "SELECT data FROM investigations WHERE task=?", id)?
     } else { std.json.Value.Null }
-    PacketRows { job:job.clone(), data, files, guides, references, plan, handoff, investigation }
+    PacketRows { job:job.clone(), data, files, guides, references, projectMemory, plan, handoff, investigation }
 }
 
 priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRows, before: i64)
@@ -197,6 +198,7 @@ priv struct TaskView {
     scope: std.json.Value
     scopeRequest: std.json.Value
     guides: Vec<std.json.Value>
+    projectMemory: std.json.Value
     references: Option<Vec<std.json.Value>>
     plan: std.json.Value
     handoff: std.json.Value
@@ -220,7 +222,7 @@ priv fn present(move rows: Inspection, move resolved: Resolved) -> str fails { b
     let preview = context(input)
     let view = TaskView {
         task: data, session: rows.session, scope: resolved.scope, scopeRequest: rows.scopeRequest,
-        guides: rows.packet.guides,
+        guides: rows.packet.guides, projectMemory: rows.packet.projectMemory,
         references: if code { .Some(rows.packet.references) } else { .None },
         plan: rows.packet.plan, handoff: if code { rows.packet.handoff } else { .Null },
         files, investigation: rows.packet.investigation, readonly: input.readonly,

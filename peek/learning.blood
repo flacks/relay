@@ -1,0 +1,121 @@
+namespace preview
+
+// Skills stay in the server's ranked order. Project slots are local to this
+// snapshot. No task IDs, evidence, saved rules or drafts cross the edit plane.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Lesson {
+    group: u64
+    state: str
+    accepted: bool
+    recurring: bool
+    corrected: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LearningRequest { op: str, pairs: u32, editable: bool, skills: Vec<Lesson> }
+
+@derive(std.Json)
+struct LessonRow { active: u64, badge: str, library: str }
+
+@derive(std.Json)
+struct Learning { pending: u64, compare: bool, hint: bool, rows: Vec<LessonRow> = [] }
+
+fn learning_projection(data: [u8]) -> Option<Learning> {
+    let req = std.json.decode_bytes<LearningRequest>(data) catch { _ => return .None }
+    if req.op != "learning" { return .None }
+    let counts = Vec.filled<u64>(req.skills.len(), 0)
+    let pending = req.pairs.to_u64()
+    let repeats = false
+    for skill in req.skills {
+        if skill.group >= counts.len() { return .None }
+        match skill.state {
+            "Suggested" => pending += 1,
+            "Enabled" => counts[skill.group] += 1,
+            "Disabled" => {},
+            _ => return .None
+        }
+        if skill.recurring { repeats = true }
+    }
+    let compare = req.pairs > 0
+    let view = Learning { pending, compare, hint: !compare && pending > 0 && !repeats }
+    for skill in req.skills {
+        let badge = if !skill.recurring { "" } else if skill.corrected { "correction" } else { "review" }
+        let library = if !req.editable || !skill.accepted { "" }
+            else if skill.corrected { "proposal" } else { "draft" }
+        view.rows.push(LessonRow { active: counts[skill.group], badge, library })
+    }
+    .Some(view)
+}
+
+// A project can have a lower activation limit than the saved draft limit.
+// Enabling, dismissing and previewing always use the saved version.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RuleRequest {
+    op: str
+    bytes: u64
+    limit: u64
+    active: u64
+    enabled: bool
+    changed: bool
+}
+
+@derive(std.Json)
+struct RuleControls { hint: str, save: bool, enable: bool }
+
+fn rule_projection(data: [u8]) -> Option<RuleControls> {
+    let req = std.json.decode_bytes<RuleRequest>(data) catch { _ => return .None }
+    if req.op != "rule" || req.limit == 0 || req.limit > 1200 { return .None }
+    let hint = if req.bytes == 0 { "empty" }
+        else if req.bytes > 1200 { "long" }
+        else if req.bytes > req.limit { "limit" }
+        else if req.changed { "save" }
+        else if !req.enabled && req.active >= 3 { "full" }
+        else { "" }
+    let save = req.changed && req.bytes > 0 && req.bytes <= 1200
+    let enable = !req.enabled && hint.is_empty()
+    .Some(RuleControls { hint, save, enable })
+}
+
+test "project counts, priorities and library evidence are independent" {
+    let raw = r#"{"op":"learning","pairs":1,"editable":true,"skills":[
+        {"group":0,"state":"Suggested","accepted":true,"recurring":true,"corrected":true},
+        {"group":1,"state":"Suggested","accepted":false,"recurring":false,"corrected":false},
+        {"group":0,"state":"Enabled","accepted":true,"recurring":true,"corrected":false},
+        {"group":0,"state":"Disabled","accepted":true,"recurring":false,"corrected":false}]}"#
+    let .Some(view) = learning_projection(raw) else { assert false; return }
+    assert view.pending == 3 && view.compare && !view.hint
+    assert view.rows[0].active == 1 && view.rows[1].active == 0
+    assert view.rows[0].badge == "correction" && view.rows[0].library == "proposal"
+    assert view.rows[1].badge.is_empty() && view.rows[1].library.is_empty()
+    assert view.rows[2].badge == "review" && view.rows[2].library == "draft"
+    let once = raw.replace("\"pairs\":1","\"pairs\":0").replace(":true",":false")
+    let .Some(single) = learning_projection(once) else { assert false; return }
+    assert single.pending == 2 && single.hint && !single.compare
+    assert single.rows[0].library.is_empty()
+    assert learning_projection(raw.replace("Disabled","Dismissed")).is_none()
+    assert learning_projection(raw.replace("\"group\":1","\"group\":4")).is_none()
+    assert learning_projection(raw.replace("\"group\":1","\"group\":1,\"text\":\"rule\"")).is_none()
+}
+
+test "edits cannot enable an unsaved or oversized rule" {
+    let data = r#"{"op":"rule","bytes":360,"limit":360,"changed":false,"enabled":false,"active":2}"#
+    let s = Model {}
+    assert snapshot(mut s,data)
+    let controls = std.json.decode<RuleControls>(s.output)?
+    assert controls.enable && !controls.save && controls.hint.is_empty()
+    let changed = data.replace("\"changed\":false","\"changed\":true")
+    for (input, hint, save) in [(changed.clone(),"save",true),
+        (changed.replace("360,\"limit","361,\"limit"),"limit",true),
+        (changed.replace("360,\"limit","1201,\"limit"),"long",false),
+        (changed.replace("360,\"limit","0,\"limit"),"empty",false),
+        (data.replace(":2}",":3}"),"full",false)] {
+        let .Some(state) = rule_projection(input) else { assert false; return }
+        assert state.hint == hint && state.save == save && !state.enable
+    }
+    let saved = s.output.clone()
+    assert !snapshot(mut s,data.replace("\"bytes\"","\"draft\":\"secret\",\"bytes\""))
+    assert s.output == saved
+}

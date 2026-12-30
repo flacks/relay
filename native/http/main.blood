@@ -96,6 +96,7 @@ fn run() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process 
     let bytes = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail Unavailable {} }
     let raw = bytes.to_str() catch { _ => fail Unavailable {} }
     let job = std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+    if job.worker == "memory" { return memory_search(job)? }
     let embedding = job.worker == "embed"
     if !permitted(job.url,embedding) { fail Unavailable {} }
     if embedding { return embed(job)? }

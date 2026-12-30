@@ -57,7 +57,9 @@ subsequent request succeeds.
 page, the worker context window, notification previews and review state
 in one read transaction. Send a JSON line with `id` and optional `before`.
 After closing SQLite the worker asks the host to validate the project,
-resolve fixed files and look up memory if requested. Both the preview
+resolve fixed files and supply simulated recall for demos. Project memory
+comes from a frozen task attachment. Reading the task never calls MCP.
+Both the preview
 and the running worker use [the same context builder](worker/packet.blood).
 The final `done` reply contains the view or a task error. A saved session
 shows its model, mode and turn count. Only the private run exchange
@@ -260,12 +262,12 @@ Codex route with an unavailable client stays unavailable. Offline simulation
 does not require the client. The wire tests use disposable sockets and
 scripted responses, with no sign-in or model requests.
 
-## Strata, SubQ and local embeddings
+## Strata, SubQ, local embeddings and memory
 
 ```sh
 mkdir -p build
 (cd native/http && blood check && blood test && blood build --release -o ../../build/relay-http)
-python3 -m unittest test_http test_learning
+python3 -m unittest test_http test_learning test_memory
 ```
 
 The host passes the configured URL and one request to `relay-http` over a
@@ -279,3 +281,11 @@ HTTPS or literal IPv4 loopback. The client ignores curl configuration files
 and proxy variables, rejects redirects and accepts only successful, bounded
 JSON replies. A failed live request stops there. Tests use disposable HTTP
 listeners on loopback and temporary credentials.
+
+For [project memory](../PROJECTS.md#search-project-memory), the same binary
+uses a fixed search operation on loopback. Session setup, search and
+cleanup run in the helper without chat credentials. It checks the response
+ID, project and active status before returning bounded text. Unselected
+matches are never added to the task. The host verifies the selection
+against a fresh search, then checks the task revision in the transaction
+that saves the excerpt. The worker reads this snapshot on every turn.

@@ -97,12 +97,15 @@ def slots(c, tid):
     return c.execute(
         """SELECT (SELECT count(*) FROM task_references WHERE task=?1)
         + (SELECT count(*) FROM task_handoffs WHERE task=?1)
+        + (SELECT count(*) FROM task_memories WHERE task=?1)
         + (SELECT count(*) FROM task_guides WHERE task=?1)""",
         (tid,),
     ).fetchone()[0]
 
 
 def init(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS task_memories(
+        task INTEGER PRIMARY KEY REFERENCES tasks(id), snapshot TEXT NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS task_guides(
         task INTEGER REFERENCES tasks(id), skill TEXT, snapshot TEXT NOT NULL,
         PRIMARY KEY(task,skill))""")

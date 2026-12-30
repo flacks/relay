@@ -197,7 +197,13 @@ FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_F
 
 # Curated paths through the code, checked against the selected commit during export.
 # Retired files can appear in previous snapshots only.
-PREVIOUS_FILES = [*FILES, "cadence_check.py", "subq_checks.py"]
+PREVIOUS_FILES = [
+    *FILES,
+    "cadence_check.py",
+    "subq_checks.py",
+    "reviews.py",
+    "continuity.py",
+]
 
 ROUTES = {
     "Worker run": [

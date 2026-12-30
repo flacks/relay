@@ -177,6 +177,8 @@ class Source(unittest.TestCase):
             self.assertIn(path, latest)
         self.assertNotIn("build/tools.json", latest)
         self.assertNotIn("cadence_check.py", latest)
+        self.assertNotIn("reviews.py", latest)
+        self.assertNotIn("continuity.py", latest)
         self.assertNotIn("subq_checks.py", latest)
 
     def test_private_preview(self):
@@ -188,6 +190,8 @@ class Source(unittest.TestCase):
                 {"path": "source.blood", "text": "private unchanged"},
                 {"path": "web/source.js", "text": "private removed"},
                 {"path": "cadence_check.py", "text": "private retired"},
+                {"path": "reviews.py", "text": "private reviews"},
+                {"path": "continuity.py", "text": "private handoffs"},
             ],
         }
         now = {
@@ -208,6 +212,8 @@ class Source(unittest.TestCase):
             "unchanged source.blood",
             "removed web/source.js",
             "removed cadence_check.py",
+            "removed reviews.py",
+            "removed continuity.py",
             "added source_ask.py",
         ]:
             self.assertIn(row, summary.splitlines())

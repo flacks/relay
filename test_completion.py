@@ -83,8 +83,8 @@ class Completion(unittest.TestCase):
                 expectedScope=self.card["scope"],
                 session="save" if op == "start" else "continue",
             )
-        with host.transaction() as db:
-            return host.last_start(db, self.tid)
+        with board.read() as db:
+            return board.last_start(db, self.tid)
 
     def drive(self, *steps, expected_turn=None):
         thread = str(uuid4())
@@ -98,7 +98,7 @@ class Completion(unittest.TestCase):
             self.assertEqual(
                 (call.kwargs["thread_id"], call.kwargs["last_turn"]), previous[1:]
             )
-        with host.transaction() as db:
+        with board.read() as db:
             head = db.execute(
                 "SELECT thread, turn, turns FROM codex_sessions WHERE task=?",
                 (self.tid,),
@@ -114,7 +114,7 @@ class Completion(unittest.TestCase):
         ).splitlines()
 
     def assert_effects(self, detail, reason, *, receipt=False, lesson=False):
-        with host.transaction() as db:
+        with board.read() as db:
             rows = list(db.execute("SELECT run,result FROM git_reviews"))
             self.assertEqual(
                 [(r[0], json.loads(r[1])) for r in rows],
@@ -201,8 +201,8 @@ class Completion(unittest.TestCase):
         host.work(self.tid, self.run_id)
         detail = view(self.card)
         self.assertEqual(detail["task"]["stage"], "Blocked")
-        with host.transaction() as db:
-            self.assertIsNone(host.session_head(db, self.tid))
+        with board.read() as db:
+            self.assertIsNone(board.session_head(db, self.tid))
         self.assertFalse(
             {"history", "evidence"} & {e["kind"] for e in detail["events"]}
         )
@@ -229,8 +229,8 @@ class Completion(unittest.TestCase):
         self.assertNotIn("superseded result", json.dumps(detail))
         self.assertIn("Direction changed", json.dumps(detail["events"]))
         self.assertNotIn("history", [e["kind"] for e in detail["events"]])
-        with host.transaction() as db:
-            head = host.session_head(db, self.tid)
+        with board.read() as db:
+            head = board.session_head(db, self.tid)
             self.assertEqual((head["turns"], head["turn"]), (1, accepted))
         self.assert_effects(detail, "Intervention required")
 
@@ -249,8 +249,8 @@ class Completion(unittest.TestCase):
         self.assertEqual(detail["session"]["mode"], "fork")
         self.assertFalse(detail["previews"])
         self.assertFalse(self.refs())
-        with host.transaction() as db:
-            self.assertGreater(host.last_start(db, self.tid), self.run_id)
+        with board.read() as db:
+            self.assertGreater(board.last_start(db, self.tid), self.run_id)
             self.assertEqual(
                 db.execute("SELECT task FROM matrix_runs").fetchone()[0], self.tid
             )

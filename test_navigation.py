@@ -24,8 +24,8 @@ CHANGES = [
 
 def replay(tid, edits, read="src/"):
     with board.write() as c:
-        board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
-        run = host.last_start(c, tid)
+        board.apply(c, board.task(c, tid), "start", confirm=True, edit=True)
+        run = board.last_start(c, tid)
     steps = [
         {"action": "history"},
         {"action": "search", "query": "shipping_cents"},
@@ -87,9 +87,9 @@ class Navigation(unittest.TestCase):
     def test_recover_a_stale_checkout_edit_on_the_last_available_attempt(self):
         tid = self.tid
         with board.write() as c:
-            board.apply(c, host.task(c, tid), "assign", **host.adapters.LOCAL)
-            board.apply(c, host.task(c, tid), "start", edit=True, repair=True)
-            run = host.last_start(c, tid)
+            board.apply(c, board.task(c, tid), "assign", **host.adapters.LOCAL)
+            board.apply(c, board.task(c, tid), "start", edit=True, repair=True)
+            run = board.last_start(c, tid)
 
         def replies():
             yield {"action": "history"}

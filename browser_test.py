@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.environ.get("RELAY_TEST_SOURCE"):
         host.SOURCE = host.load_source(Path(os.environ["RELAY_TEST_SOURCE"]))
     with board.write() as c:
-        t = host.task(c, 1)
+        t = board.task(c, 1)
         t = board.apply(c, t, "start")["task"]
         board.apply(
             c, t, "answer", text=json.dumps({"action": "finish", "summary": "Ready."})
@@ -75,8 +75,8 @@ with tempfile.TemporaryDirectory() as tmp:
     def recheck(tid):
         # The first run's edit is still present. Recheck it in a fresh run.
         with board.write() as c:
-            board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
-            run = host.last_start(c, tid)
+            board.apply(c, board.task(c, tid), "start", confirm=True, edit=True)
+            run = board.last_start(c, tid)
         reply = {
             "action": "finish",
             "summary": "Verified the clock.",

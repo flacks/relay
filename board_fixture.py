@@ -1,9 +1,22 @@
-"""Stage synthetic task events inside a disposable test board transaction."""
+"""Inspect disposable boards and stage synthetic task events for tests."""
 
+import json
 import sqlite3
 from contextlib import closing, contextmanager
 
 import host
+
+
+@contextmanager
+def read():
+    """Inspect a consistent snapshot without creating or changing the fixture."""
+    path = host.DB.absolute().as_uri() + "?mode=ro"
+    with closing(
+        sqlite3.connect(path, uri=True, timeout=8, isolation_level=None)
+    ) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        yield db
 
 
 @contextmanager
@@ -14,6 +27,32 @@ def write():
         db.execute("BEGIN IMMEDIATE")
         yield db
         db.commit()
+
+
+def task(c, tid):
+    row = c.execute("SELECT data FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row:
+        raise ValueError("Unknown task")
+    return host.decode_task(row[0])
+
+
+def last_start(c, tid):
+    return c.execute(
+        "SELECT max(seq) FROM events WHERE task=? AND kind='started'", (tid,)
+    ).fetchone()[0]
+
+
+def receipt(c, run):
+    row = c.execute("SELECT result FROM git_reviews WHERE run=?", (run,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def session_head(c, tid):
+    row = c.execute(
+        "SELECT task,model,thread,turn,turns,mode FROM codex_sessions WHERE task=?",
+        (tid,),
+    ).fetchone()
+    return dict(row) if row else None
 
 
 def event(c, tid, kind, text):

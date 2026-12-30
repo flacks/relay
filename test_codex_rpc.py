@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import adapters
+import board_fixture as board
 import codex_rpc
 import host
 from codex_rpc import Unavailable
@@ -300,9 +301,9 @@ class SavedTurns(unittest.TestCase):
                 )
             job = launch.call_args.kwargs
             job["target"](*job["args"])
-            with host.transaction() as db:
-                task = host.task(db, card["id"])
-                head = host.session_head(db, card["id"])
+            with board.read() as db:
+                task = board.task(db, card["id"])
+                head = board.session_head(db, card["id"])
             if cancel:
                 self.assertTrue(task["paused"])
                 self.assertIsNone(head)

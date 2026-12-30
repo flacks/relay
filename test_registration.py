@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -193,8 +192,8 @@ class Registration(unittest.TestCase):
                         "repair": True,
                     }
                 )
-            with host.transaction() as c:
-                run = host.last_start(c, tid)
+            with board.read() as c:
+                run = board.last_start(c, tid)
             with (
                 patch.object(
                     host, "completion", side_effect=map(json.dumps, replies)
@@ -280,11 +279,13 @@ class SelectedFiles(unittest.TestCase):
                 WHEN (SELECT count(*) FROM matrix_outbox)=1
                 BEGIN SELECT raise(ABORT,'simulated interruption'); END""")
         host.init(recover=False)
-        with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
+        with self.assertRaises(
+            (subprocess.CalledProcessError, host.worker_pipe.Rejected)
+        ):
             host.init()
         with board.write() as c:
             for card in (a, b):
-                self.assertEqual(host.task(c, card["id"])["stage"], "Working")
+                self.assertEqual(board.task(c, card["id"])["stage"], "Working")
             self.assertEqual(
                 c.execute("SELECT count(*) FROM matrix_runs").fetchone()[0], 2
             )
@@ -300,13 +301,13 @@ class SelectedFiles(unittest.TestCase):
             c.execute("DROP TRIGGER reject_last")
         host.init()
         host.init()
-        with host.transaction() as c:
-            self.assertEqual(host.task(c, 2)["stage"], "Ready")
+        with board.read() as c:
+            self.assertEqual(board.task(c, 2)["stage"], "Ready")
             self.assertEqual(
                 c.execute("SELECT count(*) FROM matrix_outbox").fetchone()[0], 2
             )
             for card in (a, b):
-                self.assertTrue(host.task(c, card["id"])["paused"])
+                self.assertTrue(board.task(c, card["id"])["paused"])
                 rows = c.execute(
                     "SELECT seq FROM events WHERE task=? AND kind='paused'",
                     (card["id"],),
@@ -379,8 +380,8 @@ class SelectedFiles(unittest.TestCase):
                     "edit": bool(edits),
                 }
             )
-        with host.transaction() as c:
-            run = host.last_start(c, tid)
+        with board.read() as c:
+            run = board.last_start(c, tid)
         replies = ([{"action": "patch", "edits": edits}] if edits else []) + [
             {"action": "finish", "summary": "Fixture report"}
         ]
@@ -407,8 +408,8 @@ class SelectedFiles(unittest.TestCase):
         )
         with patch.object(host.threading, "Thread"):
             host.change({**start, "edit": edit})
-        with host.transaction() as c:
-            run = host.last_start(c, tid)
+        with board.read() as c:
+            run = board.last_start(c, tid)
         with patch.object(
             host, "completion", side_effect=map(json.dumps, replies)
         ) as model:
@@ -525,7 +526,7 @@ class SelectedFiles(unittest.TestCase):
         self.assertEqual(inspect(ready)["files"], targets)
 
     def scope_rows(self):
-        with host.transaction() as db:
+        with board.read() as db:
             return {
                 name: db.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()
                 for name in (
@@ -543,7 +544,9 @@ class SelectedFiles(unittest.TestCase):
             db.execute("""CREATE TRIGGER reject_approval BEFORE INSERT ON events
                 WHEN NEW.kind='scope-approved'
                 BEGIN SELECT raise(ABORT,'test'); END""")
-        with self.assertRaises((subprocess.CalledProcessError, sqlite3.IntegrityError)):
+        with self.assertRaises(
+            (subprocess.CalledProcessError, host.worker_pipe.Rejected)
+        ):
             host.change(decision)
         self.assertEqual(self.scope_rows(), before)
         with board.write() as db:
@@ -749,8 +752,8 @@ class SelectedFiles(unittest.TestCase):
             )
             with patch.object(host.threading, "Thread"):
                 host.change({**start, "edit": True})
-            with host.transaction() as c:
-                run = host.last_start(c, tid)
+            with board.read() as c:
+                run = board.last_start(c, tid)
             edits = [{"path": "web/ui.json", "before": "1", "after": "24"}]
             if forbidden:
                 edits.append({"path": "src/grid.ts", "before": "24", "after": "32"})
@@ -941,8 +944,8 @@ class RangeTasks(unittest.TestCase):
             start["edit"] = True
         with patch.object(host.threading, "Thread"):
             host.change({**start, "repair": repair})
-        with host.transaction() as c:
-            run = host.last_start(c, tid)
+        with board.read() as c:
+            run = board.last_start(c, tid)
         with patch.object(
             host, "completion", side_effect=map(json.dumps, steps)
         ) as worker:

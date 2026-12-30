@@ -70,7 +70,7 @@ class SourceTask(unittest.TestCase):
         tid = task["id"]
         with board.write() as c:
             board.apply(c, task, "start", edit=True, confirm=True, repair=repair)
-            run = host.last_start(c, tid)
+            run = board.last_start(c, tid)
         with patch.object(
             host, "completion", side_effect=map(json.dumps, replies)
         ) as model:
@@ -259,7 +259,7 @@ class SourceTask(unittest.TestCase):
         tid = card["id"]
         with board.write() as c:
             board.apply(c, card, "start", confirm=True)
-            run = host.last_start(c, tid)
+            run = board.last_start(c, tid)
         with patch.object(host, "completion", return_value=json.dumps(FINISH)):
             host.work(tid, run)
         result = host.read(f"/api/task/{tid}")

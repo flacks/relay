@@ -322,7 +322,7 @@ class Providers(unittest.TestCase):
             thread.join(5)
             self.assertEqual(responses, [("no-store", result)])
         wake.assert_called_once_with()
-        with host.transaction() as c:
+        with fixture.read() as c:
             self.assertEqual(
                 [
                     r[0]

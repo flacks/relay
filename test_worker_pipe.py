@@ -1,6 +1,5 @@
 """Exercise the private worker protocol with disposable Python children."""
 
-import sqlite3
 import sys
 import tempfile
 import textwrap
@@ -87,8 +86,8 @@ class Pipe(unittest.TestCase):
 
     def test_early_exit_and_failed_final_exit(self):
         for code, error in [
-            (3, sqlite3.IntegrityError),
-            (75, sqlite3.OperationalError),
+            (3, worker_pipe.Rejected),
+            (75, worker_pipe.Busy),
             (0, ValueError),
         ]:
             child = self.child(f"read(); sys.exit({code})")
@@ -96,7 +95,7 @@ class Pipe(unittest.TestCase):
                 send({})
         with (
             self.child("""read(); print('{"op":"done"}'); sys.exit(3)""") as send,
-            self.assertRaises(sqlite3.IntegrityError),
+            self.assertRaises(worker_pipe.Rejected),
         ):
             send({})
 

@@ -42,7 +42,7 @@ def review(card, link="peek/README.md"):
     tid = card["id"]
     with board.write() as c:
         board.apply(c, card, "start", edit=True, confirm=True)
-        run = host.last_start(c, tid)
+        run = board.last_start(c, tid)
     replies = [
         {
             "action": "patch",
@@ -101,7 +101,7 @@ class Documentation(unittest.TestCase):
                 self.assertTrue(line.endswith(b"\n"))
                 self.assertEqual(json.loads(line), expected)
                 with board.write() as c:
-                    self.assertEqual(host.task(c, 1), result["task"])
+                    self.assertEqual(board.task(c, 1), result["task"])
                 conn.sendall(reply)
             send.join(5)
             self.assertFalse(send.is_alive())
@@ -267,8 +267,8 @@ class Documentation(unittest.TestCase):
             )
             self.assertEqual(fork["base"], oid)
             self.assertEqual(fork["sourceRev"], t["sourceRev"])
-            with host.transaction() as c:
-                run = host.last_start(c, t["id"])
+            with board.read() as c:
+                run = board.last_start(c, t["id"])
             git_project.git(
                 repo, "update-ref", git_project.review_ref(t["id"], run), t["base"], oid
             )

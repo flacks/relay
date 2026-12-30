@@ -27,8 +27,8 @@ def replay(tid, seconds=1500):
         },
     ]
     with board.write() as c:
-        board.apply(c, host.task(c, tid), "start", confirm=True, edit=True)
-        run = host.last_start(c, tid)
+        board.apply(c, board.task(c, tid), "start", confirm=True, edit=True)
+        run = board.last_start(c, tid)
     with patch.object(host, "completion", side_effect=map(json.dumps, steps)):
         host.work(tid, run)
     return run
@@ -108,8 +108,8 @@ class GitReview(unittest.TestCase):
         self.assertEqual(host.read("/api/settings")["skills"], [])
         self.act("revise", text="Try 1500 seconds instead")
         with board.write() as c:
-            board.apply(c, host.task(c, self.tid), "start", confirm=True, edit=True)
-            retry = host.last_start(c, self.tid)
+            board.apply(c, board.task(c, self.tid), "start", confirm=True, edit=True)
+            retry = board.last_start(c, self.tid)
         replies = [
             {"action": "read", "path": project.FILE},
             {
@@ -123,8 +123,8 @@ class GitReview(unittest.TestCase):
         with patch.object(host, "completion", side_effect=map(json.dumps, replies)):
             host.work(self.tid, retry)
         self.assertEqual(self.view()["task"]["stage"], "Review")
-        with host.transaction() as c:
-            self.assertEqual(host.receipt(c, run), v["review"])
+        with board.read() as c:
+            self.assertEqual(board.receipt(c, run), v["review"])
 
     def test_stop_during_checks_cannot_publish(self):
         verify = project.verify

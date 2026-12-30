@@ -14,6 +14,7 @@ struct Preparation {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct AnswerFrame {
     state: str
     text: str = ""
@@ -25,7 +26,11 @@ struct AnswerFrame {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct Receipt { state: str }
+
+@derive(std.Json)
+priv struct ToolInputs { op: str = "inputs", state: str = "stale", repository: str = "" }
 
 fn read_frame() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
     let bytes = std.bytes.Bytes.new()
@@ -54,6 +59,64 @@ priv fn allowed_head(job: Task, head: Checkpoint) -> bool {
         return false
     }
     job.worker == "openai" && !head.model.is_empty() && head.model == job.model
+}
+
+// A stop or replacement takes precedence over new guidance. Compare the
+// stored checkpoint before releasing the prompt, including after Codex opens.
+priv fn check_before_turn(path: str, run: i64, job: Task, head: Checkpoint)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = begin_read(path)?
+    defer bsqlite.Database.close(move db)
+    let .Some(current) = active_task(mut db,job.id.to_i64(),run)? else { return "stop" }
+    if current.rev != job.rev { return "refresh" }
+    if !matches_turn(mut db,current,job,head)? { return "changed" }
+    "ok"
+}
+
+// Only local tools need the saved repository. Read it on the same snapshot
+// as the task and checkpoint, then release SQLite before any pipe exchange.
+priv fn turn_inputs(path: str, run: i64, packet: PacketRows, head: Checkpoint)
+    -> ToolInputs needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = begin_read(path)?
+    defer bsqlite.Database.close(move db)
+    let job = packet.job
+    if !still_current(mut db,job,run,head)? { return ToolInputs {} }
+    // Preserve fields added by a newer writer, even if the typed Task
+    // cannot represent them. Compare the original JSON, without re-encoding.
+    let matched = db.query_params("SELECT 1 FROM tasks WHERE id=? AND data=? AND files=?",
+        [.Int(job.id.to_i64()),bsqlite.OwnedVal.text(packet.data),bsqlite.OwnedVal.text(packet.files)])?
+    if matched.len() != 1 { return ToolInputs {} }
+    ToolInputs { state: "ok", repository: repository_files(mut db,job)? }
+}
+
+priv fn turn_signal() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
+    let frame = std.json.decode<Receipt>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    frame.state
+}
+
+priv fn await_answer(path: str, run: i64, packet: PacketRows, head: Checkpoint)
+    -> AnswerFrame needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let job = packet.job
+    let signal = turn_signal()?
+    if signal == "stop" { return AnswerFrame { state: "stop" } }
+    if signal != "check" { fail bsqlite.Error.Mismatch }
+    let checks: u64 = 0
+    while signal == "check" {
+        if checks == 2 || (checks == 1 && job.worker != "openai") { fail bsqlite.Error.Mismatch }
+        checks += 1
+        let state = check_before_turn(path,run,job,head)?
+        send_frame("{\"op\":\"checked\",\"state\":\"$state\"}")?
+        signal = turn_signal()?
+        if state == "refresh" && signal == "refresh" { return AnswerFrame { state: "refresh" } }
+        if state != "ok" { fail bsqlite.Error.Mismatch }
+    }
+    if signal != "inputs" { fail bsqlite.Error.Mismatch }
+    let inputs = turn_inputs(path,run,packet,head)?
+    send_frame(std.json.encode(inputs))?
+    let frame = std.json.decode<AnswerFrame>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+    let expected = if inputs.state == "ok" { "answer" } else { "stale" }
+    if frame.state != expected { fail bsqlite.Error.Mismatch }
+    frame
 }
 
 priv fn resolve_answer(path: str, run: i64, job: Task, head: Checkpoint, grants: Grants, files: str, move tools: Vec<Event>, move frame: AnswerFrame)
@@ -98,7 +161,7 @@ fn drive(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Pr
         // Render only the context packet. The tool snapshot arrives after inference.
         let prompt = request(input)
         send_frame("{\"op\":\"model\",\"request\":$prompt}")?
-        let frame = std.json.decode<AnswerFrame>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
+        let frame = await_answer(path,key.run,packet,prep.head)?
         if frame.state == "stop" { break }
         if frame.state == "refresh" {
             // Direction arrived before dispatch. No model call was spent.
@@ -134,4 +197,50 @@ test "only a matching Codex model can continue a well-formed session" {
     assert !allowed_head(job,Checkpoint { mode: "", ..head.clone() })
     assert !allowed_head(job,Checkpoint { turns: 0, ..head.clone() })
     assert !allowed_head(job,Checkpoint { newTurn: "answer", ..head.clone() })
+}
+
+test "preflight checks run, revision and saved head before disclosing local tool inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let job = Task { id: 5, worker: "openai", model: "test", effort: "medium",
+            stage: "Working", turn: 2, rev: 3, repository: "saved" }
+        let head = Checkpoint { mode: "saved", model: "test", thread: "a", turn: "b", turns: 1 }
+        let files = r#"{"app":"code"}"#
+        let repo = r#"{ "guide": "private ✏" }"#
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY,data TEXT,files TEXT)")?
+            let _ = db.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,task INTEGER,kind TEXT)")?
+            let _ = db.exec("CREATE TABLE codex_sessions(task INTEGER,model TEXT,mode TEXT,turns INTEGER,thread TEXT,turn TEXT)")?
+            let _ = db.exec("CREATE TABLE repository_snapshots(version TEXT PRIMARY KEY,files TEXT)")?
+            let _ = db.exec_params("INSERT INTO tasks VALUES(5,?,?)",
+                [bsqlite.OwnedVal.text(std.json.encode(job)),bsqlite.OwnedVal.text(files)])?
+            let _ = db.exec("INSERT INTO events VALUES(2,5,'started'),(3,5,'started'),(4,5,'read')")?
+            let _ = db.exec("INSERT INTO codex_sessions VALUES(5,'test','saved',1,'a','b')")?
+            let _ = db.exec_params("INSERT INTO repository_snapshots VALUES('other','{}'),('saved',?)",
+                [bsqlite.OwnedVal.text(repo)])?
+        }
+        assert check_before_turn("/board",3,job,head)? == "ok"
+        let packet = PacketRows { job: job.clone(), data: std.json.encode(job), files: files.clone() }
+        let live = turn_inputs("/board",3,packet,head)?
+        assert live.state == "ok" && live.repository == repo
+        let old = Task { rev: 2, ..job.clone() }
+        assert check_before_turn("/board",2,old,head)? == "stop"
+        assert check_before_turn("/board",3,old,head)? == "refresh"
+        assert check_before_turn("/board",3,job,Checkpoint {})? == "changed"
+        let moved = Checkpoint { turn: "changed", ..head.clone() }
+        assert check_before_turn("/board",3,job,moved)? == "changed"
+        let obsolete = PacketRows { job: old.clone(), data: std.json.encode(old), files }
+        let other = PacketRows { job: job.clone(), data: std.json.encode(job), files: "{}" }
+        for stale in [turn_inputs("/board",2,packet,head)?,turn_inputs("/board",3,obsolete,head)?,
+                      turn_inputs("/board",3,packet,moved)?,turn_inputs("/board",3,other,head)?] {
+            assert stale.state == "stale" && stale.repository.is_empty()
+        }
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE tasks SET data=json_set(data,'$.future',1) WHERE id=5")?
+        }
+        assert turn_inputs("/board",3,packet,head)?.state == "stale"
+    }
 }

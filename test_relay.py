@@ -271,7 +271,7 @@ class Relay(unittest.TestCase):
         self.assertEqual((t["stage"], t["rev"], t["turn"]), ("Blocked", 2, 1))
         self.assertEqual(t["progress"], "")
         self.assertEqual([e["kind"] for e in v["events"][-2:]], ["started", "blocked"])
-        self.assertIn("IntegrityError", v["events"][-1]["text"])
+        self.assertIn("Rejected", v["events"][-1]["text"])
 
     def test_review_and_learning(self):
         with patch.object(

@@ -70,8 +70,8 @@ class Learning(unittest.TestCase):
 
     def finish(self, card, rule=RULE):
         tid = self.start(card)["id"]
-        with host.transaction() as c:
-            run = host.last_start(c, tid)
+        with board.read() as c:
+            run = board.last_start(c, tid)
         reply = {"action": "finish", "summary": "Private report", "lesson": rule}
         with patch.object(host, "completion", return_value=json.dumps(reply)):
             host.work(tid, run)
@@ -469,7 +469,7 @@ class Learning(unittest.TestCase):
             before = list(c.execute("SELECT * FROM lessons ORDER BY id"))
         host.init()
         host.init()
-        with host.transaction() as c:
+        with board.read() as c:
             self.assertEqual(
                 before, list(c.execute("SELECT * FROM lessons ORDER BY id"))
             )

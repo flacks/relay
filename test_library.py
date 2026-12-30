@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 import library
 import library_export
@@ -124,7 +125,7 @@ class Library(unittest.TestCase):
                     host.read("/api/settings")["library"], {"revision": REV, "count": 1}
                 )
                 self.assertEqual(host.read("/api/task/1"), before)
-                with host.transaction() as c:
+                with board.read() as c:
                     for table in ("lessons", "previews"):
                         self.assertEqual(
                             c.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0

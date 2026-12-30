@@ -162,8 +162,8 @@ class ProjectMemory(unittest.TestCase):
             host.cli_request(args)
         with patch.object(host.threading, "Thread"):
             host.cli_request([*args, "--with-memory"])
-        with host.transaction() as c:
-            run = host.last_start(c, t["id"])
+        with board.read() as c:
+            run = board.last_start(c, t["id"])
         with patch.object(
             host,
             "completion",
@@ -264,7 +264,7 @@ class ProjectMemory(unittest.TestCase):
             picked = include(card)
             with self.assertRaises(ValueError):
                 self.find(picked)
-            with host.transaction() as c:
+            with board.read() as c:
                 self.assertEqual(
                     c.execute(
                         "SELECT count(*) FROM task_memories WHERE task=?", (card["id"],)

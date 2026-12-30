@@ -52,7 +52,7 @@ class BoardSchema(unittest.TestCase):
             db.execute("UPDATE lesson_keys SET current=0 WHERE lesson=129")
             db.execute("INSERT INTO lessons(project,text) VALUES('A','No reimport')")
         self.assertEqual(self.initialize(), {"empty": True})
-        with host.transaction() as db:
+        with board_fixture.read() as db:
             counts = db.execute("SELECT count(*),sum(current) FROM lesson_keys")
             self.assertEqual(tuple(counts.fetchone()), (130, 129))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
@@ -95,7 +95,7 @@ class BoardSchema(unittest.TestCase):
             db.execute("UPDATE events SET at=2 WHERE task=5 AND kind='suggestion'")
         self.assertEqual(self.initialize(), {"empty": False})
         self.assertEqual(self.initialize(), {"empty": False})
-        with host.transaction() as db:
+        with board_fixture.read() as db:
             rows = db.execute("SELECT task,checks,passed,accepted FROM lesson_evidence")
             self.assertEqual([tuple(r) for r in rows], [(1, 2, 2, 4)])
             self.assertEqual(

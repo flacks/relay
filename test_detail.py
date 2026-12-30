@@ -60,7 +60,7 @@ class TaskDetail(unittest.TestCase):
 
         with (
             patch.object(
-                host, "transaction", side_effect=AssertionError("second snapshot")
+                host, "project_snapshot", side_effect=AssertionError("second snapshot")
             ),
             patch.object(
                 host.worker_pipe, "channel", wraps=host.worker_pipe.channel
@@ -149,8 +149,8 @@ class TaskDetail(unittest.TestCase):
     def test_worker_keeps_history_local_until_model_request(self):
         with board.write() as db:
             board.event(db, 1, "note", "preserve this decision")
-            board.apply(db, host.task(db, 1), "start", confirm=True)
-            run = host.last_start(db, 1)
+            board.apply(db, board.task(db, 1), "start", confirm=True)
+            run = board.last_start(db, 1)
             data, files = db.execute(
                 "SELECT data,files FROM tasks WHERE id=1"
             ).fetchone()
@@ -161,7 +161,7 @@ class TaskDetail(unittest.TestCase):
                 frame, {"op": "prepare", "data": data, "files": files, "head": None}
             )
             self.assertNotIn("preserve this decision", host.dump(frame))
-            inputs = host.Run(1, run).prepare(frame)
+            inputs = host.Run(1).prepare(frame)
             self.assertEqual(inputs, {"head": {}, "fixed": {}, "memory": []})
             request = exchange(inputs)
             self.assertEqual(request["op"], "model")
@@ -171,11 +171,49 @@ class TaskDetail(unittest.TestCase):
             )
             self.assertEqual(exchange({"state": "stop"})["op"], "done")
 
+    def test_worker_releases_reads_between_checks_and_rejects_skipped_checks(self):
+        with board.write() as db:
+            board.apply(db, board.task(db, 1), "start", confirm=True)
+            run = board.last_start(db, 1)
+
+        def probe():
+            # A new writer can take an exclusive lock while the worker
+            # waits for a host callback, even during a long model turn.
+            with closing(sqlite3.connect(host.DB, timeout=0)) as db:
+                db.execute("BEGIN EXCLUSIVE")
+
+        def prompt(exchange):
+            frame = exchange({"task": 1, "run": run})
+            self.assertEqual(exchange(host.Run(1).prepare(frame))["op"], "model")
+            probe()
+
+        for shortcut in ("inputs", "answer"):
+            with host.worker_pipe.connect(host.require_worker(), host.DB) as exchange:
+                prompt(exchange)
+                with self.assertRaises(ValueError):
+                    exchange({"state": shortcut})
+        with host.worker_pipe.connect(host.require_worker(), host.DB) as exchange:
+            prompt(exchange)
+            self.assertEqual(
+                exchange({"state": "check"}), {"op": "checked", "state": "ok"}
+            )
+            probe()
+            with board.write() as db:
+                db.execute("UPDATE tasks SET files='{}' WHERE id=1")
+            self.assertEqual(
+                exchange({"state": "inputs"}),
+                {"op": "inputs", "state": "stale", "repository": ""},
+            )
+            probe()
+            with self.assertRaises(ValueError):
+                exchange({"state": "answer"})
+        self.assertEqual(host.project_snapshot("run", 1)["run"], run)
+
     def test_read_error_never_silently_switches_to_a_second_snapshot(self):
         with patch.object(
             host.worker_pipe,
             "exchange",
-            side_effect=sqlite3.OperationalError("worker busy"),
+            side_effect=host.worker_pipe.Busy("worker busy"),
         ) as exchange:
             response = host.serve_request(op="task", task_id=1)
         exchange.assert_called_once()

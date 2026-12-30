@@ -141,13 +141,20 @@ An unavailable configured Codex login cannot silently select a simulation.
 
 ## Board storage and Matrix delivery
 
-The Python host opens SQLite snapshots in read-only mode. The Blood worker
-owns the schema, migration and writes. Run `relay-worker PATH initialize`
+Only the Blood binaries open the board database. The worker owns schema
+migration, reads and writes. Run `relay-worker PATH initialize`
 with `{}` on stdin to create or upgrade an offline board. Setup indexes
 legacy lessons in batches of 128 and links only matching review evidence.
 An interrupted upgrade rolls back the schema and imported rows together.
 Both the board and the offline transcript importer require the worker.
 Only board startup runs recovery.
+
+For project checks, the host sends an operation and task ID to
+`relay-worker PATH snapshot`. Each read returns just the records needed by
+that operation. The worker closes the read transaction before the host
+inspects a checkout. Approval and fork operations pass back the original
+JSON so Blood can detect a changed task or receipt byte for byte. The
+read-only board list also works with just the worker in a source checkout.
 
 For a live project that opts in, the task change and Matrix ticket commit
 together. The host asks `relay-worker PATH outbox` for the next ticket
@@ -197,9 +204,12 @@ The worker requests context, inference and project checks over a private
 pipe. Each JSON line is limited to 8,000,000 bytes. Exchanges have
 an eight-second deadline except for Git preparation, which gets 30 seconds
 outside the writer queue. A separate exchange admits the final transaction.
-Inference and detached checks take place between exchanges. The host checks for new guidance before
-dispatch and again when Codex opens the thread. A changed prompt can be
-rebuilt for free up to that point. A superseded answer consumes a call.
+Inference and detached checks take place between exchanges. Before dispatch,
+and again when Codex opens a thread, the host asks the same worker to check
+the run, revision and saved checkpoint. New guidance can rebuild the prompt
+without spending a call. After inference, the worker checks the task,
+checkpoint and files together before releasing repository inputs for local
+tools. A superseded answer consumes a call but cannot apply an edit.
 
 Blood grants file access only after a confirmed save. An edit requires the
 same ordered set of writable files and unchanged contents. Editing a file

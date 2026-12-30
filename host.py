@@ -7,11 +7,10 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -145,25 +144,9 @@ def checked(raw):
     return result
 
 
-@contextmanager
-def transaction():
-    """Read one consistent snapshot. Only the Blood worker writes the board."""
-    c = sqlite3.connect(
-        DB.absolute().as_uri() + "?mode=ro", uri=True, timeout=8, isolation_level=None
-    )
-    c.row_factory = sqlite3.Row
-    try:
-        c.execute("BEGIN")
-        yield c
-    finally:
-        c.close()
-
-
-def task(c, tid):
-    row = c.execute("SELECT data FROM tasks WHERE id=?", (tid,)).fetchone()
-    if not row:
-        raise ValueError("Unknown task")
-    return decode_task(row[0])
+def project_snapshot(op, tid):
+    """Read only the fields required for one project operation."""
+    return worker_action("snapshot", {"op": op, "id": tid})
 
 
 def decode_task(raw):
@@ -266,17 +249,9 @@ def fits_repository(files, scope):
     )
 
 
-def saved_repository(c, task):
-    version = task.get("repository")
-    if not version:
-        return {}
-    row = c.execute(
-        "SELECT files FROM repository_snapshots WHERE version=?", (version,)
-    ).fetchone()
-    return check_repository(task, row[0] if row else "")
-
-
 def check_repository(task, raw):
+    if not raw and not task.get("repository"):
+        return {}
     if raw:
         files = json.loads(raw)
         if (
@@ -423,29 +398,17 @@ def decide_scope(data):
         or type(data["rev"]) is not int
     ):
         raise ValueError("Reopen the task and check the current scope request.")
-    with transaction() as c:
-        row = c.execute(
-            """SELECT t.data,t.files,s.data AS pending
-            FROM tasks t JOIN scope_requests s ON s.task=t.id WHERE t.id=?""",
-            (data["id"],),
-        ).fetchone()
-        if not row:
-            raise ValueError("Missing scope request.")
-        t = decode_task(row["data"])
-        preview = check_scope(t, json.loads(row["pending"]))
-        if (
-            not preview
-            or data["rev"] != t["rev"]
-            or data["version"] != preview["version"]
-        ):
-            raise ValueError("Reopen the task and check the current scope request.")
-        request = {**data, **row}
-        approve = data["op"] == "approve-scope"
-        if approve:
-            refs = saved_repository(c, t)
+    row = project_snapshot("scope", data["id"])
+    t = decode_task(row["data"])
+    preview = check_scope(t, json.loads(row["pending"]))
+    if not preview or data["rev"] != t["rev"] or data["version"] != preview["version"]:
+        raise ValueError("Reopen the task and check the current scope request.")
+    request = {**data, **{k: row[k] for k in ("data", "files", "pending")}}
+    approve = data["op"] == "approve-scope"
     # No Git operations under the write lock. The worker compares the
     # checked rows byte-for-byte before consuming this exact request.
     if approve:
+        refs = check_repository(t, row["repository"])
         paths = [item["path"] for item in preview["paths"]]
         fresh, plan = expansion(
             t, json.loads(row["files"]), refs, paths, preview["reason"]
@@ -549,7 +512,7 @@ def new(project, title, **options):
         )["task"]
 
 
-def fork_source(c, t, row, data):
+def fork_source(t, row, data):
     project = t["project"]
     bundle = PROJECT_BUNDLES.get(project)
     tracked = project in git_project.PINNED or bundle is not None
@@ -569,11 +532,7 @@ def fork_source(c, t, row, data):
             raise ValueError(
                 "Repository access requires a registered scope within its byte limit."
             )
-        stored = c.execute(
-            "SELECT files FROM repository_snapshots WHERE version=?",
-            (t["repository"],),
-        ).fetchone()
-        refs = stored[0] if stored else ""
+        refs = row["repository"]
         check_repository(t, refs)
     return {
         "parent": t["id"],
@@ -592,37 +551,30 @@ def review_action(data):
     # the verified task, source files or review receipt inside the worker.
     fork = data["op"] == "fork"
     tid = data["id"]
-    with transaction() as c:
-        row = c.execute("SELECT data,files FROM tasks WHERE id=?", (tid,)).fetchone()
-        if not row:
-            raise ValueError("Unknown task")
-        t = decode_task(row["data"])
-        if data["rev"] != t["rev"]:
-            raise ValueError("Task changed. Refresh and try again.")
-        run = last_start(c, tid)
-        report = c.execute(
-            "SELECT result FROM git_reviews WHERE run=?", (run,)
-        ).fetchone()
-        proof = {
-            "data": row["data"],
-            "run": run or 0,
-            "report": report[0] if report else "",
+    row = project_snapshot("fork" if fork else "review", tid)
+    t = decode_task(row["data"])
+    if data["rev"] != t["rev"]:
+        raise ValueError("Task changed. Refresh and try again.")
+    proof = {k: row[k] for k in ("data", "run", "report")}
+    if fork:
+        request = fork_source(t, row, data)
+    else:
+        request = {
+            "op": "accept",
+            "oid": data.get("oid", "") if t.get("commit") else "",
+            "id": tid,
+            "rev": data["rev"],
+            "compare": related.enabled(),
         }
-        if fork:
-            request = fork_source(c, t, row, data)
-        else:
-            request = {
-                "op": "accept",
-                "oid": data.get("oid", "") if t.get("commit") else "",
-                "id": tid,
-                "rev": data["rev"],
-                "compare": related.enabled(),
-            }
     request["proof"] = proof
     if t.get("commit"):
         oid = t["commit"] if fork else request["oid"]
         git_project.confirm(
-            DB.parent, t, run, json.loads(proof["report"]) if report else None, oid
+            DB.parent,
+            t,
+            proof["run"],
+            json.loads(proof["report"]) if proof["report"] else None,
+            oid,
         )
     with WORKER_LOCK:
         saved = invoke([require_worker(), DB, "create" if fork else "action"], request)[
@@ -679,14 +631,6 @@ def init(seed=False, recover=True):
     # runs in one native commit before the host accepts requests.
     if invoke([WORKER, DB, "recover"], matrix_projects()):
         ALERTS.set()
-
-
-def session_head(c, tid):
-    row = c.execute(
-        "SELECT task,model,thread,turn,turns,mode FROM codex_sessions WHERE task=?",
-        (tid,),
-    ).fetchone()
-    return dict(row) if row else None
 
 
 def matrix_projects():
@@ -784,7 +728,7 @@ def memory_projects(registered):
 
 def worker_action(command, request):
     args = [require_worker(), DB, command]
-    if command in ("learning", "context-view", "plan-view"):
+    if command in ("learning", "context-view", "plan-view", "snapshot"):
         return invoke(args, request)
     # Join the board's write queue. Search and embedding I/O run between calls.
     with WORKER_LOCK:
@@ -1003,22 +947,15 @@ def change(data):
         with WORKER_LOCK:
             return invoke([require_worker(), DB, "action"], request)["task"]
     if dispatch:
-        with transaction() as check_db:
-            current = task(check_db, data["id"])
-            if data.get("expectedRepository", "") != current.get("repository", ""):
-                raise ValueError(
-                    "Reopen the task and confirm the read-only repository."
-                )
-            saved_repository(check_db, current)
-            if git_project.scope_id(current) and current["project"] != git_project.CODE:
-                active = PROJECT_BUNDLES.get(current["project"])
-                files = json.loads(
-                    check_db.execute(
-                        "SELECT files FROM tasks WHERE id=?", (current["id"],)
-                    ).fetchone()[0]
-                )
-                if not registration_matches(current, active, files):
-                    raise ValueError("This project is no longer registered.")
+        row = project_snapshot("launch", data["id"])
+        current = decode_task(row["data"])
+        if data.get("expectedRepository", "") != current.get("repository", ""):
+            raise ValueError("Reopen the task and confirm the read-only repository.")
+        check_repository(current, row["repository"])
+        if git_project.scope_id(current) and current["project"] != git_project.CODE:
+            active = PROJECT_BUNDLES.get(current["project"])
+            if not registration_matches(current, active, json.loads(row["files"])):
+                raise ValueError("This project is no longer registered.")
         # A tab from before scopes were introduced describes every code
         # task as docs.blood. It cannot confirm a different set of files.
         scope = git_project.scope_id(current)
@@ -1107,17 +1044,6 @@ def schedule(data, current):
     return d["task"]
 
 
-def last_start(c, tid):
-    return c.execute(
-        "SELECT max(seq) FROM events WHERE task=? AND kind='started'", (tid,)
-    ).fetchone()[0]
-
-
-def receipt(c, run):
-    row = c.execute("SELECT result FROM git_reviews WHERE run=?", (run,)).fetchone()
-    return json.loads(row[0]) if row else None
-
-
 def markdown_checks(wt):
     docs = [
         {"path": name, "text": (wt / name).read_text()}
@@ -1144,11 +1070,11 @@ def resolve_project(frame):
     return t, files, {"fixed": fixed, "memory": memory}
 
 
-def tool_inputs(c, t, files):
+def tool_inputs(t, files, references):
     # Only local tool execution gets the additional files. The model request
     # uses the native task packet, which excludes these additional files.
     result = snapshots(t, files, set())
-    for name, text in saved_repository(c, t).items():
+    for name, text in references.items():
         if name in files:
             raise ValueError("Editable and read-only paths must be distinct.")
         result.append({"path": name, "text": text, "writable": False})
@@ -1180,13 +1106,10 @@ def commit_summary(t):
 
 def inspect_task(args):
     action, tid = args[0], int(args[1])
-    with transaction() as c:
-        t = task(c, tid)
-        files = json.loads(
-            c.execute("SELECT files FROM tasks WHERE id=?", (tid,)).fetchone()[0]
-        )
-        check_files(t, files)
-        inputs = tool_inputs(c, t, files)
+    row = project_snapshot("inspect", tid)
+    t, files = decode_task(row["data"]), json.loads(row["files"])
+    check_files(t, files)
+    inputs = tool_inputs(t, files, check_repository(t, row["repository"]))
     if action == "history":
         return commit_summary(t)
     value = args[2] if len(args) > 2 else ""
@@ -1224,19 +1147,19 @@ class PromptChanged(Exception):
     """Guidance arrived before any task text reached the model."""
 
 
-def check_before_turn(t, run_id, head):
+def check_before_turn(exchange):
     def check_active(_target=None):
-        # Codex can take time to open a thread. Recheck the task immediately
-        # before releasing the prompt, including after a resume or fork.
-        with transaction() as c:
-            tid = t["id"]
-            current = task(c, tid)
-            if current["stage"] != "Working" or last_start(c, tid) != run_id:
-                raise ValueError("Run stopped.")
-            if current["rev"] != t["rev"]:
-                raise PromptChanged()
-            if session_head(c, tid) != head:
-                raise ValueError("Worker checkpoint changed.")
+        # Codex can take time to open a thread. Recheck before releasing
+        # the prompt, including after a resume or fork.
+        reply = exchange({"state": "check"})
+        if reply.get("op") != "checked":
+            raise ValueError("Unexpected worker response.")
+        if reply["state"] == "refresh":
+            raise PromptChanged()
+        if reply["state"] == "stop":
+            raise ValueError("Run stopped.")
+        if reply["state"] != "ok":
+            raise ValueError("Worker checkpoint changed.")
 
     return check_active
 
@@ -1244,8 +1167,8 @@ def check_before_turn(t, run_id, head):
 class Run:
     """Host callbacks for one native run. Never hold SQLite across a pipe read."""
 
-    def __init__(self, tid, run_id):
-        self.tid, self.run = tid, run_id
+    def __init__(self, tid):
+        self.tid = tid
 
     def prepare(self, frame):
         self.task, self.files, inputs = resolve_project(frame)
@@ -1253,6 +1176,7 @@ class Run:
             raise ValueError("Unexpected task snapshot.")
         self.head = head = frame["head"]
         self.thread = self.turn = ""
+        self.references = {}
         return {
             **inputs,
             "head": {
@@ -1263,9 +1187,9 @@ class Run:
             else {},
         }
 
-    def model(self, request):
+    def model(self, request, exchange):
         t = self.task
-        check_active = check_before_turn(t, self.run, self.head)
+        check_active = check_before_turn(exchange)
         try:
             check_active()
             if self.head:
@@ -1278,18 +1202,22 @@ class Run:
                 raw = completion(t["worker"], request)
         except PromptChanged:
             return {"state": "refresh"}
-        with transaction() as c:
-            if task(c, self.tid) != t or last_start(c, self.tid) != self.run:
-                return {"state": "stale", "notify": t["project"] in matrix_projects()}
-            return {
-                "state": "answer",
-                "text": raw,
-                "thread": self.thread,
-                "turn": self.turn,
-                "snapshots": tool_inputs(c, t, self.files),
-                "originals": PROJECTS.get(t["project"], {}) if not t["base"] else {},
-                "notify": t["project"] in matrix_projects(),
-            }
+        inputs = exchange({"state": "inputs"})
+        if inputs.get("op") != "inputs" or inputs.get("state") not in ("ok", "stale"):
+            raise ValueError("Unexpected worker response.")
+        notify = t["project"] in matrix_projects()
+        if inputs["state"] == "stale":
+            return {"state": "stale", "notify": notify}
+        self.references = check_repository(t, inputs["repository"])
+        return {
+            "state": "answer",
+            "text": raw,
+            "thread": self.thread,
+            "turn": self.turn,
+            "snapshots": tool_inputs(t, self.files, self.references),
+            "originals": PROJECTS.get(t["project"], {}) if not t["base"] else {},
+            "notify": notify,
+        }
 
     def verify(self, frame):
         # The worker has committed the report and released SQLite. Run only
@@ -1309,10 +1237,8 @@ class Run:
         if frame["op"] == "history":
             return {"history": commit_summary(self.task)}
         try:
-            with transaction() as c:
-                refs = saved_repository(c, self.task)
             preview, _ = expansion(
-                self.task, self.files, refs, frame["paths"], frame["reason"]
+                self.task, self.files, self.references, frame["paths"], frame["reason"]
             )
         except ValueError as exc:
             return {"failure": str(exc)}
@@ -1320,7 +1246,7 @@ class Run:
 
 
 def work(tid, run_id):
-    host = Run(tid, run_id)
+    host = Run(tid)
     try:
         with worker_pipe.connect(require_worker(), DB, git_project.GIT_ENV) as exchange:
             frame = exchange({"task": tid, "run": run_id})
@@ -1331,7 +1257,7 @@ def work(tid, run_id):
                     break
                 if prompt["op"] != "model":
                     raise ValueError("Unexpected worker request.")
-                answer = host.model(prompt["request"])
+                answer = host.model(prompt["request"], exchange)
                 # Serialize SQLite writers only. Model calls and detached
                 # project checks stay parallel, each on its own worker pipe.
                 with WORKER_LOCK:
@@ -1354,9 +1280,9 @@ def work(tid, run_id):
             ALERTS.set()
         # Process exit alone cannot confirm a completed task. A mismatched
         # worker must never leave this run waiting for a restart to recover.
-        with transaction() as c:
-            if task(c, tid)["stage"] == "Working" and last_start(c, tid) == run_id:
-                raise ValueError("Worker ended before committing a result.")
+        row = project_snapshot("run", tid)
+        if decode_task(row["data"])["stage"] == "Working" and row["run"] == run_id:
+            raise ValueError("Worker ended before committing a result.")
     except Exception as error:  # noqa: BLE001 - never strand a task on worker failure
         interrupt_run("failed", tid, run=run_id, error=type(error).__name__)
 
@@ -1478,11 +1404,10 @@ def cli(args):
             raise ValueError(
                 "Use ID REV [--budget 6|12|24] [--with-memory] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
             )
-        with transaction() as c:
-            current = task(c, int(args[1]))
-            worker = current["worker"]
-            scope = git_project.scope_id(current)
-            version = current.get("repository", "")
+        current = decode_task(project_snapshot("task", int(args[1]))["data"])
+        worker = current["worker"]
+        scope = git_project.scope_id(current)
+        version = current.get("repository", "")
         if bool(version) != ("--repository" in flags):
             raise ValueError(
                 "Use --repository only to confirm an attached read-only repository."
@@ -1552,16 +1477,15 @@ def cli(args):
 
 
 def download(tid, expected):
-    with transaction() as c:
-        t = task(c, tid)
-        run = last_start(c, tid)
-        review = receipt(c, run)
-    return git_project.approved_patch(DB.parent, t, run, review, expected)
+    row = project_snapshot("patch", tid)
+    review = json.loads(row["report"]) if row["report"] else None
+    return git_project.approved_patch(
+        DB.parent, decode_task(row["data"]), row["run"], review, expected
+    )
 
 
 def commits(tid):
-    with transaction() as c:
-        snapshot = task(c, tid)
+    snapshot = decode_task(project_snapshot("task", tid)["data"])
     return git_project.history(DB.parent, snapshot)
 
 
@@ -1722,7 +1646,7 @@ def task_view(tid, before):
     def receive(payload):
         try:
             return exchange(payload)
-        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        except (OSError, ValueError, worker_pipe.Failure, subprocess.SubprocessError):
             raise BoardUnavailable from None
 
     command = [require_worker(), DB, "detail"]
@@ -1770,7 +1694,7 @@ def read(path, before=2**63 - 1):
         except (OSError, ValueError, subprocess.SubprocessError):
             raise BoardUnavailable from None
     if path == "/api/peek":
-        # Source checkouts can still run the CLI without a native build.
+        # Source checkouts may have only the worker built.
         return {
             "tasks": [
                 {
@@ -1830,13 +1754,7 @@ def read(path, before=2**63 - 1):
     if path.startswith("/api/commits/"):
         return commits(int(path.split("/")[-1]))
     if path == "/api/board":
-        with transaction() as c:
-            return [
-                decode_task(r[0])
-                for r in c.execute(
-                    "SELECT data FROM tasks ORDER BY json_extract(data,'$.priority') DESC,id"
-                )
-            ]
+        return [decode_task(raw) for raw in project_snapshot("board", 0)]
     raise ValueError("Unknown view.")
 
 

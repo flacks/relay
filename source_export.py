@@ -148,6 +148,7 @@ NATIVE_FILES = [
     "test_web_server.py",
     "native/package.blood",
     "native/worker/main.blood",
+    "native/worker/snapshot.blood",
     "native/worker/drive.blood",
     "native/worker/completion.blood",
     "native/worker/demo.blood",

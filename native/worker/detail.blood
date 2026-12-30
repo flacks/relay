@@ -95,12 +95,7 @@ priv fn inspect_view(mut db: bsqlite.Database, job: Task, move packet: PacketRow
             return .Public(r#"{"error":"Scope request changed."}"#)
         }
     }
-    let repository = ""
-    if !job.repository.is_empty() {
-        let rows = db.query_params("SELECT files FROM repository_snapshots WHERE version=?",
-            [bsqlite.OwnedVal.text(job.repository)])?
-        if rows.len() == 1 { repository = rows.rows[0].vals[0].as_str() ?? "" }
-    }
+    let repository = repository_files(mut db,job)?
     .Inspecting(Inspection { packet, history, activity, session, previews, review, scopeRequest, repository })
 }
 

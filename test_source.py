@@ -94,7 +94,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 178)
+        self.assertEqual(len(latest), 179)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
@@ -168,6 +168,7 @@ class Source(unittest.TestCase):
             "native/worker/history.blood",
             "native/worker/scope.blood",
             "native/worker/activity.blood",
+            "native/worker/snapshot.blood",
             "native/worker/drive.blood",
             "native/worker/completion.blood",
             "native/worker/demo.blood",

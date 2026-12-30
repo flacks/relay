@@ -23,13 +23,13 @@ class WorkerStore(unittest.TestCase):
         self.enterContext(patch.object(host, "DB", root / "worker test.db"))
         host.init(seed=True)
         with board.write() as c:
-            ready = board.apply(c, host.task(c, 1), "assign", **host.adapters.DEFAULT)
+            ready = board.apply(c, board.task(c, 1), "assign", **host.adapters.DEFAULT)
             start = {"session": "save", "confirm": True, "live": True}
             t = board.apply(c, ready["task"], "start", **start)["task"]
             c.execute(
                 "INSERT INTO codex_sessions(task,model) VALUES(1,?)", (t["model"],)
             )
-            self.run_id = host.last_start(c, 1)
+            self.run_id = board.last_start(c, 1)
         self.checkpoint = {
             "mode": "starting",
             "model": t["model"],
@@ -50,7 +50,7 @@ class WorkerStore(unittest.TestCase):
     def launch_request(self):
         with board.write() as c:
             assigned = board.apply(
-                c, host.task(c, 2), "assign", **host.adapters.DEFAULT
+                c, board.task(c, 2), "assign", **host.adapters.DEFAULT
             )
         task = assigned["task"]
         return {
@@ -71,11 +71,11 @@ class WorkerStore(unittest.TestCase):
         )
 
     def launch_state(self):
-        with host.transaction() as c:
+        with board.read() as c:
             runs = c.execute("SELECT seq FROM events WHERE task=2 AND kind='started'")
             starts = [row[0] for row in runs]
             notify = c.execute("SELECT 1 FROM matrix_runs WHERE task=2").fetchone()
-            return host.task(c, 2), starts, host.session_head(c, 2), bool(notify)
+            return board.task(c, 2), starts, board.session_head(c, 2), bool(notify)
 
     def test_concurrent_launch_creates_one_run_link_and_alert_route(self):
         request = self.launch_request()
@@ -102,8 +102,8 @@ class WorkerStore(unittest.TestCase):
 
     def test_lost_launch_reply_pauses_only_the_committed_request(self):
         invoke = host.invoke
-        with host.transaction() as c:
-            ready = host.task(c, 2)
+        with board.read() as c:
+            ready = board.task(c, 2)
 
         def drop(command, data):
             result = invoke(command, data)
@@ -168,12 +168,12 @@ class WorkerStore(unittest.TestCase):
         self.assertEqual(self.launch_state(), (request["task"], [], None, False))
 
     def snapshot(self):
-        with host.transaction() as c:
+        with board.read() as c:
             events = c.execute(
                 "SELECT kind,text,at FROM events WHERE task=1 AND seq>? ORDER BY seq",
                 (self.run_id,),
             ).fetchall()
-            return host.task(c, 1), events, host.session_head(c, 1)
+            return board.task(c, 1), events, board.session_head(c, 1)
 
     def submit(self, state, **overrides):
         payload = {
@@ -263,7 +263,7 @@ class WorkerStore(unittest.TestCase):
         return files
 
     def files(self):
-        with host.transaction() as c:
+        with board.read() as c:
             return json.loads(
                 c.execute("SELECT files FROM tasks WHERE id=1").fetchone()[0]
             )
@@ -414,7 +414,7 @@ class WorkerStore(unittest.TestCase):
             t = host.new("Sundial", f"Review {i}", assignment=host.adapters.LOCAL)
             with board.write() as c:
                 board.apply(c, t, "start")
-                starts.append((t["id"], host.last_start(c, t["id"])))
+                starts.append((t["id"], board.last_start(c, t["id"])))
         together = threading.Barrier(size, timeout=10)
         local = threading.local()
 
@@ -432,9 +432,9 @@ class WorkerStore(unittest.TestCase):
             jobs = [pool.submit(host.work, *start) for start in starts]
             for job in jobs:
                 job.result(timeout=25)
-        with host.transaction() as c:
+        with board.read() as c:
             for tid, run in starts:
-                self.assertEqual(host.task(c, tid)["stage"], "Review")
+                self.assertEqual(board.task(c, tid)["stage"], "Review")
                 events = c.execute(
                     "SELECT kind FROM events WHERE task=? AND seq>? ORDER BY seq",
                     (tid, run),

@@ -79,8 +79,8 @@ class Retrieval(unittest.TestCase):
                     ["start", str(card["id"]), str(card["rev"]), "--confirm-cloud"]
                 )
             )
-        with host.transaction() as c:
-            run = host.last_start(c, started["id"])
+        with board.read() as c:
+            run = board.last_start(c, started["id"])
         with patch.object(
             host,
             "completion",
@@ -198,7 +198,7 @@ class Retrieval(unittest.TestCase):
         with board.write() as db:
             row = db.execute(
                 "SELECT result FROM git_reviews WHERE run=?",
-                (host.last_start(db, source["id"]),),
+                (board.last_start(db, source["id"]),),
             ).fetchone()
             for tid in range(237, 501):
                 copy = dict(source, id=tid, title="General")

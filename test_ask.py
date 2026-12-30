@@ -33,7 +33,7 @@ class Investigation(unittest.TestCase):
             patch.object(host, "SOURCE", SOURCE),
             patch.dict(os.environ, RELAY_STRATA="live"),
             patch.object(
-                host, "transaction", side_effect=AssertionError("No DB access")
+                host, "require_worker", side_effect=AssertionError("No DB access")
             ),
         ):
             p.start()
@@ -243,7 +243,7 @@ class SourceTask(unittest.TestCase):
                 host.change(dict(bad, id=tid, rev=0))
         with board.write() as c:
             board.apply(c, card, "start")
-            run = host.last_start(c, tid)
+            run = board.last_start(c, tid)
         answer = json.dumps({"action": "finish", "summary": "The cost is 400."})
         with (
             patch.object(host, "SOURCE", None),

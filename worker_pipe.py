@@ -3,13 +3,24 @@
 import json
 import os
 import select
-import sqlite3
 import subprocess
 import time
 from contextlib import contextmanager, suppress
 
 LIMIT = 8_000_000
 TIMEOUT = 8
+
+
+class Failure(RuntimeError):
+    """A worker exited with a known storage error."""
+
+
+class Busy(Failure):
+    """The board was busy."""
+
+
+class Rejected(Failure):
+    """The worker rejected the transaction."""
 
 
 def _ready(pipe, event, deadline):
@@ -65,9 +76,9 @@ def _finish(proc, deadline):
         proc.wait()
         raise ValueError("Worker timed out.") from None
     if code == 75:
-        raise sqlite3.OperationalError("Worker database busy.") from None
+        raise Busy("Worker database busy.") from None
     if code == 3:
-        raise sqlite3.IntegrityError("Worker transaction rejected.") from None
+        raise Rejected("Worker transaction rejected.") from None
     if code:
         raise ValueError("Worker stopped.") from None
 
@@ -121,5 +132,5 @@ def channel(command, env, *, timeout=None, unavailable=ValueError):
         finally:
             # A stopped run or failed model call can end between exchanges.
             if proc.poll() is None:
-                with suppress(ValueError, sqlite3.Error):
+                with suppress(ValueError, Failure):
                     _finish(proc, time.monotonic() + (timeout or TIMEOUT))

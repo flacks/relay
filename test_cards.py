@@ -175,7 +175,7 @@ class Cards(unittest.TestCase):
         card = action(reviewed["task"], "fork", text="Inspect the corrected timer")
         with board.write() as db:
             board.apply(db, card, "start", confirm=True)
-            run = host.last_start(db, card["id"])
+            run = board.last_start(db, card["id"])
         with patch.object(
             host,
             "completion",
@@ -218,5 +218,5 @@ class Cards(unittest.TestCase):
             db.execute("DROP TRIGGER reject_evidence")
         self.assertEqual(action(card, "accept", oid=card["commit"])["stage"], "Done")
         accepted = [e["seq"] for e in view(card)["events"] if e["kind"] == "accepted"]
-        with host.transaction() as db:
+        with board.read() as db:
             self.assertEqual(accepted, [db.execute(link, (run,)).fetchone()[0]])

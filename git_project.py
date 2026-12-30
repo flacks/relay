@@ -12,7 +12,6 @@ from typing import NamedTuple
 import isolated_build as blood
 import parcel
 import project_bundle
-import subq_checks
 import worker_pipe
 
 DOCS = "Relay docs"
@@ -124,7 +123,7 @@ EXTERNAL = {
         "Request routing",
         ("policy/routing.blood",),
         "Blood build and offline routing checks",
-        lambda tree: subq_checks.tests(tree),
+        lambda tree: blood.policy_tests(tree),
     ),
 }
 

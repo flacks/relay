@@ -11,6 +11,7 @@ from unittest.mock import patch
 import git_project
 import host
 import isolated_build as build
+import test_runner as probe_runner
 
 
 def inspect_namespace(cmd):
@@ -84,7 +85,7 @@ class IsolatedBuild(unittest.TestCase):
     def test_compiler_and_program_boundaries(self):
         # Synthetic marker, no access to real accounts or credentials.
         (self.root / "canary").write_text("outside")
-        probe = build.namespace(self.config, compile_stage=True) + [
+        probe = probe_runner.namespace(self.config, compile_stage=True) + [
             "--info-fd",
             "2",
             "--remount-ro",
@@ -118,12 +119,12 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
         )
         dest = self.root / "out"
         dest.mkdir()
-        rc, out, err = build.build(self.config, self.root, dest)
+        rc, out, err = probe_runner.compile_fixture(self.config, self.root, dest)
         self.assertEqual(rc, 0, out + err)
         with patch.dict(os.environ, RELAY_CANARY="outside"):
-            rc, out, err = build.execute(self.config, dest / "folio", 0)
+            rc, out, err = probe_runner.execute(self.config, dest / "folio", 0)
             self.assertEqual((rc, out, err), (0, "isolated", ""))
-        runtime = build.namespace(self.config, compile_stage=False) + [
+        runtime = probe_runner.namespace(self.config, compile_stage=False) + [
             "--ro-bind",
             dest / "folio",
             "/folio",

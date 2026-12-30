@@ -94,7 +94,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 149)
+        self.assertEqual(len(latest), 152)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
@@ -107,11 +107,15 @@ class Source(unittest.TestCase):
             "native/http/main.blood",
             "native/git/checks.blood",
             "native/runner/build.blood",
+            "native/runner/context.blood",
             "native/runner/fixtures.blood",
             "native/runner/isolation.blood",
             "native/runner/main.blood",
+            "native/runner/navigation.blood",
+            "native/runner/policy.blood",
             "native/runner/package.blood",
             "native/runner/process.blood",
+            "native/runner/verify.blood",
             "test_runner.py",
             "native/git/export.blood",
             "native/git/registration.blood",
@@ -149,6 +153,7 @@ class Source(unittest.TestCase):
             self.assertIn(path, latest)
         self.assertNotIn("build/tools.json", latest)
         self.assertNotIn("cadence_check.py", latest)
+        self.assertNotIn("subq_checks.py", latest)
 
     def test_private_preview(self):
         before = {

@@ -1,0 +1,110 @@
+namespace runner
+
+priv fn policy_probe(name: str, route: str, payload: str, rule: str, expected: str) -> Probe {
+    let detail = match rule {
+        "bool" => "Reject with a boolean error naming $expected",
+        "reject" => "Reject the unsupported request",
+        _ => "Preserve the expected $route fields and types"
+    }
+    Probe { name: name.clone(), route: route.clone(), payload: payload.clone(),
+        detail, rule: rule.clone(), expected: expected.clone() }
+}
+
+// Offline, synthetic metadata only. Preserve request bytes and report order.
+fn policy_cases() -> Vec<Probe> {
+    let savant = "subq-savant-1.5"
+    let legacy = "subq-savant-1.4"
+    let snap = "subq-snap-1.3"
+    let model = "\"model\": \"$savant\""
+    let upstream = "$model, \"stream\": true, \"stream_options\": {\"include_usage\": true}, \"store\": false"
+    let probes = Vec.new<Probe>()
+    probes.push(policy_probe("Optional flags omitted","responses","{$model}","fields","{$upstream}"))
+    probes.push(policy_probe("Null flags","responses","{$model, \"background\": null, \"parallel_tool_calls\": null}",
+        "fields","{$upstream}"))
+    probes.push(policy_probe("Foreground","responses","{$model, \"background\": false}","fields","{$upstream}"))
+    probes.push(policy_probe("No background jobs","responses","{$model, \"background\": true}","reject","background"))
+    probes.push(policy_probe("No stored responses","responses","{$model, \"store\": true}","reject","storage"))
+    for enabled in ["true","false"] {
+        let flag = "\"parallel_tool_calls\": $enabled"
+        probes.push(policy_probe("Parallel tools $enabled","responses","{$model, $flag}","fields","{$upstream, $flag}"))
+    }
+    for field in ["background","parallel_tool_calls"] {
+        for (label,value) in [("string","\"false\""),("number","0"),("object","{}"),("array","[]")] {
+            probes.push(policy_probe("$field as $label","responses","{$model, \"$field\": $value}","bool",field))
+        }
+    }
+    probes.push(policy_probe("Savant chat","chat","{$model}","fields","{$upstream}"))
+    probes.push(policy_probe("Retired Savant","responses","{\"model\": \"$legacy\"}","reject",savant))
+    probes.push(policy_probe("No SNAP generation","chat","{\"model\": \"$snap\"}","reject",savant))
+    let decision = r#"{"state": "fixture", "questions": {"ready": {"type": "noul", "instructions": "Is it ready?"}}}"#
+    probes.push(policy_probe("SNAP decision","decisions",decision,"fields","{\"model\": \"$snap\"}"))
+    let other = "{\"id\": \"$legacy\"}, {\"id\": \"$snap\"}"
+    let row = "{\"id\": \"$savant\", \"owned_by\": \"fixture\"}"
+    probes.push(policy_probe("Savant catalog","catalog","{\"data\": [$other, $row, $row]}",
+        "fields","{\"object\": \"list\", \"data\": [$row]}"))
+    probes.push(policy_probe("Catalog without access","catalog","{\"data\": [$other]}",
+        "fields",r#"{"object": "list", "data": []}"#))
+    probes
+}
+
+// Objects can be reordered. Value retains duplicate keys, so matching both
+// the count and every distinct fixture key rejects duplicates at every depth.
+priv fn same_fields(actual: std.json.Value, expected: std.json.Value) -> bool {
+    match expected {
+        .Object { keys, values } => {
+            let .Object { keys: given, .. } = actual else { return false }
+            if given.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let member = actual.get(keys.get(i)) catch { NotFound {} => return false }
+                if !same_fields(member,values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            let .List { items: given } = actual else { return false }
+            if given.len() != items.len() { return false }
+            for i in 0..items.len() {
+                if !same_fields(given.get(i),items.get(i)) { return false }
+            }
+            true
+        },
+        _ => actual == expected
+    }
+}
+
+fn valid_policy(probe: Probe, raw: str) -> bool {
+    let value = std.json.decode<std.json.Value>(raw) catch { std.json.Bad { .. } => return false }
+    if probe.rule == "fields" {
+        let expected = std.json.decode<std.json.Value>(probe.expected) catch { std.json.Bad { .. } => return false }
+        return same_fields(value,expected)
+    }
+    let .Str { value: message } = value else { return false }
+    let lower = std.text.lower(message)
+    lower.contains(probe.expected) && (probe.rule == "reject" || (probe.rule == "bool" && lower.contains("bool")))
+}
+
+test "policy fields retain JSON types and reject duplicates even inside lists" {
+    let cases = policy_cases()
+    assert cases.len() == 21
+    let parallel = cases[6]
+    assert parallel.name == "Parallel tools false"
+    assert valid_policy(parallel,parallel.expected)
+    let key = "\"parallel_tool_calls\": false"
+    assert !valid_policy(parallel,parallel.expected.replace(key,"\"parallel_tool_calls\": 0"))
+    assert !valid_policy(parallel,parallel.expected.replace(key,"\"parallel_tool_calls\": true, $key"))
+    let catalog = cases[19]
+    assert valid_policy(catalog,r#"{"data":[{"owned_by":"fixture","id":"subq-savant-1.5"}],"object":"list"}"#)
+    assert !valid_policy(catalog,r#"{"data":[{"id":"subq-savant-1.5","id":"subq-savant-1.5"}],"object":"list"}"#)
+    assert !valid_policy(catalog,catalog.expected.replace("\"fixture\"","\"fixture\", \"owned_by\": \"fixture\""))
+    for raw in ["[]","null","private","true","{}","NaN"] { assert !valid_policy(parallel,raw) }
+}
+
+test "policy rejections must be JSON strings with every required term" {
+    let cases = policy_cases()
+    assert valid_policy(cases[7],"\"BACKGROUND must be boolean\"")
+    for raw in ["\"background unsupported\"","\"must be boolean\"","false","null",r#"{"background":"bool"}"#] {
+        assert !valid_policy(cases[7],raw)
+    }
+    assert valid_policy(cases[16],"\"Use SUBQ-SAVANT-1.5\"")
+    assert !valid_policy(cases[16],"\"Use subq-savant-1.4\"")
+}

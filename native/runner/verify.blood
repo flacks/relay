@@ -1,0 +1,134 @@
+namespace runner
+
+// The verified program receives only this synthetic input. Names, expected
+// results and descriptions always come from the installed runner.
+struct Probe {
+    name: str
+    route: str = "engine"
+    payload: str
+    detail: str
+    rule: str
+    expected: str = ""
+}
+
+priv fn cases(suite: str) -> Vec<Probe> fails { RunnerError } {
+    match suite {
+        "markdown" => doc_cases(),
+        "navigation" => navigation_cases(),
+        "context" => context_cases(),
+        "source" => source_cases(),
+        "policy" => policy_cases(),
+        _ => fail RunnerError.Failed
+    }
+}
+
+// Each Relay suite can occur once, in the order selected for the task.
+// The separately compiled SubQ policy never shares a program with Relay.
+priv fn policy_only(suites: Vec<str>) -> bool fails { RunnerError } {
+    if suites.len() == 1 && suites[0] == "policy" { return true }
+    if suites.is_empty() || suites.len() > 4 { fail RunnerError.Failed }
+    let seen = Set.new<str>()
+    for suite in suites {
+        if !seen.insert(suite.clone()) { fail RunnerError.Failed }
+        match suite {
+            "markdown" | "navigation" | "context" | "source" => {},
+            _ => fail RunnerError.Failed
+        }
+    }
+    false
+}
+
+priv fn arguments(probe: Probe, policy: bool) -> Vec<str> {
+    if policy { return [probe.route.clone()] }
+    if probe.route == "docs" { return ["engine","docs"] }
+    ["engine"]
+}
+
+priv fn verdict(suite: str, probe: Probe, result: Result) -> Check {
+    let row = Check { name: probe.name.clone(), pass: false, detail: probe.detail.clone() }
+    let label = if suite == "policy" { "Policy" } else { "Engine" }
+    if result.status == -1 {
+        row.detail = "$label check timed out"
+    } else if result.status != 0 || !result.stderr.is_empty() {
+        row.detail = "$label check failed to run"
+    } else {
+        row.pass = match suite {
+            "markdown" => valid_doc(probe,result.stdout),
+            "navigation" | "source" => valid_navigation(probe,result.stdout),
+            "context" => valid_context(probe,result.stdout),
+            "policy" => valid_policy(probe,result.stdout),
+            _ => false
+        }
+    }
+    row
+}
+
+fn verify(tools: Tools, suites: Vec<str>, src: str, dest: str, capture: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { RunnerError } {
+    let policy = policy_only(suites)?
+    let build = if policy { compile_policy(tools,src,dest,capture)? }
+        else { compile(tools,"relay",src,dest,capture)? }
+    let program = if policy { "$dest/client/check" } else { "$dest/folio" }
+    let ok = build.status == 0
+    let detail = if policy {
+        if ok { "Static policy and runner built" } else { "Policy build failed" }
+    } else if ok { "Release build succeeded" }
+    else if build.status == -1 { "Release build timed out" }
+    else { "Release build failed" }
+    let checks = Vec.new<Check>()
+    checks.push(Check { name: "Blood build", pass: ok, detail })
+    let skip = if ok { "" } else { "Skipped after build failure" }
+    for suite in suites {
+        let probes = cases(suite)?
+        for probe in probes {
+            if !skip.is_empty() {
+                checks.push(Check { name: probe.name.clone(), pass: false, skipped: .Some(true), detail: skip.clone() })
+                continue
+            }
+            let args = arguments(probe,policy)
+            let result = run_case(tools,program,args,probe.payload,true,4000,capture)?
+            if policy && result.status == -1 { skip = "Skipped after timeout" }
+            checks.push(verdict(suite,probe,result))
+        }
+    }
+    report(checks)
+}
+
+test "invalid and mixed suites fail before a build" {
+    assert policy_only(["policy"])?
+    assert !policy_only(["source","navigation","context","markdown"])?
+    assert (try policy_only([])).is_err()
+    assert (try policy_only(["unknown"])).is_err()
+    assert (try policy_only(["policy","navigation"])).is_err()
+    assert (try policy_only(["context","context"])).is_err()
+}
+
+test "every registered case has a bounded request and distinct label" {
+    let names = Set.new<str>()
+    for (suite,expected) in [("markdown",9u64),("navigation",15),("source",2),("context",2),("policy",21)] {
+        let probes = cases(suite)?
+        assert probes.len() == expected
+        for probe in probes {
+            assert names.insert(probe.name.clone())
+            assert !probe.detail.is_empty() && probe.payload.len() <= 4096
+            assert (try std.json.decode<std.json.Value>(probe.payload)).is_ok()
+        }
+    }
+}
+
+test "review text never contains candidate output or diagnostics" {
+    for suite in ["markdown","navigation","context","source","policy"] {
+        let probes = cases(suite)?
+        let probe = probes[0]
+        for result in [
+            Result { status: 0, stdout: "private", stderr: "" },
+            Result { status: 0, stdout: "{}", stderr: "private" },
+            Result { status: -1, stdout: "private", stderr: "private" },
+            Result { status: 1, stdout: "private", stderr: "private" },
+        ] {
+            let row = verdict(suite,probe,result)
+            assert !row.pass && !std.json.encode(row).contains("private")
+            if result.status == -1 { assert row.detail.ends_with("timed out") }
+        }
+    }
+}

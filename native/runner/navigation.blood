@@ -1,0 +1,224 @@
+namespace runner
+
+priv const NAV_FILE: str = "src/demo"
+priv const NAV_BODY: str = "earlier\n\nCafé NeEdLe here\nlast"
+
+@derive(std.Json)
+priv struct BrowseTask {
+    stage: str = "Working"
+    @std.Json(omit_empty) scope: str = ""
+    edit: bool = false
+    @std.Json(omit_empty) turn: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct BrowseFile {
+    path: str = NAV_FILE
+    text: str
+    @std.Json(omit_empty) opened: Option<bool> = .None
+    @std.Json(omit_empty) writable: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct BrowseRequest {
+    op: str = "answer"
+    task: BrowseTask
+    text: str
+    snapshots: Vec<BrowseFile>
+}
+
+priv fn navigation_payload(step: str, body: str, editing: bool, exact: str) -> str {
+    let files: Vec<BrowseFile> = [BrowseFile { text: body.clone(), opened: .Some(editing) }]
+    if !exact.is_empty() { files.push(BrowseFile { path: exact.clone(), text: "archive" }) }
+    std.json.encode(BrowseRequest { task: BrowseTask { edit: editing, turn: .Some(1) },
+        text: step.clone(), snapshots: files })
+}
+
+priv struct ReadCase {
+    name: str
+    detail: str
+    path: str
+    rule: str
+    body: str = NAV_BODY
+}
+
+priv fn read_probe(read: ReadCase) -> Probe {
+    // A colon can be part of an exact snapshot name or a line selector.
+    let exact = if read.rule == "archive" { read.path } else { "" }
+    let step = "{\"action\": \"read\", \"path\": ${std.json.encode(read.path)}}"
+    Probe { name: read.name.clone(), detail: read.detail.clone(), rule: read.rule.clone(),
+        payload: navigation_payload(step,read.body,false,exact),
+        expected: if exact.is_empty() { NAV_FILE } else { exact.clone() } }
+}
+
+fn navigation_cases() -> Vec<Probe> {
+    let cases = Vec.new<Probe>()
+    cases.push(read_probe(ReadCase { name: "Plain read", path: NAV_FILE, rule: "plain",
+        detail: "Keep the original file header and text" }))
+    for (name,path) in [("Archived range","src/demo:12-20"),("Exact path first","src/demo:2")] {
+        cases.push(read_probe(ReadCase { name: name.clone(), path: path.clone(), rule: "archive",
+            detail: "Prefer the exact registered path over a line selector" }))
+    }
+    cases.push(read_probe(ReadCase { name: "First line", path: "src/demo:1", rule: "first",
+        detail: "Use one-based line numbers" }))
+    cases.push(read_probe(ReadCase { name: "Numbered excerpt", path: "src/demo:3", rule: "numbered",
+        detail: "Count blank lines and start at line 3" }))
+    cases.push(read_probe(ReadCase { name: "Bounded excerpt", path: "src/demo:2", rule: "bounded",
+        detail: "Keep numbered excerpts within 2400 UTF-8 bytes", body: "earlier\n${std.text.repeat("桜",920)}" }))
+    for (name,path) in [
+        ("Zero line","src/demo:0"),("Invalid number","src/demo:2x"),("Overflow","src/demo:18446744073709551617"),
+        ("Past end","src/demo:5"),("Unknown file","missing:1"),
+    ] {
+        cases.push(read_probe(ReadCase { name: name.clone(), path: path.clone(), rule: "blocked",
+            detail: "Block a read with an invalid line or path" }))
+    }
+    let replace = r#"{"action": "replace", "path": "src/demo:3", "before": "NeEdLe", "after": "changed"}"#
+    let patch = r#"{"action": "patch", "edits": [{"path": "src/demo:3", "before": "NeEdLe", "after": "changed"}]}"#
+    cases.push(Probe { name: "Replace alias", detail: "Require exact file paths for replacements",
+        rule: "blocked", payload: navigation_payload(replace,NAV_BODY,true,"") })
+    cases.push(Probe { name: "Patch alias", detail: "Require exact file paths in patches",
+        rule: "blocked", payload: navigation_payload(patch,NAV_BODY,true,"") })
+    let search = r#"{"action": "search", "query": "nEEdle"}"#
+    cases.push(Probe { name: "Ordinary search", detail: "Keep the matching line and original case",
+        rule: "search", payload: navigation_payload(search,NAV_BODY,false,"") })
+    let late = "earlier\n${std.text.repeat("桜",660)} near NeEdLe here ${std.text.repeat("ø",260)}"
+    cases.push(Probe { name: "Late search match", detail: "Show context around a late match without splitting UTF-8",
+        rule: "late", payload: navigation_payload(search,late,false,"") })
+    cases
+}
+
+fn source_cases() -> Vec<Probe> {
+    let cases = Vec.new<Probe>()
+    for (name,writable) in [("Editable excerpt",true),("Reference excerpt",false)] {
+        let request = BrowseRequest {
+            task: BrowseTask { scope: "context", edit: true },
+            text: r#"{"action": "read", "path": "src/demo", "line": 2, "end": 2}"#,
+            snapshots: [BrowseFile { text: "a\nb\nc", writable: .Some(writable) }],
+        }
+        cases.push(Probe { name: name.clone(), payload: std.json.encode(request),
+            detail: "Grant access only to complete, writable lines in the requested range",
+            rule: "source", expected: if writable { "[2]" } else { "[]" } })
+    }
+    cases
+}
+
+// Value.get returns the last occurrence. Reject ambiguous fields anywhere
+// in the candidate's reply before checking individual decisions.
+priv fn unique_fields(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys.get(i).clone()) || !unique_fields(values.get(i)) { return false }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() { if !unique_fields(items.get(i)) { return false } }
+        },
+        _ => {}
+    }
+    true
+}
+
+priv fn reply_text(obj: std.json.Value, key: str) -> str fails { NotFound } {
+    let .Some(text) = obj.get(key)?.as_str() else { fail NotFound {} }
+    text
+}
+
+priv fn strip_newlines(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end-1) == 10 { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn check_navigation(probe: Probe, reply: std.json.Value) -> bool fails { NotFound } {
+    if reply_text(reply,"error")? != "" || reply.get("changes")?.encode() != "[]" ||
+        reply.get("opened")?.encode() != "[]" { return false }
+    let result = reply_text(reply,"result")?
+    if result.contains("\u{fffd}") { return false }
+    let stage = reply_text(reply.get("task")?,"stage")?
+    let kind = reply_text(reply,"kind")?
+    let effect = reply_text(reply,"effect")?
+    if probe.rule == "blocked" {
+        return stage == "Blocked" && kind == "blocked" && effect.is_empty() && result.is_empty()
+    }
+    if stage != "Working" { return false }
+    if probe.rule == "search" || probe.rule == "late" {
+        if kind != "search" || effect != "inspect" { return false }
+        if probe.rule == "search" { return strip_newlines(result) == "src/demo:3: Café NeEdLe here" }
+        return result.starts_with("src/demo:2: ") && result.contains("near NeEdLe here") && result.len() <= 980
+    }
+    if kind != "read" { return false }
+    let path = reply_text(reply.get("step")?,"path")?
+    if probe.rule == "source" {
+        // Compare JSON tokens so 2.0 and 2e0 cannot grant access to line 2.
+        return effect == "inspect" && path == NAV_FILE && result == "src/demo:2: b\n" &&
+            reply.get("visible")?.encode() == probe.expected
+    }
+    if effect != "read" || path != probe.expected { return false }
+    match probe.rule {
+        "plain" => result == "$NAV_FILE\n$NAV_BODY",
+        "archive" => result == "$path\narchive",
+        "first" => result.starts_with("src/demo:1: earlier\n"),
+        "numbered" => strip_newlines(result) == "src/demo:3: Café NeEdLe here\nsrc/demo:4: last",
+        "bounded" => result.starts_with("src/demo:2: ${std.text.repeat("桜",32)}") &&
+            !result.contains("earlier") && result.len() <= 2400,
+        _ => false
+    }
+}
+
+fn valid_navigation(probe: Probe, raw: str) -> bool {
+    let reply = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    unique_fields(reply) && (check_navigation(probe,reply) ?? false)
+}
+
+test "navigation reads require an unambiguous, unchanged working snapshot" {
+    let cases = navigation_cases()
+    assert cases.len() == 15
+    let read = r#"{"task":{"stage":"Working"},"kind":"read","effect":"read","step":{"path":"src/demo"},
+        "result":"src/demo:3: Café NeEdLe here\nsrc/demo:4: last\n","opened":[],"changes":[],"error":""}"#
+    let numbered = cases[4]
+    assert valid_navigation(numbered,read)
+    for raw in [
+        "null","[]","private","$read extra",read.replace("Working","Blocked"),
+        read.replace("\"Working\"","\"Ready\",\"stage\":\"Working\""),
+        read.replace("\"task\"",r#""data":[{"x":1,"\u0078":2}],"task""#),
+        read.replace("\"src/demo\"","\"src/demo:3\""),
+        read.replace("\"effect\":\"read\"","\"effect\":\"replace\""),
+        read.replace("[]",r#"[{"path":"src/demo"}]"#),read.replace("NeEdLe","needle"),
+        read.replace("last","last "),read.replace("\"result\"","\"result\":[],\"other\""),
+    ] { assert !valid_navigation(numbered,raw) }
+    let denied = r#"{"task":{"stage":"Blocked"},"kind":"blocked","effect":"","result":"","opened":[],"changes":[],"error":""}"#
+    for i in 6..13 {
+        assert valid_navigation(cases[i],denied)
+        assert !valid_navigation(cases[i],read)
+        assert !valid_navigation(cases[i],denied.replace("\"result\":\"\"","\"result\":\"private\""))
+    }
+}
+
+test "excerpt and search limits count UTF-8 bytes and preserve complete characters" {
+    let cases = navigation_cases()
+    let body = "src/demo:2: ${std.text.repeat("桜",796)}"
+    assert body.len() == 2400
+    let read = r#"{"task":{"stage":"Working"},"kind":"read","effect":"read","step":{"path":"src/demo"},
+        "result":"BODY","opened":[],"changes":[],"error":""}"#
+    assert valid_navigation(cases[5],read.replace("BODY",body))
+    assert !valid_navigation(cases[5],read.replace("BODY","$body!"))
+    let search = r#"{"task":{"stage":"Working"},"kind":"search","effect":"inspect",
+        "result":"src/demo:2: near NeEdLe here","opened":[],"changes":[],"error":""}"#
+    assert valid_navigation(cases[14],search)
+    assert !valid_navigation(cases[14],search.replace("near","\u{fffd}near"))
+    assert !valid_navigation(cases[14],search.replace("near","${std.text.repeat("ø",490)}near"))
+}
+
+test "source excerpts grant only the exact writable line" {
+    let probes = source_cases()
+    let reply = r#"{"task":{"stage":"Working"},"kind":"read","effect":"inspect","step":{"path":"src/demo"},
+        "result":"src/demo:2: b\n","visible":[2],"opened":[],"changes":[],"error":""}"#
+    assert valid_navigation(probes[0],reply)
+    assert !valid_navigation(probes[1],reply)
+    assert valid_navigation(probes[1],reply.replace("[2]","[]"))
+    for visible in ["[]","[2.0]","[2e0]","[true]","[2,3]","null","[2],\"visible\":[2]"] {
+        assert !valid_navigation(probes[0],reply.replace("[2]",visible))
+    }
+}

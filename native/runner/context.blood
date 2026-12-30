@@ -1,0 +1,200 @@
+namespace runner
+
+@derive(std.Json)
+priv struct PromptFile {
+    path: str
+    text: str
+    @std.Json(omit_empty) writable: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct DocsInput { snapshots: Vec<PromptFile> }
+
+fn doc_cases() -> Vec<Probe> {
+    let probes = Vec.new<Probe>()
+    for (name,body,ok) in [
+        ("Ordinary link","[Peek](peek/README.md)",true),
+        ("Broken link","[Bad](missing.md)",false),
+        ("Inline code example","Écrire `[foo](missing.md)` → [Aperçu](peek/README.md)",true),
+        ("Double backtick example","Try ``a` [foo](missing.md)``",true),
+        ("Broken link before code","[Bad](missing.md) and `example`",false),
+        ("Broken link after code","`example` and [Bad](missing.md)",false),
+        ("Mismatched closing run","Try `[Bad](missing.md)``",false),
+        ("Unclosed code span","An unmatched ` before [Bad](missing.md)",false),
+        ("Fenced example","```md\n[foo](missing.md)\n```",true),
+    ] {
+        let request = DocsInput { snapshots: [
+            PromptFile { path: "README.md", text: "# Relay\n$body\n" },
+            PromptFile { path: "peek/README.md", text: "# Peek\n" },
+        ] }
+        probes.push(Probe { name: name.clone(), route: "docs", payload: std.json.encode(request),
+            rule: if ok { "links" } else { "broken" },
+            detail: if ok { "Expected valid links" } else { "Expected broken link detection" } })
+    }
+    probes
+}
+
+// Only the Local links result may fail for a broken-link case. A parser
+// error or a missing result is never evidence that the checker found it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DocRow { name: str, pass: bool, detail: str }
+
+fn valid_doc(probe: Probe, raw: str) -> bool {
+    if probe.rule != "links" && probe.rule != "broken" { return false }
+    let rows = std.json.decode<Vec<DocRow>>(raw) catch { std.json.Bad { .. } => return false }
+    let labels: Vec<str> = ["Documentation files","Page titles","Code fences","Local links","Whitespace"]
+    if rows.len() != labels.len() { return false }
+    for i in 0..rows.len() {
+        let pass = labels[i] != "Local links" || probe.rule == "links"
+        if rows[i].name != labels[i] || rows[i].pass != pass { return false }
+        for c in rows[i].detail.chars() {
+            if !std.text.is_whitespace(c) && !(c >= 28 && c <= 31) { break }
+        }
+        else { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct PromptTask {
+    project: str
+    scope: str
+    edit: bool = true
+    worker: str
+    model: str = "fixture"
+    effort: str = "medium"
+    title: str = "Fix row sizing"
+    turn: u64 = 3
+}
+
+@derive(std.Json)
+priv struct PromptEvent { kind: str, text: str }
+
+@derive(std.Json)
+priv struct PromptInput {
+    op: str = "request"
+    task: PromptTask
+    files: Vec<str>
+    snapshots: Vec<PromptFile>
+    events: Vec<PromptEvent>
+}
+
+// The worker can read local snapshots, but the provider must receive only
+// requested evidence and the latest direction. All probe content is synthetic.
+priv fn prompt_case(name: str, task: PromptTask, files: Vec<str>, event: PromptEvent) -> Probe {
+    let request = PromptInput {
+        task: task.clone(), files: files.clone(),
+        snapshots: [
+            PromptFile { path: files[0].clone(), text: "UNREQUESTED body" },
+            PromptFile { path: "other.ts", text: "UNREQUESTED sibling", writable: .Some(false) },
+        ],
+        events: [
+            PromptEvent { kind: "guide", text: "UNREQUESTED previous direction" },
+            PromptEvent { kind: "guide", text: "Preserve units" },
+            event.clone(),
+        ],
+    }
+    let required = files.clone()
+    required.push("\"read\"")
+    required.push("Preserve units")
+    required.push(event.text.clone())
+    Probe { name: name.clone(), payload: std.json.encode(request), rule: task.worker.clone(),
+        expected: std.json.encode(required),
+        detail: "Keep requested evidence and direction without copying file bodies" }
+}
+
+fn context_cases() -> Vec<Probe> {
+    [prompt_case("Selected evidence",
+        PromptTask { project: "Sample", scope: "ranges-0123456789abcdef", worker: "openai" },
+        ["src/grid.ts"],PromptEvent { kind: "evidence", text: "Reading row 17" }),
+     prompt_case("Repair direction",
+        PromptTask { project: "Relay code", scope: "context", worker: "strata" },
+        ["context.blood","contracts.blood"],PromptEvent { kind: "repair", text: "Syntax check failed" })]
+}
+
+// Required, typed fields reject duplicates and coercions, including a numeric
+// zero in place of false or a floating-point token count.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OpenAIPrompt {
+    model: str
+    input: str
+    max_output_tokens: u64
+    store: bool
+    effort: str
+    speed: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct UserMessage { role: str, content: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StrataPrompt { model: str, messages: Vec<UserMessage>, max_tokens: u64, stream: bool }
+
+fn valid_context(probe: Probe, raw: str) -> bool {
+    let prompt = match probe.rule {
+        "openai" => {
+            let reply = std.json.decode<OpenAIPrompt>(raw) catch { std.json.Bad { .. } => return false }
+            if reply.model != "fixture" || reply.max_output_tokens != 1800 || reply.store ||
+                reply.effort != "medium" || reply.speed != "standard" { return false }
+            reply.input
+        },
+        "strata" => {
+            let reply = std.json.decode<StrataPrompt>(raw) catch { std.json.Bad { .. } => return false }
+            if reply.model != "fixture" || reply.max_tokens != 1800 || reply.stream ||
+                reply.messages.len() != 1 || reply.messages[0].role != "user" { return false }
+            reply.messages[0].content.clone()
+        },
+        _ => return false
+    }
+    if prompt.len() > 20000 || prompt.contains("UNREQUESTED") { return false }
+    let required = std.json.decode<Vec<str>>(probe.expected) catch { std.json.Bad { .. } => return false }
+    if required.is_empty() { return false }
+    for term in required { if !prompt.contains(term) { return false } }
+    true
+}
+
+test "a broken link needs a complete and unambiguous documentation report" {
+    let cases = doc_cases()
+    assert cases.len() == 9 && cases[0].route == "docs"
+    let rows = r#"[{"name":"Documentation files","pass":true,"detail":"ok"},
+        {"name":"Page titles","pass":true,"detail":"ok"},
+        {"name":"Code fences","pass":true,"detail":"ok"},
+        {"name":"Local links","pass":false,"detail":"missing"},
+        {"name":"Whitespace","pass":true,"detail":"ok"}]"#
+    assert valid_doc(cases[1],rows) && !valid_doc(cases[0],rows)
+    assert valid_doc(cases[0],rows.replace("false","true"))
+    for bad in ["null","[]","$rows extra",rows.replace("false","0"),
+        rows.replace("false","false,\"pass\":false"),rows.replace("missing","\u{a0}"),
+        rows.replace("Page titles","Whitespace"),rows.replace("false","false,\"extra\":true")] {
+        assert !valid_doc(cases[1],bad)
+    }
+}
+
+test "both provider prompts require the evidence and exclude unrequested text" {
+    let cases = context_cases()
+    assert cases.len() == 2 && cases[0].route == "engine"
+    let openai = r#"{"model":"fixture","store":false,"effort":"medium","speed":"standard",
+        "input":"src/grid.ts \"read\" Preserve units Reading row 17","max_output_tokens":1800}"#
+    let strata = r#"{"model":"fixture","stream":false,"messages":[{"role":"user",
+        "content":"context.blood contracts.blood \"read\" Preserve units Syntax check failed"}],"max_tokens":1800}"#
+    let oversized = "Preserve units"
+    for _ in 0..6667 { oversized.push("桜") }
+    for (index,good) in [(0u64,openai.clone()),(1u64,strata.clone())] {
+        let probe = cases[index]
+        assert valid_context(probe,good)
+        for bad in ["null","$good trailing",good.replace("false","0"),good.replace("fixture","other"),
+            good.replace("1800","1800.0"),good.replace("false","false,\"tools\":[]"),
+            good.replace("false","false,\"model\":\"fixture\""),good.replace("Preserve units",""),
+            good.replace("Preserve units","Preserve units UNREQUESTED body"),
+            good.replace("Preserve units",oversized)] {
+            assert !valid_context(probe,bad)
+        }
+    }
+    assert !valid_context(cases[0],openai.replace("Reading row 17",""))
+    assert !valid_context(cases[1],strata.replace("contracts.blood",""))
+    assert !valid_context(cases[1],strata.replace("\"user\"","\"user\",\"role\":\"user\""))
+}

@@ -9,7 +9,7 @@ priv struct Measurement { label: str, path: str, actual: str = "", expected: str
 priv struct FixtureSample { input: str, label: str, values: Vec<Measurement> }
 
 @derive(std.Json)
-priv struct FixtureCheck {
+struct Check {
     name: str
     pass: bool
     detail: str
@@ -57,11 +57,11 @@ priv fn measured(mut sample: FixtureSample, text: str) -> bool {
     true
 }
 
-priv fn fixture_result(name: str, parcel: bool, count: u64, result: Result) -> FixtureCheck {
+priv fn fixture_result(name: str, parcel: bool, count: u64, result: Result) -> Check {
     let sample = expected_sample(parcel,count)
     let expected = sample.values[0].expected.clone()
     if parcel { expected.push(" "); expected.push(sample.values[1].expected) }
-    let row = FixtureCheck { name: name.clone(), pass: false, detail: "" }
+    let row = Check { name: name.clone(), pass: false, detail: "" }
     let actual = "Invalid output"
     if result.status == -1 && result.stderr == "Time limit reached." { actual = "Time limit reached." }
     else if result.status != 0 || !result.stderr.is_empty() { actual = "Program failed" }
@@ -90,17 +90,21 @@ fn fixtures(tools: Tools, target: str, src: str, dest: str, capture: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { RunnerError } {
     let cases = fixture_cases(target)?
     let build = compile(tools,target,src,dest,capture)?
-    let checks = Vec.new<FixtureCheck>()
-    checks.push(FixtureCheck { name: "Blood build", pass: build.status == 0, detail: build_detail(build) })
+    let checks = Vec.new<Check>()
+    checks.push(Check { name: "Blood build", pass: build.status == 0, detail: build_detail(build) })
     for (name,count) in cases {
         if build.status != 0 {
-            checks.push(FixtureCheck { name: name.clone(), pass: false, skipped: .Some(true),
+            checks.push(Check { name: name.clone(), pass: false, skipped: .Some(true),
                 detail: "Skipped after build failure" })
             continue
         }
         let result = run_case(tools,"$dest/folio",["$count"],"",false,4000,capture)?
         checks.push(fixture_result(name,target == "parcel",count,result))
     }
+    report(checks)
+}
+
+fn report(checks: Vec<Check>) -> str {
     let rows = std.json.encode(checks)
     "{\"checks\":$rows}"
 }

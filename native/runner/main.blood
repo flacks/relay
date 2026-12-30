@@ -5,7 +5,7 @@ enum RunnerError { Failed }
 @derive(std.Json)
 struct Result { status: i64, stdout: str, stderr: str }
 
-// One private call per build or synthetic case. Neither an action nor a
+// One private call per verification suite. Neither an action nor a
 // manifest is ever taken from model output or from a project bundle.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -17,6 +17,7 @@ priv struct Request {
     dest: str = ""
     program: str = ""
     args: Vec<str> = []
+    suites: Vec<str> = []
     input: str = ""
     timeout: u64 = 4000
 }
@@ -55,7 +56,7 @@ priv fn dispatch(tools: Tools, req: Request) -> str
     match req.action {
         "fixtures" => fixtures(tools,req.target,req.source,req.dest,req.capture)?,
         "build" => std.json.encode(compile(tools,req.target,req.source,req.dest,req.capture)?),
-        "policy" => std.json.encode(compile_policy(tools,req.source,req.dest,req.capture)?),
+        "verify" => verify(tools,req.suites,req.source,req.dest,req.capture)?,
         _ => fail RunnerError.Failed
     }
 }

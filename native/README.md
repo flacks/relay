@@ -168,18 +168,23 @@ the project's main branch or push to a remote.
 ## Isolated builds
 
 The host checks fixed fixture contents and supplies temporary directories.
-A private pipe asks `relay-runner` to build a registered target or run a
-synthetic case. The runner validates the Nix tool manifest on each call.
+A private pipe sends `relay-runner` the selected suites and checkout path.
+The runner validates the Nix tool manifest on each call.
 It mounts only the target's listed inputs and compiler closure for a build.
 Each program runs in a fresh namespace with its executable and libc.
 Neither stage has network access. The runner captures both streams outside
 the writable build directory and enforces a wall deadline for each process.
 
-Blood runs the Folio and Parcel cases and skips them after a failed build.
-Python still prepares the synthetic Relay and SubQ requests and checks
-their responses. The runner rejects malformed UTF-8 and responses over
-4 KiB. Registered project reports omit compiler diagnostics and raw output
-so a retry cannot expose extra source files to a model.
+Blood runs Folio and Parcel and prepares the synthetic requests and expected
+results for registered builds. One Relay build covers all selected Markdown,
+navigation, source access and prompt checks. SubQ builds a separate static
+library and test program. These tests run offline and require no API keys.
+
+Failed builds skip all cases. After a timeout, the Relay checks continue in
+fresh sandboxes and SubQ skips its remaining cases. The runner rejects
+malformed UTF-8 and responses over 4 KiB. Only the final report returns to
+the board. Registered project reports omit compiler diagnostics and raw
+output so a retry cannot expose extra source files to a model.
 
 ## Build and verify
 

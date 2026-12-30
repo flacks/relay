@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import git_project
 import host
-import subq_checks
+import isolated_build
 
 NAME = "Demo Gateway"
 KEY = "subq-routing"
@@ -198,7 +198,7 @@ class Registration(unittest.TestCase):
                 patch.object(
                     host, "completion", side_effect=map(json.dumps, replies)
                 ) as model,
-                patch.object(subq_checks, "tests", side_effect=suite),
+                patch.object(isolated_build, "policy_tests", side_effect=suite),
             ):
                 host.work(tid, run)
             self.assertIn("Keep red apples.", str(model.call_args_list))

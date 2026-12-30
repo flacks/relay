@@ -1,6 +1,5 @@
 """Fixture-only checks for the pinned release build and engine protocols."""
 
-import json
 import os
 import tempfile
 import unittest
@@ -9,9 +8,10 @@ from unittest.mock import patch
 
 import git_project as project
 import isolated_build as build
+import test_runner
 
 ROOT = Path(__file__).resolve().parent
-SUITES = (build.relay_tests, build.navigation_tests, build.context_tests)
+SUITES = ("markdown", "navigation", "context", "source")
 
 
 class ApprovedScope(unittest.TestCase):
@@ -66,9 +66,12 @@ class ApprovedScope(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
     def test_combined_suites_compile_once(self):
         key = project.expansion_key(project.EXPANDABLE)
-        with patch.object(build, "build", wraps=build.build) as compiler:
+        with patch.object(build, "_runner", wraps=build._runner) as runner:
             checks = project.code_scope(key).run(ROOT)
-            compiler.assert_called_once()
+            runner.assert_called_once()
+            self.assertEqual(runner.call_args.args[1], "verify")
+            self.assertEqual(runner.call_args.kwargs["suites"], SUITES)
+            self.assertEqual(len(checks), 29)
         self.assertTrue(
             all(c["pass"] for c in checks), [c for c in checks if not c["pass"]]
         )
@@ -91,69 +94,55 @@ class SourceBuild(unittest.TestCase):
     def test_input_bounded_before_launch(self):
         with patch.object(build, "_runner") as launch:
             with self.assertRaises(ValueError):
-                build.execute(None, Path("folio"), "engine", payload=b"x" * 4097)
+                test_runner.execute(None, Path("folio"), "engine", payload=b"x" * 4097)
             launch.assert_not_called()
 
+    def test_reject_unregistered_checks(self):
+        with patch.object(build, "_runner") as launch:
+            for suites in ([], ["policy"], ["other"], ["context", "policy"]):
+                with self.assertRaises(ValueError):
+                    build.run_engine_cases(ROOT, suites)
+            launch.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
     def test_compile_failure_skips_cases_and_hides_output(self):
-        with (
-            patch.object(build, "configuration", return_value={}),
-            patch.object(build, "build", return_value=(1, "private", "private")),
-            patch.object(build, "execute") as run,
-        ):
-            for suite in SUITES:
-                checks = suite(ROOT)
-                run.assert_not_called()
-                self.assertFalse(checks[0]["pass"])
-                self.assertGreater(len(checks), 1)
-                self.assertTrue(all(c["skipped"] and not c["pass"] for c in checks[1:]))
-                self.assertNotIn("private", str(checks))
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder)
+            for path in build.RELAY_SOURCES:
+                (src / path).write_text("private compiler diagnostic")
+            checks = build.run_engine_cases(src, SUITES)
+            self.assertEqual(len(checks), 29)
+            self.assertFalse(checks[0]["pass"])
+            self.assertTrue(all(c["skipped"] and not c["pass"] for c in checks[1:]))
+            self.assertNotIn("private", str(checks))
 
-    def test_protocol_fails_closed(self):
-        rows = [
-            {"name": label, "pass": True, "detail": "private"}
-            for label in build.DOC_CHECKS
-        ]
-        good = json.dumps(rows)
-        self.assertTrue(build.valid_doc_reply(good, True))
-        self.assertFalse(build.valid_doc_reply(good, False))
-        for raw in [
-            "private",
-            "null",
-            json.dumps(rows[:-1]),
-            json.dumps(rows[::-1]),
-            good.replace("true", "1"),
-            good.replace("true", 'true, "pass": true'),
-            good.replace('"private"', '""'),
-            good + "private",
-        ]:
-            self.assertFalse(build.valid_doc_reply(raw, True))
-
+    @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
     def test_runtime_errors_never_appear_in_review(self):
-        def compiled(_config, _tree, dest, _sources):
-            (dest / "folio").touch()
-            return 0, "", ""
-
-        with (
-            patch.object(build, "configuration", return_value={}),
-            patch.object(build, "build", side_effect=compiled),
-            patch.object(build, "execute") as run,
-        ):
-            for response in [
-                (-1, "", "private"),
-                (0, "private", ""),
-                (0, "", "private"),
-            ]:
-                run.return_value = response
-                for suite in SUITES:
-                    checks = suite(ROOT)
-                    self.assertTrue(checks[0]["pass"])
-                    self.assertTrue(all(not c["pass"] for c in checks[1:]))
-                    self.assertNotIn("private", str(checks))
+        # Time out only the OpenAI case. The Strata case should still run.
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder)
+            for path in build.RELAY_SOURCES:
+                (src / path).write_text("namespace relay\n")
+            (src / "package.blood").write_text((ROOT / "package.blood").read_text())
+            (src / "main.blood").write_text(r"""namespace relay
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let request = std.sys.Stdio.read_all_bytes(4096)?.to_str()?
+    std.sys.Stdio.write_out("private answer")?
+    if request.contains("openai") { std.time.sleep(std.time.seconds(9)) }
+    std.sys.Stdio.write_err_bytes("private warning")?
+}
+""")
+            checks = build.context_tests(src)
+            self.assertTrue(checks[0]["pass"], checks)
+            self.assertEqual(checks[1]["detail"], "Engine check timed out")
+            self.assertEqual(checks[2]["detail"], "Engine check failed to run")
+            self.assertTrue(all(not c["pass"] for c in checks[1:]))
+            self.assertNotIn("private", str(checks))
 
     def test_disallow_linked_inputs(self):
         with (
             tempfile.TemporaryDirectory() as root,
-            patch.object(build, "build") as compiler,
+            patch.object(build, "_runner") as compiler,
         ):
             src = Path(root)
             for path in build.RELAY_SOURCES:
@@ -182,78 +171,11 @@ class SourceBuild(unittest.TestCase):
         self.assertIn("Fenced example", passed)
         self.assertFalse(any(c.get("skipped") for c in checks))
 
-    def test_context_protocol(self):
-        for _, request, expected, _ in build.context_cases():
-            self.assertLessEqual(len(json.dumps(request).encode()), 4096)
-            worker, required = expected
-            prompt = " ".join(required)
-            if worker == "openai":
-                field = "store"
-                body = {
-                    "input": prompt,
-                    "effort": "medium",
-                    "speed": "standard",
-                    "max_output_tokens": 1800,
-                }
-            else:
-                field = "stream"
-                body = {
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 1800,
-                }
-            reply = {**body, field: False, "model": request["task"]["model"]}
-            good = json.dumps(reply)
-            self.assertTrue(build.valid_context_reply(good, expected))
-            for raw in [
-                "[]",
-                "null",
-                good + "extra",
-                *(
-                    good.replace(term, "absent")
-                    for term in ("Preserve units", required[-1])
-                ),
-                good.replace("1800", "1800.0"),
-                good.replace(required[-1], required[-1] + " UNREQUESTED"),
-                good.replace(required[-1], required[-1] + "桜" * 6667),
-                json.dumps({**reply, field: 0}),
-                json.dumps({**reply, "model": "other"}),
-                json.dumps({**reply, "tools": []}),
-                '{"model":"other",' + good[1:],
-            ]:
-                self.assertFalse(build.valid_context_reply(raw, expected))
-
     @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
     def test_sandboxed_context_protocol(self):
         checks = build.context_tests(ROOT)
         self.assertGreaterEqual(len(checks), 3)
         self.assertTrue(all(row["pass"] for row in checks), checks)
-
-    def test_navigation_protocol(self):
-        reply = {
-            "task": {"stage": "Working"},
-            "effect": "read",
-            "kind": "read",
-            "step": {"path": "src/demo"},
-            "result": "src/demo:3: OK",
-            "opened": [],
-            "changes": [],
-            "error": "",
-        }
-        expected = ("read", "src/demo", lambda text: text == "src/demo:3: OK")
-        self.assertTrue(build.valid_navigation_reply(json.dumps(reply), expected))
-        for raw in [
-            "null",
-            "[]",
-            "private",
-            json.dumps(reply).replace('"Working"', '"Blocked"'),
-            json.dumps({**reply, "step": {"path": "src/demo:3"}}),
-            json.dumps({**reply, "effect": "replace"}),
-            json.dumps({**reply, "changes": [{"path": "src/demo"}]}),
-            json.dumps({**reply, "result": []}),
-            json.dumps({**reply, "result": "private"}),
-            json.dumps(reply).replace('"Working"', '"Ready", "stage": "Working"'),
-        ]:
-            self.assertFalse(build.valid_navigation_reply(raw, expected))
 
     @unittest.skipUnless(os.environ.get("RELAY_BUILD_TOOLS"), "No Blood build manifest")
     def test_sandboxed_navigation_protocol(self):

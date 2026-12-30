@@ -57,7 +57,6 @@ BASE_FILES = [
     "related.py",
     "test_reviews.py",
     "test_retrieval.py",
-    "subq_checks.py",
     "test_project_bundle.py",
     "test_project_plan.py",
     "test_subq_checks.py",
@@ -119,11 +118,15 @@ PROVIDER_FILES = [
 ]
 NATIVE_FILES = [
     "native/runner/build.blood",
+    "native/runner/context.blood",
     "native/runner/fixtures.blood",
     "native/runner/isolation.blood",
     "native/runner/main.blood",
+    "native/runner/navigation.blood",
+    "native/runner/policy.blood",
     "native/runner/package.blood",
     "native/runner/process.blood",
+    "native/runner/verify.blood",
     "test_runner.py",
     "native/README.md",
     "native/build.sh",
@@ -171,8 +174,8 @@ FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_F
 
 
 # Curated paths through the code, checked against the selected commit during export.
-# A retired file can appear in a previous snapshot only. Never export it.
-PREVIOUS_FILES = [*FILES, "cadence_check.py"]
+# Retired files can appear in previous snapshots only.
+PREVIOUS_FILES = [*FILES, "cadence_check.py", "subq_checks.py"]
 
 ROUTES = {
     "Worker run": [
@@ -315,6 +318,30 @@ ROUTES = {
             "native/runner/process.blood",
             "fn invoke(",
             "The runner enforces the deadline and checks output before the host sees a reply.",
+        ),
+        (
+            "Verify suites",
+            "native/runner/verify.blood",
+            "fn verify(",
+            "The runner builds once, runs each selected check in isolation and returns the report.",
+        ),
+        (
+            "Prompt privacy",
+            "native/runner/context.blood",
+            "fn valid_context(",
+            "The runner checks both prompt formats for required evidence and unrequested text.",
+        ),
+        (
+            "Read permissions",
+            "native/runner/navigation.blood",
+            "fn valid_navigation(",
+            "Synthetic reads check line ranges and prevent edit access to reference text.",
+        ),
+        (
+            "Routing",
+            "native/runner/policy.blood",
+            "fn valid_policy(",
+            "Offline SubQ tests check request fields, rejected options and the model catalog.",
         ),
     ],
     "Learning": [

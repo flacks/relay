@@ -56,7 +56,7 @@ class Registration(unittest.TestCase):
             patch.object(host, "PROJECT_BUNDLES", host.load_projects(self.dir))
         )
         host.init()
-        self.action = host.cli(["add", NAME, "Review flags"])
+        self.action = board.cli(["add", NAME, "Review flags"])
         self.plan = {
             "op": "plan",
             "project": NAME,
@@ -101,7 +101,7 @@ class Registration(unittest.TestCase):
         with patch.object(host, "PROJECT_BUNDLES", {}):
             with self.assertRaises(ValueError):
                 host.change(
-                    host.cli(["start", str(card["id"]), "0", "--confirm-cloud"])
+                    board.cli(["start", str(card["id"]), "0", "--confirm-cloud"])
                 )
             self.assertEqual(inspect(card)["scope"], view["scope"])
 
@@ -134,7 +134,7 @@ class Registration(unittest.TestCase):
     def test_plan_opt_in_snapshots_and_stale_rejection(self):
         plan = host.change(self.plan)
         first = host.change(self.action)
-        stale = host.cli(["add", NAME, "Stale", "--plan", str(plan["rev"])])
+        stale = board.cli(["add", NAME, "Stale", "--plan", str(plan["rev"])])
         linked = host.change(stale)
         host.change({**self.plan, "brief": "Keep blue berries.", "rev": plan["rev"]})
         with self.assertRaises(ValueError):
@@ -187,7 +187,7 @@ class Registration(unittest.TestCase):
             with patch.object(host.threading, "Thread"):
                 host.change(
                     {
-                        **host.cli(["start", str(tid), "0", "--confirm-cloud"]),
+                        **board.cli(["start", str(tid), "0", "--confirm-cloud"]),
                         "edit": True,
                         "repair": True,
                     }
@@ -256,7 +256,7 @@ class SelectedFiles(unittest.TestCase):
             patch.object(host, "PROJECT_BUNDLES", host.load_projects(root))
         )
         host.init()
-        self.add = host.cli(["add", self.project, "Review selected files"])
+        self.add = board.cli(["add", self.project, "Review selected files"])
         self.key = self.add["scope"]
 
     def test_interrupted_runs_recover_atomically_across_pages(self):
@@ -376,7 +376,7 @@ class SelectedFiles(unittest.TestCase):
         with patch.object(host.threading, "Thread"):
             host.change(
                 {
-                    **host.cli(["start", str(tid), str(t["rev"]), "--confirm-cloud"]),
+                    **board.cli(["start", str(tid), str(t["rev"]), "--confirm-cloud"]),
                     "edit": bool(edits),
                 }
             )
@@ -403,7 +403,7 @@ class SelectedFiles(unittest.TestCase):
     def run_steps(self, card, replies, edit=False):
         tid = card["id"]
         flags = ["--repository"] if card.get("repository") else []
-        start = host.cli(
+        start = board.cli(
             ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
         )
         with patch.object(host.threading, "Thread"):
@@ -422,7 +422,7 @@ class SelectedFiles(unittest.TestCase):
     def propose(self, edit=False):
         self.repository()
         task = host.change(
-            host.cli(["add", self.project, "Review the grid", "--repository"])
+            board.cli(["add", self.project, "Review the grid", "--repository"])
         )
         steps = [
             {"action": "read", "path": "src/grid.ts:1503"},
@@ -469,7 +469,7 @@ class SelectedFiles(unittest.TestCase):
         )
         self.assertIn("JSON/TOML", preview["scope"]["checks"])
         self.assertNotIn("Keep the two limits", str(host.read("/api/board")))
-        decision = host.cli(
+        decision = board.cli(
             ["approve-scope", str(task["id"]), str(paused["rev"]), preview["version"]]
         )
         return view, decision
@@ -687,9 +687,9 @@ class SelectedFiles(unittest.TestCase):
     def test_only_worker_reads_in_this_run_allow_requests(self):
         self.repository()
         task = host.change(
-            host.cli(["add", self.project, "Find limit", "--repository"])
+            board.cli(["add", self.project, "Find limit", "--repository"])
         )
-        host.inspect_task(["read", str(task["id"]), "src/grid.ts"])
+        board.cli_request(["read", str(task["id"]), "src/grid.ts"])
         view = self.run_steps(
             task,
             [
@@ -711,14 +711,14 @@ class SelectedFiles(unittest.TestCase):
         add = {**self.add, "repository": meta["version"]}
         plain = host.change(self.add)
         with self.assertRaises(ValueError):
-            host.inspect_task(["read", str(plain["id"]), "src/grid.ts"])
+            board.cli_request(["read", str(plain["id"]), "src/grid.ts"])
         with self.assertRaisesRegex(ValueError, "End lines"):
-            host.inspect_task(["read", str(plain["id"]), "docs/guide.md", "1"])
+            board.cli_request(["read", str(plain["id"]), "docs/guide.md", "1"])
         card = host.change(add)
         tid = str(card["id"])
         self.assertEqual(inspect(card)["scope"]["repository"], meta)
         self.assertNotIn("gridSize", str(inspect(card)))
-        start = host.cli(["start", tid, "0", "--confirm-cloud", "--repository"])
+        start = board.cli(["start", tid, "0", "--confirm-cloud", "--repository"])
         self.assertEqual(start.pop("expectedRepository"), meta["version"])
         with patch.object(host.threading, "Thread") as thread:
             for fields in [{}, {"expectedRepository": "stale"}]:
@@ -731,12 +731,12 @@ class SelectedFiles(unittest.TestCase):
         child = host.change({"op": "fork", "id": card["id"], "rev": 0, "text": "Next"})
         self.assertEqual(inspect(child)["scope"]["repository"], meta)
         cid = str(child["id"])
-        self.assertIn("src/grid.ts", host.inspect_task(["files", cid]))
+        self.assertIn("src/grid.ts", board.cli_request(["files", cid]))
         self.assertIn(
-            "src/grid.ts:1502", host.inspect_task(["search", cid, "gridSize"])
+            "src/grid.ts:1502", board.cli_request(["search", cid, "gridSize"])
         )
-        self.assertIn("return 24", host.inspect_task(["read", cid, "src/grid.ts:1503"]))
-        line = host.inspect_task(["read", cid, "src/grid.ts:1502", "1502"])
+        self.assertIn("return 24", board.cli_request(["read", cid, "src/grid.ts:1503"]))
+        line = board.cli_request(["read", cid, "src/grid.ts:1502", "1502"])
         self.assertIn("gridSize", line)
         self.assertNotIn("return 24", line)
 
@@ -744,10 +744,10 @@ class SelectedFiles(unittest.TestCase):
         self.repository()
         for forbidden in [False, True]:
             card = host.change(
-                host.cli(["add", self.project, "Update", "--repository"])
+                board.cli(["add", self.project, "Update", "--repository"])
             )
             tid = card["id"]
-            start = host.cli(
+            start = board.cli(
                 ["start", str(tid), "0", "--confirm-cloud", "--repository"]
             )
             with patch.object(host.threading, "Thread"):
@@ -855,10 +855,10 @@ class SelectedFiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             host.change(self.add)
         with self.assertRaises(ValueError):
-            host.change(host.cli(["start", str(old["id"]), "0", "--confirm-cloud"]))
+            host.change(board.cli(["start", str(old["id"]), "0", "--confirm-cloud"]))
         self.assertEqual(inspect(old)["files"], self.files)
         self.assertNotIn("Replacement", inspect(old)["context"])
-        new = host.change(host.cli(["add", self.project, "Fresh"]))
+        new = host.change(board.cli(["add", self.project, "Fresh"]))
         self.assertNotEqual(new["scope"], self.key)
         self.assertEqual(inspect(new)["files"], replacement)
         self.assertEqual(inspect(old)["scope"]["files"], sorted(self.files))
@@ -867,7 +867,7 @@ class SelectedFiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             host.change(
                 {
-                    **host.cli(["start", str(new["id"]), "0", "--confirm-cloud"]),
+                    **board.cli(["start", str(new["id"]), "0", "--confirm-cloud"]),
                     "expectedScope": self.key,
                 }
             )
@@ -932,13 +932,13 @@ class RangeTasks(unittest.TestCase):
     def execute(self, steps, repo=False, card=None, repair=False):
         flags = ["--repository"] if repo else []
         card = card or host.change(
-            host.cli(["add", "Columns", "Adjust lower bound", *flags])
+            board.cli(["add", "Columns", "Adjust lower bound", *flags])
         )
         tid = card["id"]
         if card.get("paused"):
             start = self.resume_request(card, *flags)
         else:
-            start = host.cli(
+            start = board.cli(
                 ["start", str(tid), str(card["rev"]), "--confirm-cloud", *flags]
             )
             start["edit"] = True
@@ -982,7 +982,7 @@ class RangeTasks(unittest.TestCase):
         self.assertEqual(len(v["review"]["patches"]), 2)
         self.assertIn("unseen neighbor", v["review"]["diff"])
         self.assertEqual(
-            host.inspect_task(["read", str(t["id"]), "settings.json:1"])
+            board.cli_request(["read", str(t["id"]), "settings.json:1"])
             .split(": ", 1)[1]
             .strip(),
             '{"bottom":24}',
@@ -998,7 +998,7 @@ class RangeTasks(unittest.TestCase):
         self.assertEqual(blocked["task"]["stage"], "Blocked")
 
     def resume_request(self, card, *flags):
-        return host.cli(
+        return board.cli(
             [
                 "resume",
                 str(card["id"]),
@@ -1145,7 +1145,7 @@ class RangeTasks(unittest.TestCase):
     def test_profile_rotation_and_growth_cannot_silently_widen_access(self):
         size = sum(len(k) + len(v.encode()) for k, v in self.files.items())
         self.files["src/ui.ts"] += "x" * (128 * 1024 - size)
-        task = host.change(host.cli(["add", "Columns", "Bound the edit"]))
+        task = host.change(board.cli(["add", "Columns", "Bound the edit"]))
         rejected = self.execute(
             [self.read, {"action": "replace", **self.edit, "after": "123"}, self.finish]
         )
@@ -1157,5 +1157,5 @@ class RangeTasks(unittest.TestCase):
             patch.object(host.threading, "Thread") as thread,
             self.assertRaises(ValueError),
         ):
-            host.change(host.cli(["start", str(task["id"]), "0", "--confirm-cloud"]))
+            host.change(board.cli(["start", str(task["id"]), "0", "--confirm-cloud"]))
         thread.assert_not_called()

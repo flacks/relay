@@ -199,7 +199,7 @@ class SourceTask(unittest.TestCase):
             for k in ("readonly", "files", "investigation"):
                 self.assertEqual(copy[k], original[k])
             self.assertIn(
-                "400", host.inspect_task(["read", str(tid), original["readonly"][0]])
+                "400", board.cli_request(["read", str(tid), original["readonly"][0]])
             )
 
     def test_focus_survives_handoff(self):

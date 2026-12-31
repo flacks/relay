@@ -109,7 +109,7 @@ class ProjectMemory(unittest.TestCase):
             self.assertEqual(host.read("/api/settings")["memoryProjects"], [PROJECT])
             self.assertEqual(view(t), before)
             self.assertFalse(calls)
-            one, two = host.cli_request(
+            one, two = board.cli_request(
                 ["memories", str(t["id"]), str(t["rev"]), PHRASE]
             )
             self.assertEqual(one["text"], CHOICE)
@@ -121,7 +121,7 @@ class ProjectMemory(unittest.TestCase):
                     hit["version"], hashlib.sha256(binding.encode()).hexdigest()
                 )
             self.assertEqual(view(t), before)
-            attached = host.cli_request(
+            attached = board.cli_request(
                 ["include-memory", str(t["id"]), str(t["rev"]), one["version"], PHRASE]
             )
             self.assertEqual(len(calls), 8)
@@ -159,9 +159,9 @@ class ProjectMemory(unittest.TestCase):
         self.assertNotIn("🌱", host.dump(saved))
         args = ["start", str(t["id"]), str(attached["rev"]), "--confirm-cloud"]
         with self.assertRaisesRegex(ValueError, "with-memory"):
-            host.cli_request(args)
+            board.cli_request(args)
         with patch.object(host.threading, "Thread"):
-            host.cli_request([*args, "--with-memory"])
+            board.cli_request([*args, "--with-memory"])
         with board.read() as c:
             run = board.last_start(c, t["id"])
         with patch.object(
@@ -273,7 +273,7 @@ class ProjectMemory(unittest.TestCase):
                 )
         with self.assertRaises(ValueError):
             action(picked, "remove-memory", version="old")
-        host.cli_request(
+        board.cli_request(
             ["remove-memory", str(picked["id"]), str(picked["rev"]), one["version"]]
         )
         self.assertNotIn(CHOICE, host.dump(view(card)))

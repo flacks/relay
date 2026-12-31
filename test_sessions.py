@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import adapters
+import board_fixture as board
 import clients
 import host
 from test_retrieval import action, view
@@ -280,8 +281,8 @@ class Sessions(unittest.TestCase):
             ["--session", "save", "--session", "continue"],
         ):
             with self.assertRaises(ValueError):
-                host.cli(base + flags)
-        request = host.cli(base + ["--session", "save", "--budget", "12"])
+                board.cli(base + flags)
+        request = board.cli(base + ["--session", "save", "--budget", "12"])
         host.change(request)
         self.assertEqual(view(self.ready)["session"]["mode"], "starting")
         # A restart before the first reply leaves no usable native history.
@@ -290,7 +291,7 @@ class Sessions(unittest.TestCase):
         self.assertIsNone(card["session"])
         self.assertTrue(card["task"]["paused"])
         self.provider.saved_turn.assert_not_called()
-        child = host.cli(["fork", "1", "2", "Other path", "--inherit-session"])
+        child = board.cli(["fork", "1", "2", "Other path", "--inherit-session"])
         self.assertIs(child["inheritSession"], True)
         with self.assertRaises(ValueError):
             host.change({**child, "rev": card["task"]["rev"]})

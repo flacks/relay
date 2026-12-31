@@ -1,0 +1,138 @@
+namespace web
+
+// Parse argv once on the server, including requests from older CLI builds.
+// Use decimal strings up to the SQLite limit. Revisions may start at zero.
+fn cli_number(value: str) -> i64 fails { BadView } {
+    for i in 0..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { fail BadView { reason: "Expected a decimal number." } }
+    }
+    let n = std.num.parse_u64(value) catch { _ => fail BadView { reason: "Expected a decimal number." } }
+    if n > 9223372036854775807 { fail BadView { reason: "Number out of range." } }
+    n.to_i64()
+}
+
+@derive(std.Json)
+priv struct LibrarySearch { query: str }
+@derive(std.Json)
+priv struct Document { id: str, path: str }
+@derive(std.Json)
+priv struct Skills { op: str = "skills", @std.Json(omit_empty) project: Option<str> = .None }
+
+priv fn library_command(args: Vec<str>) -> Call fails { BadView } {
+    if args.len() == 1 { return Call { op: "read", path: "/api/library" } }
+    if args.len() == 3 && args[1] == "search" {
+        return Call { op: "library-current", path: "/api/library/search",
+            body: std.json.encode(LibrarySearch { query: args[2].clone() }) }
+    }
+    if (args.len() == 3 || args.len() == 4) && (args[1] == "read" || args[1] == "history") {
+        let path = if args.len() == 3 { "SKILL.md" } else { args[3].clone() }
+        let route = if args[1] == "read" { "/api/library/read" } else { "/api/library/history" }
+        return Call { op: "library-current", path: route,
+            body: std.json.encode(Document { id: args[2].clone(), path }) }
+    }
+    fail BadView { reason: "Use library, library search TEXT or library read/history CATEGORY/SKILL [PATH]." }
+}
+
+@derive(std.Json)
+priv struct Inspect {
+    action: str
+    path: str = ""
+    query: str = ""
+    @std.Json(omit_empty) offset: Option<i64> = .None
+    @std.Json(omit_empty) end: Option<i64> = .None
+}
+
+priv fn inspect_call(args: Vec<str>) -> Call fails { BadView } {
+    let n = args.len()
+    let op = args[0]
+    if n < 2 || n > 4 || (op == "history" && n != 2) || (n == 2 && (op == "read" || op == "search")) {
+        fail BadView { reason: "Check the arguments with relay help." }
+    }
+    let request = Inspect { action: if op == "files" { "list" } else { op.clone() } }
+    if n >= 3 {
+        request.query = args[2].clone()
+        if op != "search" { request.path = args[2].clone() }
+    }
+    if n == 4 {
+        let value = args[3]
+        let limit = if value.len() > 7 { -1i64 } else { cli_number(value) ?? -1 }
+        if op == "read" {
+            if limit < 1 || "$limit" != value { fail BadView { reason: "Use a positive final line." } }
+            request.end = .Some(limit)
+        } else {
+            if limit < 0 { fail BadView { reason: "Use a nonnegative result offset." } }
+            request.offset = .Some(limit)
+        }
+    }
+    Call { op: "inspect", task_id: cli_number(args[1])?, body: std.json.encode(request) }
+}
+
+fn cli_call(raw: str) -> Call fails { BadView } {
+    let args = std.json.decode<Vec<str>>(raw) catch { _ => fail BadView { reason: "Choose a CLI command." } }
+    let n = args.len()
+    if n == 0 { fail BadView { reason: "Choose a CLI command." } }
+    let op = args[0]
+    if op == "related" && n == 1 { return Call { op: "related" } }
+    match op {
+        "library" => return library_command(args)?,
+        "memories" | "guides" => {
+            if n == 4 || (op == "guides" && n == 3) {
+                return Call { op: op.clone(), task_id: cli_number(args[1])?, rev: cli_number(args[2])?,
+                    body: if n == 4 { args[3].clone() } else { "" } }
+            }
+        }
+        "reviews" => {
+            if n == 2 || n == 3 {
+                return Call { op: "reviews", task_id: cli_number(args[1])?,
+                    body: if n == 3 { args[2].clone() } else { "" } }
+            }
+        }
+        "handoff" | "plan" => {
+            if n == 2 {
+                return Call { op: if op == "plan" { "plan" } else { "project" }, project: args[1].clone() }
+            }
+        }
+        "preview-handoff" => {
+            if n == 2 { return Call { op: "handoff", task_id: cli_number(args[1])? } }
+        }
+        "milestone" => {
+            if n == 2 { return Call { op: "current-milestone", project: args[1].clone() } }
+            if n == 3 { return Call { op: "milestone", project: args[1].clone(), task_id: cli_number(args[2])? } }
+        }
+        "skills" => {
+            if n == 1 { return Call { op: "skills", body: std.json.encode(Skills {}) } }
+            if n == 2 { return Call { op: "skills", body: std.json.encode(Skills { project: .Some(args[1].clone()) }) } }
+        }
+        "feedback" | "projects" | "scopes" => {
+            if n == 1 { return Call { op: op.clone() } }
+        }
+        "files" | "read" | "search" | "history" => return inspect_call(args)?,
+        _ => return Call { op: "command", body: cli_action(args)? }
+    }
+    fail BadView { reason: "Check the arguments with relay help." }
+}
+
+test "terminal reads select a closed set of operations" {
+    assert cli_call(r#"["guides","24","0"]"#)?.rev == 0
+    assert cli_call(r#"["memories","24","5","reset it"]"#)?.body == "reset it"
+    assert cli_call(r#"["handoff","Window"]"#)?.project == "Window"
+    assert cli_call(r#"["preview-handoff","42"]"#)?.task_id == 42
+    assert cli_call(r#"["milestone","Test","6"]"#)?.task_id == 6
+    assert cli_call(r#"["related"]"#)?.op == "related"
+    assert cli_call(r#"["library","history","docs/intro"]"#)?.path == "/api/library/history"
+    assert cli_number("9223372036854775807")? == 9223372036854775807
+    for raw in [r#"["reviews",1]"#,r#"["reviews","9223372036854775808"]"#,r#"["history","7","extra"]"#,
+                r#"["skills","X","Y"]"#,r#"["library","commit","text"]"#,r#"["guides","4","-1"]"#] {
+        assert (try cli_call(raw)).is_err()
+    }
+}
+
+test "inspection accepts only bounded offsets and line ranges" {
+    let range = cli_call(r#"["read","82","src/item:5","7"]"#)?
+    let req = std.json.decode<Inspect>(range.body)?
+    assert req.action == "read" && req.end == .Some(7) && range.task_id == 82
+    assert std.json.decode<Inspect>(cli_call(r#"["files","6","","00"]"#)?.body)?.offset == .Some(0)
+    for line in ["read 1 file 0","files 9 src -2","read 1 file 02","search 1 text 99999999","history 2 extra"] {
+        assert (try inspect_call(line.split(" "))).is_err()
+    }
+}

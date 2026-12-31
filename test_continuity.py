@@ -81,7 +81,7 @@ class Continuity(unittest.TestCase):
         with self.assertRaises(ValueError):
             action(target, "include-handoff", version=version, text="Substitute")
         command = ["include-handoff", str(target["id"]), str(target["rev"]), version]
-        attached = host.change(host.cli(command))
+        attached = host.change(board.cli(command))
         with self.assertRaises(ValueError):
             action(attached, "include-handoff", version=version)
         action(source, "checkpoint", text="Third decision")

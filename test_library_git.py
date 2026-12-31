@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import board_fixture as board
 import host
 import library_git
 from git_project import git
@@ -164,5 +165,5 @@ class Editor(unittest.TestCase):
             self.assertEqual(
                 host.read("/api/library")["revision"], self.git("rev-parse", "main")
             )
-            history = host.library_request("/api/cli", ["library", "history", SKILL])
+            history = board.cli_request(["library", "history", SKILL])
             self.assertEqual(history["versions"][0]["commit"], new["revision"])

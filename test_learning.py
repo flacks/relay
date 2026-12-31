@@ -58,12 +58,12 @@ class Learning(unittest.TestCase):
         host.init()
 
     def new(self, title, project=PROJECT, **kw):
-        return host.change({**host.cli(["add", project, title]), **kw})
+        return host.change({**board.cli(["add", project, title]), **kw})
 
     def start(self, card):
         with patch.object(host.threading, "Thread"):
             return host.change(
-                host.cli(
+                board.cli(
                     ["start", str(card["id"]), str(card["rev"]), "--confirm-cloud"]
                 )
             )
@@ -279,7 +279,7 @@ class Learning(unittest.TestCase):
     def test_later_exact_alternate_is_bound_to_confirmed_wording(self):
         request = self.pair()
         reply = host.change(
-            host.cli(["related", str(request["left"]), str(request["right"]), "left"])
+            board.cli(["related", str(request["left"]), str(request["right"]), "left"])
         )
         action(self.corrected(self.new("Again"), RIGHT), "accept")
         (s,) = skills()
@@ -473,8 +473,8 @@ class Learning(unittest.TestCase):
             self.assertEqual(
                 before, list(c.execute("SELECT * FROM lessons ORDER BY id"))
             )
-        self.assertEqual(host.cli_request(["skills", "Other"]), [])
-        once, child, old = host.cli_request(["skills", PROJECT])
+        self.assertEqual(board.cli_request(["skills", "Other"]), [])
+        once, child, old = board.cli_request(["skills", PROJECT])
         self.assertEqual(once["accepted"], 0)
         self.assertEqual(old["evidence"][0]["task"], verified["id"])
         self.assertEqual(child["accepted"], 0)
@@ -488,12 +488,12 @@ class Learning(unittest.TestCase):
         self.assertEqual(repeated["id"], old["id"])
         args = ["skill", str(old["id"]), str(repeated["rev"])]
         with self.assertRaises(ValueError):
-            host.cli([*args, "save"])
-        saved = host.change(host.cli([*args, "save", "Check the clock."]))
+            board.cli([*args, "save"])
+        saved = host.change(board.cli([*args, "save", "Check the clock."]))
         with self.assertRaises(ValueError):
-            host.change(host.cli([*args, "enable"]))
+            host.change(board.cli([*args, "enable"]))
         args[2] = str(saved["rev"])
-        self.assertEqual(host.change(host.cli([*args, "enable"]))["state"], "Enabled")
+        self.assertEqual(host.change(board.cli([*args, "enable"]))["state"], "Enabled")
 
     def test_edits_cannot_reuse_support_for_a_different_rule(self):
         for title in ["Night", "Day"]:

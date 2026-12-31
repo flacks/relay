@@ -1,10 +1,57 @@
 """Inspect disposable boards and stage synthetic task events for tests."""
 
+import http.client
 import json
 import sqlite3
 from contextlib import closing, contextmanager
 
 import host
+import web_server
+
+
+def _cli_frame(args):
+    """Let the real listener parse argv without executing the command."""
+    frames = []
+
+    def capture(**frame):
+        frames.append(frame)
+        return web_server.Reply(200, b"{}")
+
+    with (
+        web_server.serve(host.native("relay-web"), 0, capture) as server,
+        closing(
+            http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=4)
+        ) as conn,
+    ):
+        conn.request(
+            "POST",
+            "/api/cli",
+            host.dump(args).encode(),
+            {"Content-Type": "application/json", "X-Relay": "1"},
+        )
+        with conn.getresponse() as res:
+            body = res.read()
+            if res.status == 409 and not frames:
+                raise ValueError(json.loads(body)["error"])
+            if res.status != 200 or len(frames) != 1:
+                raise AssertionError("Expected a single CLI callback.")
+    return frames[0]
+
+
+def cli(args):
+    """Prepare a change so the test can inspect it or simulate a stale preview."""
+    frame = _cli_frame(args)
+    if frame["op"] != "command":
+        raise AssertionError("Expected a CLI mutation.")
+    return host.command(json.loads(frame["body"]))
+
+
+def cli_request(args):
+    reply = host.serve_request(**_cli_frame(args))
+    result = json.loads(reply.body)
+    if reply.status != 200:
+        raise ValueError(result["error"])
+    return result
 
 
 @contextmanager

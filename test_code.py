@@ -14,7 +14,7 @@ import isolated_build
 
 
 def add():
-    return host.change(host.cli(["add", project.CODE, "Improve link validation"]))
+    return host.change(board.cli(["add", project.CODE, "Improve link validation"]))
 
 
 def replace(before, after, path="docs.blood"):
@@ -83,7 +83,7 @@ class SourceTask(unittest.TestCase):
 
     def test_registration_requires_build_manifest_and_exact_inputs(self):
         self.assertEqual(host.read("/api/settings")["code"], "a" * 40)
-        stale = host.cli(["add", project.CODE, "Stale pin"])
+        stale = board.cli(["add", project.CODE, "Stale pin"])
         with (
             patch.dict(self.snapshot, revision="b" * 40),
             self.assertRaises(ValueError),
@@ -317,7 +317,7 @@ class SourceTask(unittest.TestCase):
 
     def navigation(self):
         return host.change(
-            host.cli(["add", project.CODE, "Improve search", "--scope", "navigation"])
+            board.cli(["add", project.CODE, "Improve search", "--scope", "navigation"])
         )
 
     def test_scope_registration_and_disclosure(self):
@@ -340,7 +340,7 @@ class SourceTask(unittest.TestCase):
         for body in info["files"].values():
             self.assertIn(body, info["context"])
         self.assertNotIn("LOCAL INPUT ONLY", str(info))
-        action = host.cli(["start", str(card["id"]), "0", "--confirm-cloud"])
+        action = board.cli(["start", str(card["id"]), "0", "--confirm-cloud"])
         self.assertEqual(action.pop("expectedScope"), "navigation")
         with patch.object(host.threading, "Thread") as worker:
             for stale in [action, {**action, "expectedScope": "markdown"}]:
@@ -354,7 +354,7 @@ class SourceTask(unittest.TestCase):
     def test_expand_only_files_with_host_checks(self):
         args = ["add", project.CODE, "Cross-check ranges", "--repository"]
         for name in ["domain.blood", "source.blood"]:
-            card = host.change(host.cli(args))
+            card = host.change(board.cli(args))
             view = self.worker(
                 card,
                 [
@@ -386,7 +386,7 @@ class SourceTask(unittest.TestCase):
                 ready["scope"], project.expansion_key(["docs.blood", name])
             )
             with self.assertRaises(ValueError):
-                host.change({**host.cli(args), "scope": ready["scope"]})
+                host.change({**board.cli(args), "scope": ready["scope"]})
             updated = host.read(f"/api/task/{card['id']}")
             self.assertEqual(set(updated["files"]), {"docs.blood", name})
             self.assertNotIn(name, updated["scope"]["repository"]["files"])
@@ -397,10 +397,10 @@ class SourceTask(unittest.TestCase):
 
     def test_repository_is_a_separate_snapshot_and_survives_rotation(self):
         args = ["add", project.CODE, "Trace the checker", "--repository"]
-        card = host.change(host.cli(args))
+        card = host.change(board.cli(args))
         tid = card["id"]
         with patch.object(host, "SOURCE", None):
-            self.assertIn("main.blood", host.inspect_task(["files", str(tid)]))
+            self.assertIn("main.blood", board.cli_request(["files", str(tid)]))
             result = self.worker(
                 card, [{"action": "read", "path": "domain.blood:4"}, FINISH]
             )
@@ -409,11 +409,11 @@ class SourceTask(unittest.TestCase):
         self.assertNotIn("main.blood", result["files"])
         self.assertEqual(set(result["files"]), {"docs.blood"})
         with self.assertRaises(ValueError):
-            host.cli(["start", str(tid), "0", "--confirm-cloud"])
+            board.cli(["start", str(tid), "0", "--confirm-cloud"])
         with board.write() as c:
             c.execute("UPDATE repository_snapshots SET files='{}'")
         with self.assertRaises(ValueError):
-            host.inspect_task(["files", str(tid)])
+            board.cli_request(["files", str(tid)])
 
     def test_invalid_scope_is_never_a_fallback_or_a_scope_change(self):
         for invalid in ["", None, ["tools.blood"], "all", "tools.blood"]:

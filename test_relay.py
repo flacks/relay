@@ -334,7 +334,7 @@ class Relay(unittest.TestCase):
 
     def test_budget_pauses_before_applying_a_final_tool(self):
         steps = [self.read_clock] * 11 + [self.resize_clock]
-        start = host.cli(["start", "1", "0", "--budget", "12"])
+        start = board.cli(["start", "1", "0", "--budget", "12"])
         with (
             patch.object(host.threading, "Thread") as thread,
             patch.object(
@@ -364,7 +364,7 @@ class Relay(unittest.TestCase):
                     self.do("start", budget=budget)
             for flags in (["--budget"], ["--budget", "12", "--budget", "24"]):
                 with self.subTest(flags=flags), self.assertRaises(ValueError):
-                    host.change(host.cli(["start", "1", "0", *flags]))
+                    host.change(board.cli(["start", "1", "0", *flags]))
             thread.assert_not_called()
         self.assertEqual(self.view()["task"]["rev"], 0)
 

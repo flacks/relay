@@ -42,7 +42,7 @@ In another terminal, check models and task revisions.
 ./relay help
 ```
 
-Replace the uppercase arguments below. Writes reject stale revisions. Check the new revision after assigning. CLI starts are read-only. Use `--confirm-cloud` only after inspecting what will be sent to OpenAI or SubQ.
+Replace the uppercase arguments below. Quote multi-word arguments such as titles or search text. The board rejects extra arguments and repeated flags on task commands. Writes reject stale revisions. Check the new revision after assigning. CLI starts are read-only. Use `--confirm-cloud` only after inspecting what will be sent to OpenAI or SubQ.
 
 ```text
 ./relay assign ID REV WORKER MODEL [EFFORT SPEED]

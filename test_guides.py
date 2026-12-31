@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
 
+import board_fixture as board
 import guides
 import host
 import library
@@ -403,7 +404,7 @@ class Guides(unittest.TestCase):
         card = self.new(TITLE)
         (row,) = find(card)
         one = host.change(
-            host.cli(
+            board.cli(
                 [
                     "include-guide",
                     str(card["id"]),
@@ -498,7 +499,7 @@ class Guides(unittest.TestCase):
         host.LIBRARY = snapshot("c", text.replace("relative", "real"))
         self.assertEqual(find(target)[0]["text"], first)
         host.LIBRARY = snapshot(body=text)
-        request = host.cli(
+        request = board.cli(
             [
                 "rate-guide",
                 str(done["id"]),

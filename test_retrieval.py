@@ -23,7 +23,7 @@ def view(card):
 
 def link(card, candidate, verb="include-review"):
     return host.change(
-        host.cli(
+        board.cli(
             [
                 verb,
                 str(card["id"]),
@@ -70,12 +70,12 @@ class Retrieval(unittest.TestCase):
         host.init()
 
     def new(self, title="Check the manual", project=PROJECT, **kw):
-        return host.change({**host.cli(["add", project, title]), **kw})
+        return host.change({**board.cli(["add", project, title]), **kw})
 
     def finish(self, card, report):
         with patch.object(host.threading, "Thread"):
             started = host.change(
-                host.cli(
+                board.cli(
                     ["start", str(card["id"]), str(card["rev"]), "--confirm-cloud"]
                 )
             )

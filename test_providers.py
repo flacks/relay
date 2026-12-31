@@ -286,9 +286,9 @@ class Providers(unittest.TestCase):
         for key, value in adapters.DEFAULT.items():
             self.assertEqual(self.ready[key], value)
         with self.assertRaises(ValueError):
-            host.change(host.cli(["start", "1", "0"]))
+            host.change(fixture.cli(["start", "1", "0"]))
         args = ["assign", "1", "0", "openai", "gpt-6.2-astra", "max", "ultrafast"]
-        t = host.change(host.cli(args))
+        t = host.change(fixture.cli(args))
         self.assertEqual(t["stage"], "Ready")
         fork = host.change({"op": "fork", "id": 1, "rev": 1, "text": "Keep the mode"})
         for card in (t, fork):
@@ -297,7 +297,7 @@ class Providers(unittest.TestCase):
                 [request[k] for k in ("model", "effort", "speed")], args[4:]
             )
         with patch.object(host.threading, "Thread") as thread:
-            host.change(host.cli(["start", "1", "1", "--confirm-cloud"]))
+            host.change(fixture.cli(["start", "1", "1", "--confirm-cloud"]))
             thread.assert_called_once()
 
     def test_legacy_and_peek(self):
@@ -306,7 +306,7 @@ class Providers(unittest.TestCase):
             c.execute("UPDATE tasks SET data=? WHERE id=1", (json.dumps(record),))
         self.assertEqual(host.read("/api/board")[0]["effort"], "medium")
         self.assertEqual(
-            host.change(host.cli(["note", "1", "0", "Private"]))["effort"], "medium"
+            host.change(fixture.cli(["note", "1", "0", "Private"]))["effort"], "medium"
         )
         row = host.read("/api/peek")["tasks"][0]
         self.assertEqual(set(row), {"id", "title", "project", "priority", "stage"})

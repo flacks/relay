@@ -140,6 +140,9 @@ NATIVE_FILES = [
     "native/main.blood",
     "native/board.blood",
     "native/web/package.blood",
+    "native/web/commands.blood",
+    "native/web/actions.blood",
+    "test_commands.py",
     "native/web/main.blood",
     "native/web/routes.blood",
     "native/web/requests.blood",
@@ -510,7 +513,7 @@ ROUTES = {
             "Validate",
             "native/web/requests.blood",
             "fn dispatch(",
-            "Blood checks browser origin, method and request limits before calling the host.",
+            "Blood checks the origin and request limits, then routes browser and terminal searches to the same operations.",
         ),
         (
             "Route",

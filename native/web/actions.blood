@@ -1,0 +1,194 @@
+namespace web
+
+// Decode only operator input here. The board binds the selected project,
+// scope and repository to a current snapshot before applying the change.
+priv const ADD_USAGE: str = "Use add PROJECT TITLE [--scope NAME] [--plan REV] [--repository]."
+priv const RUN_USAGE: str = "Use ID REV [--budget 6|12|24] [--with-memory] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
+
+priv fn cli_add(args: Vec<str>, mut data: std.Map<str, std.json.Value>) fails { BadView } {
+    if args.len() < 3 { fail BadView { reason: ADD_USAGE } }
+    data.insert("project", .Str { value: args[1].clone() })
+    data.insert("text", .Str { value: args[2].clone() })
+    let end = args.len()
+    if end > 3 && args[end-1] == "--repository" {
+        data.insert("confirmRepository", .Bool { value: true })
+        end -= 1
+    }
+    let i = 3u64
+    while i < end {
+        if i+1 >= end { fail BadView { reason: ADD_USAGE } }
+        let value = args[i+1]
+        if args[i] == "--scope" && !data.contains("scope") {
+            data.insert("scope", .Str { value: value.clone() })
+        } else if args[i] == "--plan" && !data.contains("planRev") && value.len() <= 18 {
+            let rev = cli_number(value) ?? 0
+            if rev == 0 || "$rev" != value { fail BadView { reason: ADD_USAGE } }
+            data.insert("planRev", std.json.Value.from_i64(rev))
+        } else { fail BadView { reason: ADD_USAGE } }
+        i += 2
+    }
+}
+
+priv fn cli_run(args: Vec<str>, mut data: std.Map<str, std.json.Value>) fails { BadView } {
+    let seen = std.Set.new<str>()
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        if !seen.insert(flag.clone()) { fail BadView { reason: RUN_USAGE } }
+        i += 1
+        match flag {
+            "--session" => {
+                if i == args.len() || (args[i] != "save" && args[i] != "continue" && args[i] != "temporary") {
+                    fail BadView { reason: "Use --session save, continue or temporary." }
+                }
+                data.insert("session", .Str { value: args[i].clone() })
+                i += 1
+            }
+            "--budget" => {
+                if i == args.len() || (args[i] != "6" && args[i] != "12" && args[i] != "24") {
+                    fail BadView { reason: "Use --budget 6, 12 or 24." }
+                }
+                data.insert("budget", std.json.Value.from_i64(cli_number(args[i])?))
+                i += 1
+            }
+            "--repository" => data.insert("confirmRepository", .Bool { value: true }),
+            "--with-memory" => data.insert("withMemory", .Bool { value: true }),
+            "--confirm-cloud" => (),
+            "--edit" => { if args[0] != "resume" { fail BadView { reason: RUN_USAGE } } }
+            _ => fail BadView { reason: RUN_USAGE }
+        }
+    }
+    data.insert("confirm", .Bool { value: seen.contains("--confirm-cloud") })
+    if args[0] == "resume" { data.insert("edit", .Bool { value: seen.contains("--edit") }) }
+}
+
+fn cli_action(args: Vec<str>) -> str fails { BadView } {
+    let n = args.len()
+    let invalid = "Choose a CLI command."
+    if n == 0 { fail BadView { reason: invalid } }
+    let op = args[0]
+    let data = std.Map.new<str, std.json.Value>()
+    data.insert("op", .Str { value: op.clone() })
+    if op == "add" {
+        cli_add(args, mut data)?
+        return std.json.encode(data)
+    }
+    if n < 3 { fail BadView { reason: invalid } }
+    let id = std.json.Value.from_i64(cli_number(args[1])?)
+    let rev = std.json.Value.from_i64(cli_number(args[2])?)
+    if op == "related" {
+        if n != 4 { fail BadView { reason: invalid } }
+        data.insert("left", move id)
+        data.insert("right", move rev)
+        data.insert("choice", .Str { value: args[3].clone() })
+        return std.json.encode(data)
+    }
+    data.insert("id", move id)
+    data.insert("rev", move rev)
+    match op {
+        "start" | "resume" => cli_run(args, mut data)?,
+        "skill" => {
+            if !((n == 5 && args[3] == "save") ||
+                (n == 4 && (args[3] == "enable" || args[3] == "disable" || args[3] == "dismiss"))) {
+                fail BadView { reason: "Choose save TEXT, enable, disable or dismiss." }
+            }
+            data.insert("action", .Str { value: args[3].clone() })
+            data.insert("text", .Str { value: if n == 5 { args[4].clone() } else { "" } })
+        }
+        "rate-guide" => {
+            if n != 7 { fail BadView { reason: "Use ID REV SKILL VERSION PREVIOUS RATING." } }
+            data.insert("skill", .Str { value: args[3].clone() })
+            data.insert("version", .Str { value: args[4].clone() })
+            data.insert("previous", .Str { value: if args[5] == "none" { "" } else { args[5].clone() } })
+            data.insert("rating", .Str { value: if args[6] == "clear" { "" } else { args[6].clone() } })
+        }
+        "include-memory" => {
+            if n != 5 { fail BadView { reason: invalid } }
+            data.insert("version", .Str { value: args[3].clone() })
+            data.insert("query", .Str { value: args[4].clone() })
+        }
+        "include-guide" | "remove-guide" => {
+            if n != 6 { fail BadView { reason: "Use ID REV SKILL LINE VERSION from a guide preview." } }
+            data.insert("skill", .Str { value: args[3].clone() })
+            data.insert("line", std.json.Value.from_i64(cli_number(args[4])?))
+            data.insert("version", .Str { value: args[5].clone() })
+        }
+        "include-handoff" | "remove-handoff" | "approve-scope" | "deny-scope" | "remove-memory" => {
+            if n != 4 { fail BadView { reason: "Use a task ID, revision and preview version." } }
+            data.insert("version", .Str { value: args[3].clone() })
+        }
+        "include-review" | "remove-review" => {
+            if n != 5 { fail BadView { reason: invalid } }
+            data.insert("source", std.json.Value.from_i64(cli_number(args[3])?))
+            data.insert("sourceRev", std.json.Value.from_i64(cli_number(args[4])?))
+        }
+        "assign" => {
+            if n != 5 && n != 7 { fail BadView { reason: invalid } }
+            data.insert("worker", .Str { value: args[3].clone() })
+            data.insert("model", .Str { value: args[4].clone() })
+            if n == 7 {
+                data.insert("effort", .Str { value: args[5].clone() })
+                data.insert("speed", .Str { value: args[6].clone() })
+            }
+        }
+        "fork" => {
+            if n == 5 && args[4] == "--inherit-session" {
+                data.insert("inheritSession", .Bool { value: true })
+            } else if n != 4 { fail BadView { reason: "Use fork ID REV TITLE [--inherit-session]." } }
+            data.insert("text", .Str { value: args[3].clone() })
+        }
+        "accept" => {
+            if n == 4 { data.insert("oid", .Str { value: args[3].clone() }) }
+            else if n == 3 { data.insert("text", .Str { value: "" }) }
+            else { fail BadView { reason: invalid } }
+        }
+        "priority" | "stop" | "memory" => {
+            if n != 3 { fail BadView { reason: invalid } }
+            data.insert("text", .Str { value: "" })
+        }
+        "note" | "guide" | "checkpoint" | "learn" | "revise" => {
+            if n != 4 { fail BadView { reason: invalid } }
+            data.insert("text", .Str { value: args[3].clone() })
+        }
+        _ => fail BadView { reason: invalid }
+    }
+    std.json.encode(data)
+}
+
+test "CLI send, session, edit and repository choices stay independent" {
+    let start = std.json.Value.parse(cli_action(["start", "21", "0"])?)?
+    assert start.len() == 4 && start.get("confirm")?.as_bool() == .Some(false)
+    let resume = std.json.Value.parse(cli_action(["resume", "21", "4", "--session", "continue",
+        "--repository", "--confirm-cloud", "--budget", "12", "--edit", "--with-memory"])?)?
+    assert resume.get("id")?.as_i64() == .Some(21) && resume.get("rev")?.as_i64() == .Some(4)
+    assert resume.get("budget")?.as_i64() == .Some(12)
+    assert resume.get("session")?.as_str() == .Some("continue")
+    for field in ["confirmRepository", "confirm", "edit", "withMemory"] {
+        assert resume.get(field)?.as_bool() == .Some(true)
+    }
+    let add = std.json.Value.parse(cli_action(["add", "Example", "--repository", "--plan", "7", "--scope", "docs"])?)?
+    assert add.get("text")?.as_str() == .Some("--repository") && add.len() == 5
+    assert add.get("planRev")?.as_i64() == .Some(7)
+}
+
+test "CLI preserves user text and explicit optional fields" {
+    let text = "Δ\n\"notes\""
+    let fork = std.json.Value.parse(cli_action(["fork", "2", "1", text.clone(), "--inherit-session"])?)?
+    assert fork.get("text")?.as_str() == .Some(text.clone())
+    assert fork.get("inheritSession")?.as_bool() == .Some(true)
+    let rate = std.json.Value.parse(cli_action(["rate-guide", "1", "0", "skill", "v", "none", "clear"])?)?
+    assert rate.get("previous")?.as_str() == .Some("") && rate.get("rating")?.as_str() == .Some("")
+    let review = std.json.Value.parse(cli_action(["include-review", "1", "0", "2", "3"])?)?
+    assert review.get("source")?.as_i64() == .Some(2) && review.get("sourceRev")?.as_i64() == .Some(3)
+}
+
+test "CLI rejects incomplete actions, unknown verbs and repeated options" {
+    for line in ["add project", "add p t --scope", "add p t --scope a --scope b", "add p t --plan 01",
+            "add p t --plan 0", "add p t --plan 1000000000000000000", "add p t --repository --scope a",
+            "start 1 0 --session", "start 1 0 --session save --session continue", "start 1 0 --edit",
+            "resume 1 1 --budget 12 --budget 6", "resume 1 1 --budget 7", "start 1 0 --repository --repository",
+            "start 1 0 --confirm-cloud --confirm-cloud", "resume 1 1 --unknown", "fork 1 1 t --confirm-cloud",
+            "accept 1 2 x y", "priority 1 2 extra", "note 1 0", "unknown 1 0", "skill 1 0 save", "assign 1 0 p m fast"] {
+        assert (try cli_action(line.split(" "))).is_err()
+    }
+}

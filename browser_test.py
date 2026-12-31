@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory() as tmp:
             ) as lookup,
             patch.object(host, "work") as worker,
         ):
-            card = host.change(host.cli(["add", PROJECT, "Review the manual"]))
+            card = host.change(board.cli(["add", PROJECT, "Review the manual"]))
             subprocess.run([*test, "--memory", str(card["id"])], check=True, timeout=30)
             worker.assert_not_called()
             expected = call("memory", {"project": "demo.docs", "query": "timer tests"})

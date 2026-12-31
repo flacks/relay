@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Thread
 
 WORKERS = 4
 # Allow for JSON escaping of the largest library edit.
@@ -19,6 +20,7 @@ FIELDS = {
     "gzip": bool,
     "mime": str,
     "task_id": int,
+    "rev": int,
     "before": int,
     "project": str,
     "oid": str,
@@ -114,9 +116,7 @@ class _Server:
                 stderr=subprocess.DEVNULL,
             )
             self.children.append(child)
-            thread = threading.Thread(
-                target=self._run, args=(child, callback), daemon=True
-            )
+            thread = Thread(target=self._run, args=(child, callback), daemon=True)
             try:
                 thread.start()
             except RuntimeError:

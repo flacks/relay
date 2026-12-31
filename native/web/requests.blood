@@ -28,6 +28,64 @@ fn json_type(value: str) -> bool {
     !parts.is_empty() && parts[0].trim().eq_ignore_ascii_case("application/json")
 }
 
+// Both the router and dispatcher use this table. Operation names never
+// come from a JSON field or a portion of a user-supplied path.
+fn post_routes() -> Vec<(str,str)> {
+    [
+        ("/api/action","action"), ("/api/cli","cli"),
+        ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
+        ("/api/reviews","reviews"), ("/api/guides","guides"),
+        ("/api/memories","memories"), ("/api/source/ask","ask"),
+        ("/api/library/lesson","library-request"), ("/api/library/search","library-request"),
+        ("/api/library/read","library-request"), ("/api/library/history","library-request"),
+        ("/api/library/version","library-request"), ("/api/library/preview","library-request"),
+        ("/api/library/commit","library-request"),
+        ("/api/matrix/devices","matrix"), ("/api/matrix/approve","matrix")
+    ]
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TaskSearch { id: i64, rev: i64, query: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Reviews { id: i64, query: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct History { id: i64, phrase: str }
+
+priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
+    match op {
+        "cli" => cli_call(body)?,
+        "guides" | "memories" => {
+            let req = std.json.decode<TaskSearch>(body) catch {
+                _ => fail BadView { reason: if op == "guides" { "Choose a task and search its skills." }
+                                           else { "Choose a task and a search phrase." } }
+            }
+            Call { op: op.clone(), task_id: req.id, rev: req.rev, body: req.query }
+        }
+        "reviews" => {
+            let req = std.json.decode<Reviews>(body) catch {
+                _ => fail BadView { reason: "Choose a task to search its project." }
+            }
+            Call { op: "reviews", task_id: req.id, body: req.query }
+        }
+        "history" => {
+            let req = std.json.decode<History>(body) catch {
+                _ => fail BadView { reason: "Choose a task and a search phrase." }
+            }
+            Call { op: "history", task_id: req.id, body: req.phrase }
+        }
+        // The Matrix sender requires the original bytes, including duplicate keys.
+        _ => Call { op: op.clone(), path, body }
+    }
+}
+
+priv fn invalid_request(reason: str) -> http.Response {
+    let msg = "{\"error\":${std.json.encode(reason)}}"
+    protect(http.Response.text(409, msg), "application/json", false, false)
+}
+
 fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.Stdio } {
     let host = single(req, "Host") catch { _ => return reject(403) }
     let origin = single(req, "Origin") catch { _ => return reject(403) }
@@ -38,8 +96,12 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.
     if !target.starts_with("/") || target.starts_with("//") || target.contains("#") { return reject(400) }
     let path = std.bytes.to_str(req.path()) ?? ""
     let call = if req.method() == .Post {
-        if req.route_id() == http.NO_ROUTE { return reject(400) }
-        if path.starts_with("/api/matrix/") && (origin is .None || target != path) { return reject(403) }
+        let routes = post_routes()
+        let index = req.route_id().to_u64()
+        if index >= routes.len() { return reject(400) }
+        let (route, op) = routes[index]
+        if route != path { return reject(400) }
+        if op == "matrix" && (origin is .None || target != path) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {
@@ -51,15 +113,16 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.
             return reject(400)
         }
         let body = std.bytes.to_str(req.body_bytes()) catch { _ => return reject(400) }
-        Call { op: "post", path, body }
+        post_call(op, move path, move body) catch {
+            BadView { reason } => return invalid_request(reason)
+        }
     } else {
         if req.method() != .Get || !req.body_bytes().is_empty() { return reject(405) }
         let query = std.bytes.to_str(req.query()) ?? ""
         let get = get_call(path, query) catch {
             BadView { reason } => {
                 if path.starts_with("/peek/") { return reject(404) }
-                let msg = "{\"error\":${std.json.encode(reason)}}"
-                return protect(http.Response.text(409, msg), "application/json", false, false)
+                return invalid_request(reason)
             }
         }
         get.gzip = !get.mime.is_empty() && accepts_gzip(req.header("Accept-Encoding") ?? "")

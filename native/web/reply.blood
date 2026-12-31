@@ -8,6 +8,7 @@ struct Call {
     gzip: bool = false
     mime: str = ""
     task_id: i64 = 0
+    rev: i64 = 0
     before: i64 = 9223372036854775807
     project: str = ""
     oid: str = ""

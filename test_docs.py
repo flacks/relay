@@ -35,7 +35,7 @@ def snapshot(revision="a" * 40):
 
 
 def add():
-    return host.change(host.cli(["add", git_project.DOCS, "Connect the two guides"]))
+    return host.change(board.cli(["add", git_project.DOCS, "Connect the two guides"]))
 
 
 def review(card, link="peek/README.md"):
@@ -178,7 +178,7 @@ class Documentation(unittest.TestCase):
         self.assertGreater(host.next_alert(), 0)
 
     def test_registration(self):
-        stale = host.cli(["add", git_project.DOCS, "Stale"])
+        stale = board.cli(["add", git_project.DOCS, "Stale"])
         with (
             patch.object(host, "SOURCE", snapshot("b" * 40)),
             self.assertRaises(ValueError),

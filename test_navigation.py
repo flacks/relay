@@ -68,7 +68,7 @@ class Navigation(unittest.TestCase):
 
     def test_cli_is_read_only(self):
         def cmd(op, *args):
-            return host.inspect_task([op, str(self.tid), *args])
+            return board.cli_request([op, str(self.tid), *args])
 
         self.assertIn("src/checkout.blood", cmd("files", "src"))
         self.assertNotIn("docs/", cmd("files", "src"))

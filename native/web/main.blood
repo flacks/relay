@@ -7,14 +7,11 @@ const EDIT_LIMIT: u64 = 2 * 256 * 1024 + 4096
 // connection at a time, with private callback pipes and no HTTP upstream.
 layer Board(move authority: str): http.App needs { std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let paths = [
-            "/api/action", "/api/cli", "/api/history", "/api/lesson-guides",
-            "/api/reviews", "/api/guides", "/api/memories", "/api/source/ask",
-            "/api/library/lesson", "/api/library/search", "/api/library/read",
-            "/api/library/history", "/api/library/version", "/api/library/preview", "/api/library/commit",
-            "/api/matrix/devices", "/api/matrix/approve"
-        ]
-        for i in 0..paths.len() { b.add(.Post, paths[i], i.to_u32())? }
+        let routes = post_routes()
+        for i in 0..routes.len() {
+            let (path, _) = routes[i]
+            b.add(.Post, path, i.to_u32())?
+        }
     }
     fn handle(mut req: http.Request) -> http.Response {
         dispatch(req, authority)

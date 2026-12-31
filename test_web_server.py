@@ -69,10 +69,41 @@ class BoardServer(unittest.TestCase):
             self.assertEqual(self.post(path, data), (200, binary))
             self.callback.assert_called_once()
             info = self.callback.call_args.kwargs
-            self.assertEqual((info["op"], info["path"]), ("post", path))
+            self.assertEqual((info["op"], info["path"]), ("library-request", path))
             self.assertEqual(info["body"], data.decode())
             self.assertFalse(info["gzip"])
             self.callback.reset_mock()
+
+    def test_searches_match_across_cli_and_browser(self):
+        query = '日本語 🌙\n"quoted" \\ private'
+        for op, fields, args in (
+            ("guides", {"rev": 0}, ["0"]),
+            ("memories", {"rev": 35}, ["35"]),
+            ("reviews", {}, []),
+        ):
+            with self.subTest(op=op):
+                body = json.dumps({"id": 9, **fields, "query": query}).encode()
+                cli = json.dumps([op, "9", *args, query], ensure_ascii=False).encode()
+                self.assertEqual(self.post("/api/" + op, body)[0], 200)
+                self.assertEqual(self.post("/api/cli", cli)[0], 200)
+                browser, terminal = self.callback.call_args_list
+                self.assertEqual(browser, terminal)
+                frame = terminal.kwargs
+                self.assertEqual(frame["op"], op)
+                self.assertEqual(frame["task_id"], 9)
+                self.assertEqual(frame["body"], query)
+                self.assertEqual(frame["rev"], fields.get("rev", 0))
+                self.callback.reset_mock()
+
+    def test_bad_searches_never_reach_the_host(self):
+        for path, data in (
+            ("guides", b'{"id":9,"rev":true,"query":"q"}'),
+            ("memories", b'{"id":9,"rev":0,"query":"q","project":"elsewhere"}'),
+            ("reviews", b'{"id":9,"query":"q","query":"other"}'),
+            ("history", b'{"id":9,"phrase":null}'),
+        ):
+            self.assertEqual(self.post("/api/" + path, data)[0], 409)
+        self.callback.assert_not_called()
 
     def test_native_routes_pass_checked_arguments(self):
         for path, expected in (

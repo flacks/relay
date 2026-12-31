@@ -10,8 +10,18 @@ Each request gets a new connection, with a 10-second request deadline.
 Blood checks the host, origin, allowed POST paths and body limits. Matrix
 device operations require an exact origin and path. Blood selects fixed
 assets and converts GET routes to operations with typed parameters. Use
-positive decimal task IDs and event cursors without leading zeros. Each
-server has its own pipe pair for requests and application replies. The host
+positive decimal task IDs and event cursors without leading zeros.
+
+The terminal sends a JSON array of strings to `/api/cli`. The same Blood
+listener parses the command, checks its arguments and rejects repeated
+options before calling the host. Browser and terminal searches share
+typed calls for memories, guides and reviews. The host binds a terminal
+command to the current project revision, edit scope and provider. It
+checks `--repository` against the task before starting a worker. A skill
+read from the terminal uses the current library revision. Edits still
+require the revision the user reviewed.
+
+Each server has its own pipe pair for requests and application replies. The host
 sends an eight-digit decimal header length, JSON metadata and the raw body.
 An interrupted operation is never replayed. Losing a server stops the pool
 so a service manager can restart it.

@@ -1101,33 +1101,19 @@ def commit_summary(t):
     )
 
 
-def inspect_task(args):
-    action, tid = args[0], int(args[1])
+def inspect_task(tid, request):
     row = project_snapshot("inspect", tid)
     t, files = decode_task(row["data"]), json.loads(row["files"])
     check_files(t, files)
     inputs = tool_inputs(t, files, check_repository(t, row["repository"]))
-    if action == "history":
+    if request["action"] == "history":
         return commit_summary(t)
-    value = args[2] if len(args) > 2 else ""
-    request = {
-        "action": "list" if action == "files" else action,
-        "query": value,
-        "path": "" if action == "search" else value,
-    }
-    paged = t.get("repository") or git_project.ranged(t.get("scope"))
-    if len(args) > 3 and paged and action in ("files", "search"):
-        if len(args) != 4 or not re.fullmatch("[0-9]{1,7}", args[3]):
-            raise ValueError("Use a nonnegative result offset.")
-        request["offset"] = int(args[3])
     if request["action"] not in ("list", "read", "search"):
         raise ValueError("Unknown tool.")
-    if action == "read" and len(args) > 3:
-        if not paged:
+    if not (t.get("repository") or git_project.ranged(t.get("scope"))):
+        if "end" in request:
             raise ValueError("End lines require targeted edits or repository access.")
-        if len(args) != 4 or not re.fullmatch("[1-9][0-9]{0,6}", args[3]):
-            raise ValueError("Use a positive final line.")
-        request["end"] = int(args[3])
+        request.pop("offset", None)
     decision = engine(
         op="answer",
         task={**t, "stage": "Working", "turn": 1, "edit": False},
@@ -1284,193 +1270,40 @@ def work(tid, run_id):
         interrupt_run("failed", tid, run=run_id, error=type(error).__name__)
 
 
-def cli(args):
-    op = args[0]
-    if op == "related" and len(args) == 4:
-        return {
-            "op": op,
-            "left": int(args[1]),
-            "right": int(args[2]),
-            "choice": args[3],
-        }
-    if op == "skill":
-        if not (
-            (len(args) == 5 and args[3] == "save")
-            or (len(args) == 4 and args[3] in ("enable", "disable", "dismiss"))
-        ):
-            raise ValueError("Choose save TEXT, enable, disable or dismiss.")
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "action": args[3],
-            "text": args[4] if len(args) == 5 else "",
-        }
-    if op == "rate-guide":
-        if len(args) != 7:
-            raise ValueError("Use ID REV SKILL VERSION PREVIOUS RATING.")
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "skill": args[3],
-            "version": args[4],
-            "previous": "" if args[5] == "none" else args[5],
-            "rating": "" if args[6] == "clear" else args[6],
-        }
-    if (op == "include-memory" and len(args) == 5) or (
-        op == "remove-memory" and len(args) == 4
-    ):
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "version": args[3],
-            **({"query": args[4]} if len(args) == 5 else {}),
-        }
-    if op in ("include-guide", "remove-guide"):
-        if len(args) != 6:
-            raise ValueError("Use ID REV SKILL LINE VERSION from a guide preview.")
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "skill": args[3],
-            "line": int(args[4]),
-            "version": args[5],
-        }
-    if op in ("include-handoff", "remove-handoff", "approve-scope", "deny-scope"):
-        if len(args) != 4:
-            raise ValueError("Use a task ID, revision and preview version.")
-        return {"op": op, "id": int(args[1]), "rev": int(args[2]), "version": args[3]}
-    if op in ("include-review", "remove-review") and len(args) == 5:
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "source": int(args[3]),
-            "sourceRev": int(args[4]),
-        }
-    if op == "assign" and len(args) in (5, 7):
-        mode = {"effort": args[5], "speed": args[6]} if len(args) == 7 else {}
-        return dict(
-            op=op,
-            id=int(args[1]),
-            rev=int(args[2]),
-            worker=args[3],
-            model=args[4],
-            **mode,
-        )
-    if op == "fork":
-        if len(args) == 5 and args[4] == "--inherit-session":
-            return {
-                "op": op,
-                "id": int(args[1]),
-                "rev": int(args[2]),
-                "text": args[3],
-                "inheritSession": True,
-            }
-        if len(args) != 4:
-            raise ValueError("Use fork ID REV TITLE [--inherit-session].")
-    if op in ("start", "resume"):
-        flags = args[3:]
-        options = {}
-        if "--session" in flags:
-            i = flags.index("--session")
-            if i + 1 >= len(flags) or flags[i + 1] not in (
-                "save",
-                "continue",
-                "temporary",
-            ):
-                raise ValueError("Use --session save, continue or temporary.")
-            options["session"] = flags[i + 1]
-            del flags[i : i + 2]
-        if "--budget" in flags:
-            i = flags.index("--budget")
-            if i + 1 >= len(flags) or flags[i + 1] not in ("6", "12", "24"):
-                raise ValueError("Use --budget 6, 12 or 24.")
-            options["budget"] = int(flags[i + 1])
-            del flags[i : i + 2]
-        allowed = {"--confirm-cloud", "--repository", "--with-memory"}
-        if "--with-memory" in flags:
-            options["withMemory"] = True
-        if op == "resume":
-            allowed.add("--edit")
-            options["edit"] = "--edit" in flags
-        if len(args) < 3 or len(set(flags)) != len(flags) or set(flags) - allowed:
-            raise ValueError(
-                "Use ID REV [--budget 6|12|24] [--with-memory] [--confirm-cloud] [--session save|continue|temporary] [--repository]. Only edit resumes take --edit."
-            )
-        current = decode_task(project_snapshot("task", int(args[1]))["data"])
-        worker = current["worker"]
-        scope = git_project.scope_id(current)
+def command(data):
+    """Bind a parsed terminal action to this board's current task or project."""
+    repository = data.pop("confirmRepository", False)
+    if data["op"] in ("start", "resume"):
+        current = decode_task(project_snapshot("task", data["id"])["data"])
         version = current.get("repository", "")
-        if bool(version) != ("--repository" in flags):
+        if bool(version) != repository:
             raise ValueError(
                 "Use --repository only to confirm an attached read-only repository."
             )
-        return {
-            "op": op,
-            "id": int(args[1]),
-            "rev": int(args[2]),
-            "confirm": "--confirm-cloud" in flags,
-            **options,
-            **({"expectedRepository": version} if version else {}),
-            "expectedLive": adapters.live(worker),
-            **({"expectedScope": scope} if scope else {}),
-        }
-    if op == "accept" and len(args) == 4:
-        return {"op": op, "id": int(args[1]), "rev": int(args[2]), "oid": args[3]}
-    if op == "add":
-        result = {"op": op, "project": args[1], "text": args[2]}
-        options = args[3:]
-        repository = options[-1:] == ["--repository"]
+        if version:
+            data["expectedRepository"] = version
+        data["expectedLive"] = adapters.live(current["worker"])
+        if scope := git_project.scope_id(current):
+            data["expectedScope"] = scope
+    elif data["op"] == "add":
+        name = data["project"]
+        if bundle := PROJECT_BUNDLES.get(name):
+            data["sourceRev"] = bundle["revision"]
+            data.setdefault("scope", bundle_key(bundle))
+        if name in git_project.PINNED and pinned_snapshot(name, data.get("scope", "")):
+            data["sourceRev"] = SOURCE["revision"]
         if repository:
-            options = options[:-1]
-        if len(options) % 2:
-            raise ValueError(
-                "Use add PROJECT TITLE [--scope NAME] [--plan REV] [--repository]."
-            )
-        for flag, value in zip(options[::2], options[1::2], strict=True):
-            if flag == "--scope" and "scope" not in result:
-                result["scope"] = value
-            elif (
-                flag == "--plan"
-                and "planRev" not in result
-                and isinstance(value, str)
-                and re.fullmatch("[1-9][0-9]{0,17}", value)
-            ):
-                result["planRev"] = int(value)
-            else:
-                raise ValueError(
-                    "Use add PROJECT TITLE [--scope NAME] [--plan REV] [--repository]."
-                )
-        if args[1] in PROJECT_BUNDLES:
-            bundle = PROJECT_BUNDLES[args[1]]
-            result["sourceRev"] = bundle["revision"]
-            result.setdefault("scope", bundle_key(bundle))
-        if args[1] in git_project.PINNED and pinned_snapshot(
-            args[1], result.get("scope", "")
-        ):
-            result["sourceRev"] = SOURCE["revision"]
-        if repository:
-            key = result.get("scope", git_project.DEFAULT_SCOPE)
+            key = data.get("scope", git_project.DEFAULT_SCOPE)
             for project in registered_projects():
-                if project["project"] == args[1]:
+                if project["project"] == name:
                     for item in project["scopes"]:
                         if item["id"] == key and "repository" in item:
-                            result["repository"] = item["repository"]["version"]
-            if not result.get("repository"):
+                            data["repository"] = item["repository"]["version"]
+            if not data.get("repository"):
                 raise ValueError(
                     "No read-only repository is registered for this scope."
                 )
-        return result
-    return {
-        "op": op,
-        "id": int(args[1]),
-        "rev": int(args[2]),
-        "text": args[3] if len(args) > 3 else "",
-    }
+    return data
 
 
 def download(tid, expected):
@@ -1595,36 +1428,31 @@ def refresh_library():
         refresh_library_locked()
 
 
-def library_request(path, data=None):
+def library_request(path, data=None, *, latest=False):
+    # CLI reads bind to the current library. An edit always carries the
+    # revision the operator saw, even when another client has refreshed.
+    if latest and path not in (
+        "/api/library/search",
+        "/api/library/read",
+        "/api/library/history",
+    ):
+        raise ValueError("Unknown library view.")
     if path == "/api/library/lesson":
         return lesson_guides(data, draft=True)
-    if path in EDIT_ROUTES:
-        return edit_library(path, data)
-    if LIBRARY_EDITOR and path in ("/api/library", "/api/cli"):
+    if LIBRARY_EDITOR and (latest or path == "/api/library"):
         refresh_library()
     current = LIBRARY
+    if latest:
+        if current is None:
+            raise ValueError("No skill library installed.")
+        data["revision"] = current.revision
+    if path in EDIT_ROUTES:
+        return edit_library(path, data)
     if current is None:
         raise ValueError("No skill library installed.")
-    if path == "/api/library" or (path == "/api/cli" and data == ["library"]):
+    if path == "/api/library":
         return (
             {**current.catalog, "editable": True} if LIBRARY_EDITOR else current.catalog
-        )
-    if path == "/api/cli":
-        if len(data) == 3 and data[1] == "search":
-            return current.search(current.revision, data[2], engine)
-        if len(data) in (3, 4) and data[1] == "read":
-            return current.read(current.revision, *data[2:])
-        if len(data) in (3, 4) and data[1] == "history":
-            return edit_library(
-                "/api/library/history",
-                {
-                    "revision": current.revision,
-                    "id": data[2],
-                    "path": data[3] if len(data) == 4 else "SKILL.md",
-                },
-            )
-        raise ValueError(
-            "Use library, library search TEXT or library read/history CATEGORY/SKILL [PATH]."
         )
     if isinstance(data, dict):
         if path == "/api/library/search" and set(data) == {"revision", "query"}:
@@ -1782,49 +1610,6 @@ def asset(path, mime, gzip):
     )
 
 
-def cli_request(data):
-    if not isinstance(data, list) or not data:
-        raise ValueError("Choose a CLI command.")
-    op = data[0]
-    if op == "library":
-        return library_request("/api/cli", data)
-    if op == "memories" and len(data) == 4:
-        return find_memories(int(data[1]), int(data[2]), data[3])
-    if op == "guides" and len(data) in (3, 4):
-        return find_guides(int(data[1]), int(data[2]), *data[3:])
-    if op == "reviews" and len(data) in (2, 3):
-        return find_reviews(int(data[1]), data[2] if len(data) == 3 else "")
-    if op == "handoff" and len(data) == 2:
-        return handoff(project=data[1])
-    if op == "preview-handoff" and len(data) == 2:
-        return handoff(tid=int(data[1]))
-    if op == "plan" and len(data) == 2:
-        if not any(r["project"] == data[1] for r in registered_projects()):
-            raise ValueError("Choose a registered code project.")
-        return worker_action("plan-view", {"op": "plan", "project": data[1]})
-    if op == "milestone" and len(data) in (2, 3):
-        return milestone(data[1], int(data[2]) if len(data) == 3 else None)
-    if op == "skills" and len(data) in (1, 2):
-        return worker_action(
-            "learning",
-            {"op": "skills", **({"project": data[1]} if len(data) == 2 else {})},
-        )
-    if data == ["related"]:
-        if not related.enabled():
-            return {"state": "disabled", "pairs": []}
-        return worker_action("learning", {"op": "related"})
-    if data == ["feedback"]:
-        return worker_action("context-view", {"op": "feedback"})
-    if data == ["projects"]:
-        return registered_projects()
-    if data == ["scopes"]:
-        return available_scopes()
-    if op in ("files", "read", "search", "history"):
-        output = inspect_task(data)
-        return "".join(ch for ch in output if ch.isprintable() or ch in "\n\t")
-    return change(cli(data))
-
-
 def serve(port=8492):
     return web_server.serve(native("relay-web"), port, serve_request)
 
@@ -1837,6 +1622,7 @@ def serve_request(
     gzip=False,
     mime="",
     task_id=0,
+    rev=0,
     before=2**63 - 1,
     project="",
     oid="",
@@ -1844,44 +1630,50 @@ def serve_request(
     if STARTING.is_set():
         return web_server.Reply(503, b'{"error":"Relay is starting. Retry shortly."}')
     try:
-        if op == "post":
-            if path in MATRIX_ROUTES:
-                # Preserve the original JSON for the sender's strict parser.
-                result = matrix_request(path, body.encode())
-            elif path == "/api/action":
-                result = change(json.loads(body))
-            elif path == "/api/cli":
-                result = cli_request(json.loads(body))
-            elif path in EDIT_ROUTES or path in (
-                "/api/library/lesson",
-                "/api/library/search",
-                "/api/library/read",
-            ):
-                result = library_request(path, json.loads(body))
-            elif path == "/api/source/ask":
-                result = ask_source(json.loads(body))
-            elif path == "/api/lesson-guides":
-                result = lesson_guides(json.loads(body))
-            elif path == "/api/memories":
-                data = json.loads(body)
-                if not isinstance(data, dict) or set(data) != {"id", "rev", "query"}:
-                    raise ValueError("Choose a task and a search phrase.")
-                result = find_memories(data["id"], data["rev"], data["query"])
-            elif path == "/api/guides":
-                data = json.loads(body)
-                if not isinstance(data, dict) or set(data) != {"id", "rev", "query"}:
-                    raise ValueError("Choose a task and search its skills.")
-                result = find_guides(data["id"], data["rev"], data["query"])
-            elif path == "/api/reviews":
-                data = json.loads(body)
-                if not isinstance(data, dict) or set(data) != {"id", "query"}:
-                    raise ValueError("Choose a task to search its project.")
-                result = find_reviews(data["id"], data["query"])
-            elif path == "/api/history":
-                data = json.loads(body)
-                result = matches(data["id"], data["phrase"])
-            else:
-                return web_server.Reply(400, b"{}")
+        if op == "matrix":
+            # Preserve the original JSON for the sender's strict parser.
+            result = matrix_request(path, body.encode())
+        elif op == "action":
+            result = change(json.loads(body))
+        elif op == "command":
+            result = change(command(json.loads(body)))
+        elif op in ("library-request", "library-current"):
+            result = library_request(
+                path, json.loads(body), latest=op == "library-current"
+            )
+        elif op == "ask":
+            result = ask_source(json.loads(body))
+        elif op == "lesson-guides":
+            result = lesson_guides(json.loads(body))
+        elif op == "memories":
+            result = find_memories(task_id, rev, body)
+        elif op == "guides":
+            result = find_guides(task_id, rev, body)
+        elif op == "reviews":
+            result = find_reviews(task_id, body)
+        elif op == "history":
+            result = matches(task_id, body)
+        elif op == "plan":
+            if not any(r["project"] == project for r in registered_projects()):
+                raise ValueError("Choose a registered code project.")
+            result = worker_action("plan-view", {"op": "plan", "project": project})
+        elif op == "skills":
+            result = worker_action("learning", json.loads(body))
+        elif op == "related":
+            result = (
+                worker_action("learning", {"op": "related"})
+                if related.enabled()
+                else {"state": "disabled", "pairs": []}
+            )
+        elif op == "feedback":
+            result = worker_action("context-view", {"op": "feedback"})
+        elif op == "projects":
+            result = registered_projects()
+        elif op == "scopes":
+            result = available_scopes()
+        elif op == "inspect":
+            output = inspect_task(task_id, json.loads(body))
+            result = "".join(ch for ch in output if ch.isprintable() or ch in "\n\t")
         elif op == "patch":
             patch = download(task_id, oid)
             return web_server.Reply(
@@ -1898,8 +1690,8 @@ def serve_request(
             result = handoff(project=project)
         elif op == "handoff":
             result = handoff(tid=task_id)
-        elif op == "milestone":
-            result = milestone(project, task_id)
+        elif op in ("milestone", "current-milestone"):
+            result = milestone(project, task_id if op == "milestone" else None)
         elif op == "read":
             result = read(path)
         elif op in ("web", "source", "library", "peek"):

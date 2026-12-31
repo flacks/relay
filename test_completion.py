@@ -63,7 +63,7 @@ class Completion(unittest.TestCase):
         }
         self.enterContext(patch.object(host, "PROJECT_BUNDLES", {PROJECT: bundle}))
         host.init()
-        self.card = host.change(host.cli(["add", PROJECT, "Adjust the delay"]))
+        self.card = host.change(board.cli(["add", PROJECT, "Adjust the delay"]))
         self.tid = self.card["id"]
         self.repo = git_project.task_repository(root, self.card)
         self.run_id = self.launch(self.card)

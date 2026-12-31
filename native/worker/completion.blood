@@ -67,7 +67,7 @@ priv fn save_report(path: str, run: i64, job: Task, head: Checkpoint, files: str
     let snapshot = std.json.decode<std.Map<str,str>>(files) catch { _ => fail bsqlite.Error.Mismatch }
     let outcome = demo_result(report.task,snapshot,originals)
     let queued = record_step(mut db,report.task,outcome,notify)?
-    if job.project != "Relay" && outcome.kind == "checks" {
+    if !investigation_task(job) && outcome.kind == "checks" {
         propose_lesson(mut db,report.task,report.step.lesson,0,[])?
     }
     let _ = db.exec("COMMIT")?

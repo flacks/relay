@@ -177,6 +177,7 @@ priv struct LiveItem { kind: str, text: str, id: u64 }
 priv struct LivePage {
     id: str, title: str, project: str, status: str, rev: u64
     items: Vec<LiveItem>, approval: str
+    @std.Json(omit_empty) starter: str = ""
 }
 @derive(std.Json)
 priv struct LiveError { error: str }
@@ -210,6 +211,8 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
         .Read { id, before } => {
             let page = std.json.decode<LivePage>(raw) catch { _ => fail unavailable() }
             if page.id != id || page.rev == 0 { fail unavailable() }
+            if !page.starter.is_empty() && ((before ?? 0) != 0 || page.rev != 1 || page.status != "idle" ||
+                !page.items.is_empty() || page.starter.len() > 4096 || page.starter.contains("\u{0}")) { fail unavailable() }
             let previous = 0u64
             for item in page.items {
                 if item.id <= previous || (before is .Some(end) && item.id >= end) { fail unavailable() }
@@ -233,6 +236,16 @@ fn live_session(c: Settings, body: str) -> str needs { std.os.Libc, std.sys.Cloc
         fail Problem { status: 503, message: "No session reply. Refresh before repeating an action." }
     }
     session_response(request,raw)?
+}
+
+test "session starters are only included in the first empty page" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let req = SessionIntent.Read { id:id.clone() }
+    let raw = "{\"id\":\"$id\",\"title\":\"A\",\"project\":\"Demo\",\"status\":\"idle\",\"rev\":1,\"items\":[],\"approval\":\"\",\"starter\":\"draft\"}"
+    assert session_response(req,raw)?.contains("draft")
+    assert !session_response(.List {},"{\"projects\":[\"Demo\"],\"sessions\":[$raw]}")?.contains("draft")
+    assert (try session_response(req,raw.replace("\"rev\":1","\"rev\":2"))).is_err()
+    assert (try session_response(.Read { id:id.clone(), before:.Some(5) },raw)).is_err()
 }
 
 test "session responses preserve ordered page IDs and hide server-only fields" {

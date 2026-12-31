@@ -18,7 +18,7 @@ priv fn lesson_error(message: str) -> str {
 fn lesson_limit(origin: str) -> u64 fails { bsqlite.Error } {
     if origin.is_empty() { return 1200 }
     let task = stored_task(origin)?
-    if task.project == "Relay docs" || task.project == "Relay code" ||
+    if task.project == "Relay docs" || relay_code(task) || (task.project == "Relay" && task.scope == "docs") ||
         task.scope == "subq-routing" || selected_scope(task.scope) { return 360 }
     1200
 }

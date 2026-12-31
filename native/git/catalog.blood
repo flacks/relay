@@ -135,7 +135,9 @@ fn select_project(raw: str) -> str {
         return rejected("Project snapshot changed. Refresh the project list.")
     }
     let key = req.scope
-    if key.is_empty() && offer.project == "Relay code" { key = "markdown" }
+    if key.is_empty() && (offer.project == "Relay" || offer.project == "Relay code") {
+        key = if offer.scopes.len() == 1 { offer.scopes[0].id.clone() } else { "markdown" }
+    }
     if key.is_empty() && req.terminal && offer.scopes.len() == 1 { key = offer.scopes[0].id.clone() }
     for option in offer.scopes {
         if option.id != key { continue }

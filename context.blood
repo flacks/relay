@@ -50,7 +50,7 @@ fn saved_progress(input:Input) -> str {
 
 fn context(input: Input) -> str {
     let task = input.task
-    if task.project=="Relay" {return source_review(input)}
+    if investigation_task(task) {return source_review(input)}
     if task.project=="Relay docs" || pinned_code(task) {return pinned_context(input)}
     let mode = if task.edit { "Edits enabled. Each match must be unique and exact." } else { "Read only. Never edit." }
     let prompt = r#"Complete the task on the project using the available tools. Reply only with ONE JSON object per turn.
@@ -169,7 +169,7 @@ Checks run after finish. Never claim unverified results.
         intro.push("Task files: ${std.text.join(input.files, ", ")}\n")
         if !task.repository.is_empty() {intro.push("Other files are read only.\n")}
         intro
-    } else if pinned_code(task) {
+    } else if pinned_code(task) && task.scope != "docs" {
         let intro = if task.scope.starts_with("files-") {
             "Static checks for conflict markers and JSON/TOML syntax, no build or code execution. Paths count toward size."
         } else if task.scope=="subq-routing" {
@@ -203,12 +203,12 @@ Never claim a check ran without evidence.
     prompt.push("$mode Source ${task.sourceRev}\n")
     prompt.push(call_limit(task))
     let browsing=!task.repository.is_empty()
-    if !ranged(task) && !browsing && pinned_code(task) {prompt.push("Limit: 13000 UTF-8 bytes total.\n")}
+    if !ranged(task) && !browsing && pinned_code(task) && task.scope != "docs" {prompt.push("Limit: 13000 UTF-8 bytes total.\n")}
     if can_request_scope(task) {
         prompt.push(r#"{"action":"request_scope","paths":["file"],"summary":"why editing it is necessary"}
 Only if needed, read 1-4 additional files this run then request them by exact path. This pauses for approval, even on the last call.
 "#)
-        if task.project=="Relay code" {
+        if relay_code(task) {
             prompt.push("Eligible: docs.blood, navigation.blood, tools.blood, source.blood, context.blood, contracts.blood.\n")
         } else {
             prompt.push("At most 8 targets and 128 KiB combined.\n")
@@ -276,4 +276,13 @@ List/search accept optional directory path and offset. Results are excerpts. Cit
     }
     prompt.push("Recent activity:\n$tail\nLatest operator direction: $guide\n")
     clip(prompt,20000)
+}
+
+test "documentation uses the two guides and investigations stay read only" {
+    let docs = Task { project: "Relay", scope: "docs" }
+    assert !investigation_task(docs)
+    assert investigation_task(Task { project: "Relay" })
+    let prompt = pinned_context(Input { task: docs })
+    assert prompt.contains("Review Relay documentation.")
+    assert !prompt.contains("Work on the Markdown checker")
 }

@@ -217,7 +217,7 @@ pub fn approved_scope(data: str, files: str, references: str, pending: str) -> O
 fn expand_scope(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
     let job = std.json.decode<Expansion>(raw) catch { _ => return rejected("Invalid scope request.") }
     let task = job.task
-    let internal = task.project == "Relay code"
+    let internal = task.project == "Relay code" || (task.project == "Relay" && task.scope != "docs" && task.scope != "session" && !task.scope.is_empty())
     if !oid(task.base) || task.id == 0 || !oid(task.sourceRev) { return rejected("Invalid scope request.") }
     if !internal {
         let original = if task.registration.is_empty() { task.scope.clone() } else { task.registration.clone() }

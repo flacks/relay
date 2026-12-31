@@ -64,7 +64,7 @@ class Integration(unittest.TestCase):
         self.host.env.update(
             CREDENTIALS_DIRECTORY=str(home),
             RELAY_CODEX_SOCKET=str(socket_path),
-            RELAY_INTEGRATION_SOCKETS=json.dumps({"Relay docs": str(land)}),
+            RELAY_INTEGRATION_SOCKETS=json.dumps({"Relay": str(land)}),
         )
         self.addCleanup(self.host.stop)
         self.host.start()
@@ -125,13 +125,13 @@ class Integration(unittest.TestCase):
             },
             {"action": "finish", "summary": "Linked both guides."},
         ]
-        card = self.api("cli", ["add", "Relay docs", "Connect both guides"])
+        card = self.api("cli", ["add", "Relay", "Connect both guides", "--scope", "docs"])
         self.assertEqual(card["sourceRev"], self.source)
         tid = card["id"]
         self.api(
             "action",
             dict(
-                op="start", id=tid, rev=card["rev"], session="save", edit=True, **LIVE
+                op="start", expectedScope="docs", id=tid, rev=card["rev"], session="save", edit=True, **LIVE
             ),
         )
         deadline = time.monotonic() + 12

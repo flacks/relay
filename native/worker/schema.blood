@@ -61,6 +61,24 @@ priv fn import_lessons(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     }
 }
 
+// Keep the task IDs, immutable activity, files and evidence. The older
+// unscoped Relay investigations already have their final identity. A
+// conflicting plan, current milestone or reserved wording must roll back
+// the entire transaction instead of silently choosing a winner.
+priv fn consolidate_relay(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(r#"UPDATE tasks SET data=json_set(data,
+            '$.project','Relay','$.scope',CASE json_extract(data,'$.project')
+                WHEN 'Relay docs' THEN 'docs'
+                ELSE coalesce(nullif(json_extract(data,'$.scope'),''),'markdown') END)
+        WHERE json_extract(data,'$.project') IN ('Relay code','Relay docs')"#)?
+    for table in ["lessons","lesson_keys","review_corrections","project_plans","milestones"] {
+        let _ = db.exec("UPDATE $table SET project='Relay' WHERE project IN ('Relay code','Relay docs')")?
+    }
+    if db.query("SELECT id FROM lessons WHERE project='Relay' AND state='Enabled' LIMIT 4")?.len() > 3 {
+        fail bsqlite.Error.Mismatch
+    }
+}
+
 fn initialize(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = begin_write(path,0)?
     defer bsqlite.Database.close(move db)
@@ -133,6 +151,7 @@ fn initialize(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsql
         WHERE accepted IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM review_corrections r WHERE r.task=s.task AND r.rule=s.rule)"#)?
     import_lessons(mut db)?
+    consolidate_relay(mut db)?
     let _ = db.exec(r#"CREATE TABLE IF NOT EXISTS related_queue(
         task INTEGER PRIMARY KEY REFERENCES review_corrections(task),
         state TEXT NOT NULL DEFAULT 'checking')"#)?
@@ -158,5 +177,60 @@ test "board initialization is transactional and never seeds or recovers" {
         defer bsqlite.Database.close(move db)
         assert db.query(r#"SELECT id FROM tasks WHERE json_extract(data,'$.stage')='Working'"#)?.len() == 1
         assert db.query("SELECT seq FROM events")?.len() == 0
+    }
+}
+
+test "unify the project once while retaining scopes, evidence and source investigations" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = initialize("/board")?
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"INSERT INTO tasks VALUES
+                (1,'{"id":1,"project":"Relay docs","scope":"","extra":37}','{}'),
+                (2,'{"id":2,"project":"Relay code","scope":"context"}','{}'),
+                (3,'{"id":3,"project":"Relay code"}','{}'),
+                (4,'{"id":4,"project":"Relay","scope":""}','{}'),
+                (5,'{"id":5,"project":"Other"}','{}')"#)?
+            let _ = db.exec("INSERT INTO events VALUES(99,1,'guide','Relay docs',1)")?
+            let _ = db.exec("INSERT INTO lessons VALUES(7,1,'Relay docs','Suggested','Rule',4)")?
+            let _ = db.exec("INSERT INTO lesson_keys VALUES(9,'Relay docs','rule',7,1)")?
+            let _ = db.exec("INSERT INTO review_corrections(task,guide,project,rule) VALUES(1,99,'Relay docs',9)")?
+            let _ = db.exec("INSERT INTO project_plans VALUES('Relay code',2,'Brief')")?
+            let _ = db.exec("INSERT INTO milestones VALUES(3,'Relay code','Title',0)")?
+        }
+        let _ = initialize("/board")?
+        let _ = initialize("/board")?
+        let db = bsqlite.Database.open("/board")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT json_extract(data,'$.scope') FROM tasks WHERE json_extract(data,'$.project')='Relay' ORDER BY id")?
+        assert rows.len() == 4
+        assert rows.rows[0].vals[0].as_str() == .Some("docs")
+        assert rows.rows[1].vals[0].as_str() == .Some("context")
+        assert rows.rows[2].vals[0].as_str() == .Some("markdown")
+        assert rows.rows[3].vals[0].as_str() == .Some("")
+        assert db.query("SELECT 1 FROM tasks WHERE id=1 AND json_extract(data,'$.extra')=37")?.len() == 1
+        assert db.query("SELECT 1 FROM events WHERE seq=99 AND text='Relay docs'")?.len() == 1
+        for table in ["lessons","lesson_keys","review_corrections","project_plans","milestones"] {
+            assert db.query("SELECT 1 FROM $table WHERE project='Relay'")?.len() == 1
+        }
+    }
+}
+
+test "a conflicting edit history rolls the entire project rename back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = initialize("/board")?
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(r#"INSERT INTO tasks VALUES(1,'{"project":"Relay docs"}','{}')"#)?
+            let _ = db.exec("INSERT INTO lessons VALUES(1,1,'Relay docs','Enabled','Rule',1),(2,2,'Relay code','Dismissed','Rule',1)")?
+            let _ = db.exec("INSERT INTO lesson_keys VALUES(1,'Relay docs','rule',1,1),(2,'Relay code','rule',2,1)")?
+        }
+        assert (try initialize("/board")).is_err()
+        let db = bsqlite.Database.open("/board")?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT 1 FROM tasks WHERE json_extract(data,'$.project')='Relay docs'")?.len() == 1
+        assert db.query("SELECT 1 FROM lessons WHERE project='Relay'")?.len() == 0
     }
 }

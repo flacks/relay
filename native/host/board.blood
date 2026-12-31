@@ -2,13 +2,13 @@ namespace web
 
 fn matrix_names(c: Settings) -> Vec<str> {
     if setting(c,"RELAY_MATRIX_SOCKET").is_empty() { return [] }
-    let names: Vec<str> = ["Relay docs","Relay code"]
+    let names: Vec<str> = ["Relay"]
     for name in file_keys(c.bundles) { names.push(name.clone()) }
     names
 }
 fn registered(c: Settings) -> Vec<str> {
     let names = Vec.new<str>()
-    for name in file_keys(c.registry) { if name != "Relay docs" { names.push(name.clone()) } }
+    for name in file_keys(c.registry) { names.push(name.clone()) }
     names
 }
 fn require_project(c: Settings, project: str) fails { Problem } {
@@ -133,21 +133,20 @@ fn task_view(c: Settings, tid: i64, before: i64) -> std.json.Value
 }
 
 fn code_scopes(c: Settings) -> std.json.Value {
-    let scopes = member(member(c.registry,"Relay code"),"scopes")
+    let scopes = member(member(c.registry,"Relay"),"scopes")
     if scopes.is_null() { array([]) } else { scopes }
 }
 fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     let names = registered(c)
     let all = file_keys(projects(c))
     for name in names { all.push(name.clone()) }
-    if has(c.registry,"Relay docs") { all.push("Relay docs") }
     let plans = worker(c,"plan-view",obj([("op",js("plans")),("projects",path_array(names))]))?
     let lessons = worker(c,"learning",obj([("op",js("learning")),("compare",flag(comparing(c)))]))?
     let peek = std.sys.Fs.exists("${c.root}/web/peek/surface.wasm") catch { _ => false }
     overlay(obj([
         ("providers",route(c,"catalog",obj([]))?),("peek",flag(peek)),("projects",path_array(all)),
-        ("matrixProjects",path_array(matrix_names(c))),("docs",member(member(c.registry,"Relay docs"),"revision")),
-        ("code",member(member(c.registry,"Relay code"),"revision")),("scopes",code_scopes(c)),
+        ("matrixProjects",path_array(matrix_names(c))),("docs",member(member(c.registry,"Relay"),"revision")),
+        ("code",member(member(c.registry,"Relay"),"revision")),("scopes",code_scopes(c)),
         ("registered",registered_projects(c)),("plans",plans),("source",member(c.source,"revision")),
         ("live",flag(live(c,"strata"))),("memoryProjects",path_array(file_keys(memory_projects(c)))),
         ("refreshProjects",path_array(refresh_projects(c))),

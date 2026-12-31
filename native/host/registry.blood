@@ -25,7 +25,7 @@ fn path_names(list: std.json.Value) -> Vec<str> fails { Problem } {
 }
 
 fn tracked(c: Settings, name: str) -> bool {
-    name == "Relay code" || name == "Relay docs" || has(c.bundles,name)
+    name == "Relay" || has(c.bundles,name)
 }
 
 fn projects(c: Settings) -> std.json.Value {
@@ -129,11 +129,21 @@ fn initialize_projects(mut c: Settings) needs { std.sys.Process, std.sys.Fs } fa
     if !(c.source is .Null) {
         let rev = field(c.source,"revision")
         let rows = member(c.source,"files")
-        entries.push(catalog(c,"Relay code",rev,"",rows,obj([]),member(c.manifest,"inputs"),member(c.manifest,"presets"))?)
+        let code = catalog(c,"Relay code",rev,"",rows,obj([]),member(c.manifest,"inputs"),member(c.manifest,"presets"))?
         let docs = member(c.manifest,"docs")
         let preset = obj([("id",js("")),("label",js("Relay docs")),("files",docs.clone()),("checks",js("Markdown checks"))])
         let doc_rows = catalog_rows(pick(source_files(c.source)?,path_names(docs)?))
-        entries.push(catalog(c,"Relay docs",rev,"",doc_rows,obj([]),docs,array([preset]))?)
+        let guides = catalog(c,"Relay docs",rev,"",doc_rows,obj([]),docs,array([preset]))?
+        let .List { items } = member(code,"scopes") else { fail unavailable() }
+        let .List { items: options } = member(guides,"scopes") else { fail unavailable() }
+        for i in 0..options.len() {
+            let option = options.get(i)
+            items.push(overlay(option,obj([("id",js("docs")),("label",js("Documentation"))])))
+        }
+        if setting(c,"RELAY_SESSIONS_SOCKET").starts_with("/") && terminal_enabled(c,"Relay") {
+            items.push(session_scope())
+        }
+        entries.push(obj([("project",js("Relay")),("revision",js(rev)),("scopes",.List { items: move items })]))
     }
     for name in file_keys(c.bundles) {
         let bundle = member(c.bundles,name)
@@ -155,7 +165,6 @@ fn initialize_projects(mut c: Settings) needs { std.sys.Process, std.sys.Fs } fa
 fn registered_projects(c: Settings) -> std.json.Value needs { std.sys.Fs } {
     let out = Vec.new<std.json.Value>()
     for name in file_keys(c.registry) {
-        if name == "Relay docs" { continue }
         // An unreadable local override disables only its own project. Never
         // silently fall back to an older deployed revision for new tasks.
         let bundle = active_bundle(c,name) catch { _ => continue }

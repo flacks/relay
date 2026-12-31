@@ -75,11 +75,6 @@ priv fn choose_project(mut s: Model, project: str, mut out: Vec<Command>) {
             note.push("</select></label><div class=\"scope-title\"><span>${source_label(revision)}</span></div><div id=\"scope-preview\">${scope_info(scopes[0],true)}</div>")
         }
         note.push(plan_snapshot(plan,true))
-    } else if project == "Relay docs" && s.cfg.docs.is_some() {
-        let docs = std.json.object()
-        docs.push("revision",encode_text(s.cfg.docs ?? ""))
-        s.dialog.offer = docs.finish()
-        note = docs_note(s.cfg.docs ?? "")
     }
     markup(mut out,"#project-source",move note)
 }

@@ -53,7 +53,7 @@ fn decide_scope(path: str, raw: str) -> str
     let direction = "Declined. Keep these files read-only and do not request them again"
     if approve {
         let .Some(change) = update else { return action_error(stale) }
-        if (job.project == "Relay code") != a.base.is_empty() { return action_error(stale) }
+        if relay_code(job) != a.base.is_empty() { return action_error(stale) }
         if !save_references(mut db,job.repository,a.references,false)? { return action_error(stale) }
         if !a.base.is_empty() {
             if job.registration.is_empty() { job.registration = job.scope.clone() }

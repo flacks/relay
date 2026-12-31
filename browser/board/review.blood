@@ -55,6 +55,9 @@ fn repository_access(scope: std.json.Value, choosing: bool = false) -> str {
 }
 
 fn scope_info(scope: std.json.Value, choosing: bool = false) -> str {
+    if string(scope,"id") == "session" {
+        return "<p>Track the task here and work in the checkout from Sessions. Creating a card won’t start a conversation or grant a worker file access.</p>"
+    }
     let files = rows(scope,"files")
     let out = "<div class=\"scope-info\"><div class=\"scope-files\">Editable"
     for path in files { out.push(" <code>${esc(plain(path))}</code>") }

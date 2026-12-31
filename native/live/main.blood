@@ -14,7 +14,7 @@ fn route_hex(value: str, length: u64) -> bool {
 @std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
 enum SessionIntent {
     List {},
-    New { project: str, title: str },
+    New { project: str, title: str, @std.Json(omit_empty) starter: str = "" },
     Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
     Send { id: str, rev: u64, text: str },
     Stop { id: str, rev: u64 },
@@ -37,7 +37,8 @@ priv fn parse(body: str) -> SessionIntent fails { Failure } {
     let req = std.json.decode<SessionIntent>(body) catch { _ => fail bad }
     let valid = match req {
         .List {} => true,
-        .New { project, title } => session_label(project,80) && session_label(title,100),
+        .New { project, title, starter } => session_label(project,80) && session_label(title,100) &&
+            starter.len() <= 4096 && !starter.contains("\u{0}") && (starter.is_empty() || !starter.trim().is_empty()),
         .Read { id, before } => session_target(id,before ?? 1),
         .Send { id, rev, text } => session_target(id,rev) && text.len() <= 16384 &&
             !text.trim().is_empty() && !text.contains("\u{0}"),
@@ -88,7 +89,7 @@ priv fn catalog(args: Vec<str>) -> Vec<Project> fails { Failure } {
     projects
 }
 
-priv fn project(projects: Vec<Project>, name: str) -> Project fails { Failure } {
+fn project(projects: Vec<Project>, name: str) -> Project fails { Failure } {
     for p in projects {
         if p.label == name { return Project { label:name.clone(),cwd:p.cwd.clone(),exe:p.exe.clone(),slot:p.slot } }
     }
@@ -103,13 +104,13 @@ priv fn index(projects: Vec<Project>) -> Listing needs { std.sys.Fs } fails { Fa
         if !entry.name.ends_with(".session") { continue }
         let parts = entry.name.split(".")
         if parts.len() != 2 || !route_hex(parts[0],32) { continue }
-        let s = observe(parts[0])?
+        let s = observe(parts[0],projects)?
         if data.projects.contains(s.project) { data.sessions.push(summary(s)) }
     }
     data
 }
 
-priv fn create(projects: Vec<Project>, label: str, title: str)
+priv fn create(projects: Vec<Project>, label: str, title: str, starter: str)
     -> str needs { std.sys.Fs, std.sys.Random } fails { Failure } {
     let _ = project(projects,label)?
     let lock = std.sys.Fs.lock_path("catalog") catch { _ => fail Failure {} }
@@ -118,7 +119,7 @@ priv fn create(projects: Vec<Project>, label: str, title: str)
     let entropy = std.sys.Random.bytes(16) catch { _ => fail Failure {} }
     let id = std.enc.hex_str(entropy.view_of())
     if !route_hex(id,32) || (std.sys.Fs.exists("$id.session") catch { _ => fail Failure {} }) { fail Failure {} }
-    let s = Session { id:id.clone(),project:label.clone(),title:title.trim() }
+    let s = Session { id:id.clone(),project:label.clone(),title:title.trim(),starter:starter.clone() }
     publish(mut s)?
     "{\"id\":\"$id\"}"
 }
@@ -134,12 +135,13 @@ priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str)
     let guard = std.sys.Fs.try_lock_path("$id.writer") catch { _ => fail Failure {} }
     let .Some(lock) = move guard else { return stale() }
     defer std.sys.Fs.Lock.release(move lock)
-    let s = load(id)?
+    let s = load(id,projects)?
     if s.rev != rev || active(s) { return stale() }
     let p = project(projects,s.project)?
     let lease = std.sys.Fs.try_lock_path("checkout-${p.slot}") catch { _ => fail Failure {} }
     let .Some(checkout) = move lease else { return r#"{"error":"busy"}"# }
     defer std.sys.Fs.Lock.release(move checkout)
+    s.starter = ""
     s.status = "running"
     s.epoch = s.rev+1
     record(mut s,"user",text)
@@ -161,16 +163,16 @@ priv fn run(args: Vec<str>) -> str
     let req = read_frame()?
     match req {
         .List {} => std.json.encode(index(projects)?),
-        .New { project, title } => create(projects,project,title)?,
+        .New { project, title, starter } => create(projects,project,title,starter)?,
         .Read { id, before } => {
-            let s = observe(id)?
+            let s = observe(id,projects)?
             let _ = project(projects,s.project)?
             render(move s,before ?? 0)?
         },
         .Send { id, rev, text } => submit(projects,id,rev,text)?,
-        .Stop { id, rev } => signal(id,rev,"stop")?,
-        .Allow { id, rev } => signal(id,rev,"allow")?,
-        .Deny { id, rev } => signal(id,rev,"deny")?,
+        .Stop { id, rev } => signal(id,rev,"stop",projects)?,
+        .Allow { id, rev } => signal(id,rev,"allow",projects)?,
+        .Deny { id, rev } => signal(id,rev,"deny",projects)?,
     }
 }
 
@@ -190,4 +192,25 @@ test "only a registered project selects paths and duplicate roots share one slot
     assert (try parse(r#"{"op":"new","project":"First","title":"a","cwd":"/"}"#)).is_err()
     assert (try parse(r#"{"op":"allow","id":"../","rev":1}"#)).is_err()
     assert (try parse(r#"{"op":"list","op":"list"}"#)).is_err()
+}
+
+test "old session labels follow Relay only if the old checkout has been retired" {
+    provide { std.sys.MemFs } {
+        let old = catalog(["Relay docs","/src","/exe","Relay code","/src","/exe"])?
+        let merged = catalog(["Relay","/src","/exe"])?
+        let mixed = catalog(["Relay","/src","/exe","Relay code","/other","/exe"])?
+        let id = "0123456789abcdef0123456789abcdef"
+        let s = Session { id:id.clone(),title:"Project",project:"Relay code",thread:"thread" }
+        publish(mut s)?
+        let raw = saved("$id.session")?
+        assert observe(id,old)?.project == "Relay code"
+        assert observe(id,mixed)?.project == "Relay code"
+        let opened = observe(id,merged)?
+        assert opened.project == "Relay" && opened.thread == "thread" && opened.rev == s.rev
+        assert saved("$id.session")? == raw
+        assert (try project(merged,"Relay code")).is_err()
+        s.project = "Relay docs"
+        publish(mut s)?
+        assert observe(id,merged)?.project == "Relay"
+    }
 }

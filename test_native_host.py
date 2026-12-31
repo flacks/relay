@@ -87,7 +87,7 @@ class NativeHost(unittest.TestCase):
         self.env.update(
             RELAY_TERMINAL_MARKER=str(marker),
             RELAY_PERSONAL_SOCKET=path,
-            RELAY_TERMINAL_PROJECTS=json.dumps(["Relay code", "Tesseract"]),
+            RELAY_TERMINAL_PROJECTS=json.dumps(["Relay", "Tesseract"]),
         )
         listener.bind(path)
         listener.listen()
@@ -129,7 +129,7 @@ class NativeHost(unittest.TestCase):
             check("")
         marker.write_text(token)
         check(token)
-        for project in ("Tesseract", "Relay code"):
+        for project in ("Tesseract", "Relay"):
             marker.write_text(f"{token}\n{project}")
             check(token, project)
         marker.rename(self.base / "saved")
@@ -139,7 +139,7 @@ class NativeHost(unittest.TestCase):
     def test_terminal_help_only_delivers_project_and_reason_once(self):
         key, rev = self.terminal_task()
         self.stop()
-        key["project"] = "Relay code"
+        key["project"] = "Relay"
         with closing(sqlite3.connect(self.db)) as db:
             db.execute(
                 "UPDATE tasks SET data=json_set(data,'$.project',?) WHERE id=?",
@@ -161,7 +161,7 @@ class NativeHost(unittest.TestCase):
             conn.sendall(b'{"OK":true}\n')
         self.assertRegex(data.pop("ID"), r"^relay-[0-9]+$")
         self.assertEqual(
-            data, {"Project": "Relay code", "Reason": "Intervention required"}
+            data, {"Project": "Relay", "Reason": "Intervention required"}
         )
         self.api("terminal", req, 409)
         self.assertFalse(select.select([listener], [], [], 0.15)[0])
@@ -244,7 +244,7 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(self.http("/api/terminal?bad", request)[0], 403)
         self.assertEqual(self.http("/api/terminal", request, Origin="null")[0], 403)
         for bad in [
-            dict(request, project="Relay code"),
+            dict(request, project="Relay"),
             dict(request, owner="X" * 64),
             dict(request, notify=True),
             dict(request, op="start"),
@@ -297,7 +297,7 @@ class NativeHost(unittest.TestCase):
         (self.base / "relay-source").write_bytes(
             gzip.compress(Path(os.environ["RELAY_TEST_SOURCE"]).read_bytes())
         )
-        project = "Relay code"
+        project = "Relay"
         self.env.update(
             CREDENTIALS_DIRECTORY=str(self.base),
             RELAY_TERMINAL_PROJECT=project,
@@ -354,6 +354,32 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(
             self.api("terminal", dict(key, op="status"))["direction"], "Child only"
         )
+
+    @unittest.skipUnless(os.getenv("RELAY_TEST_SOURCE"), "Needs a source bundle")
+    def test_session_card_has_no_managed_worktree(self):
+        (self.base / "relay-source").write_bytes(
+            gzip.compress(Path(os.environ["RELAY_TEST_SOURCE"]).read_bytes())
+        )
+        self.env.update(
+            CREDENTIALS_DIRECTORY=str(self.base),
+            RELAY_TERMINAL_PROJECT="Relay",
+            RELAY_SESSIONS_SOCKET=str(self.base / "sessions.sock"),
+        )
+        self.start()
+        settings = self.api("settings")
+        self.assertEqual(settings["projects"].count("Relay"), 1)
+        self.assertFalse({"Relay code", "Relay docs"}.intersection(settings["projects"]))
+        card = self.api("action", dict(op="add", project="Relay", scope="session",
+                                      text="Plan a change", sourceRev=settings["source"]))
+        self.assertEqual(card["stage"], "Ready")
+        self.assertEqual(card["base"], "")
+        self.assertEqual(card["scope"], "session")
+        action = dict(id=card["id"], rev=card["rev"])
+        self.api("action", dict(action, op="start", expectedScope="session"), 409)
+        key = dict(project="Relay", owner="a" * 64, id=card["id"])
+        claimed = self.api("terminal", dict(key, op="claim", rev=card["rev"]))
+        reviewed = self.api("terminal", dict(key, op="review", rev=claimed["rev"], text="Checked"))
+        self.assertEqual(reviewed["stage"], "Review")
 
     def test_codex_disabled_without_socket(self):
         self.start()

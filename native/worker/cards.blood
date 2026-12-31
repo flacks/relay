@@ -96,7 +96,7 @@ priv fn fork_history(mut db: bsqlite.Database, task: Task, inherit: bool) -> str
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let id = task.id.to_i64()
     let parent = task.parent.to_i64()
-    if task.project == "Relay" {
+    if investigation_task(task) {
         let _ = db.exec_params("INSERT INTO investigations(task,data) SELECT ?,data FROM investigations WHERE task=?",
             [.Int(id), .Int(parent)])?
     }

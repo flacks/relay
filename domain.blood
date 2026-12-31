@@ -37,6 +37,14 @@ struct Task {
 
 // The host binds a scope to a pinned project at creation. Relay code tasks
 // created before the picker keep the original Markdown profile.
+// Unscoped Relay tasks are investigations. Edit scopes are explicit even
+// when they use the default Markdown renderer.
+fn investigation_task(task: Task) -> bool {
+    task.project == "Relay" && task.scope.is_empty()
+}
+fn relay_code(task: Task) -> bool {
+    task.project == "Relay code" || (task.project == "Relay" && !task.scope.is_empty() && task.scope != "docs" && task.scope != "session")
+}
 fn pinned_code(task: Task) -> bool {
     task.project=="Relay code" || !task.scope.is_empty()
 }

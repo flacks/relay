@@ -1346,25 +1346,35 @@ const assert = require("node:assert/strict");
       const settings = await p.evaluate(async () =>
         (await fetch("/api/settings")).json(),
       );
-      const relayCode = settings.registered.find(
-        (s) => s.project === "Relay code",
+      const relay = settings.registered.find((s) => s.project === "Relay");
+      assert.deepEqual(
+        settings.projects.filter((name) => /^Relay( |$)/.test(name)),
+        ["Relay"],
       );
-      assert.equal(settings.projects.includes("Relay code"), !!relayCode);
       const picker = p.locator('#fields [name="scope"]');
-      if (relayCode) await project.selectOption("Relay code");
-      await project.selectOption("Relay docs");
-      assert.equal(await picker.count(), 0);
       const note = p.locator("#project-source");
+      const docs = relay.scopes.find((s) => s.id === "docs");
+      assert.deepEqual(docs.files, ["README.md", "peek/README.md"]);
+      const chooseDocs = async () => {
+        await project.selectOption("Relay");
+        if (relay.scopes.length > 1) await picker.selectOption(docs.id);
+        else assert.equal(await picker.count(), 0);
+        assert.match(await note.innerText(), /peek\/README\.md/);
+        assert.equal(await note.locator('[name="repository"]').count(), 0);
+      };
+      await chooseDocs();
       assert.ok((await note.innerText()).includes(snap.revision.slice(0, 9)));
       await project.selectOption("Cadence");
       assert.ok(await note.isHidden());
-      await project.selectOption("Relay docs");
+      await chooseDocs();
       await p.locator("#fields textarea").fill("Clarify links in both guides");
       const add = p.waitForRequest("**/api/action");
       await button("Create task").click();
       const docsRequest = (await add).postDataJSON();
       assert.equal(docsRequest.sourceRev, snap.revision);
-      assert.equal(docsRequest.scope, undefined);
+      assert.equal(docsRequest.project, "Relay");
+      assert.equal(docsRequest.scope, docs.id);
+      assert.equal(docsRequest.repository, undefined);
       await button("Start worker").click();
       const wording = await p.locator("#fields").innerText();
       assert.ok(wording.includes(snap.revision.slice(0, 9)));
@@ -1380,8 +1390,8 @@ const assert = require("node:assert/strict");
       assert.equal(await download.count(), 0);
       await viewport(320);
       console.log("Docs pin, Markdown checks and source revision passed");
-      if (relayCode) {
-        const { revision: code, scopes } = relayCode;
+      if (relay.scopes.length > 1) {
+        const { revision: code, scopes } = relay;
         const markdown = scopes.find((scope) => scope.id === "markdown");
         const navigation = scopes.find((scope) => scope.id === "navigation");
         const context = scopes.find((scope) => scope.id === "context");
@@ -1445,10 +1455,11 @@ const assert = require("node:assert/strict");
         const include = p.locator('#fields [name="plan"]');
         const description = "Review aliases.\nKeep <local> history.";
         const milestone = "Route requests";
-        const filtered = p.locator('#nav [data-id="Relay code"]');
+        const filtered = p.locator('#nav [data-id="Relay"]');
         const closed = () => p.locator("#dialog").waitFor({ state: "hidden" });
         assert.equal(await plan.count(), 0);
         await viewport(1280);
+        assert.equal(await filtered.count(), 1);
         await filtered.click();
         await plan.click();
         await brief.fill("é".repeat(241));
@@ -1509,7 +1520,7 @@ const assert = require("node:assert/strict");
         await viewport(320);
         await summary.click();
         const handoff = {
-          project: "Relay code",
+          project: "Relay",
           text:
             "Accepted #21 · Preserve <markup> and spacing.\nBlocked #30 · " +
             "界".repeat(80),
@@ -1530,7 +1541,7 @@ const assert = require("node:assert/strict");
           ],
         };
         const live = p.locator("#fields .handoff");
-        await p.route("**/api/handoff?project=Relay%20code", (call) =>
+        await p.route("**/api/handoff?project=Relay", (call) =>
           call.fulfill({ json: handoff }),
         );
         await live.locator("summary").first().click();
@@ -1563,7 +1574,7 @@ const assert = require("node:assert/strict");
         );
 
         await p.locator("#add").click();
-        await project.selectOption("Relay code");
+        await project.selectOption("Relay");
         assert.ok(!(await include.isChecked()));
         assert.equal(await picker.inputValue(), markdown.id);
         await verifyScope(note, markdown);
@@ -1600,13 +1611,14 @@ const assert = require("node:assert/strict");
           );
         }
         await p.locator("#add").click();
-        await project.selectOption("Relay code");
+        await project.selectOption("Relay");
         await access.check();
         await picker.selectOption(navigation.id);
         assert.ok(!(await access.isChecked()));
         await access.check();
-        await project.selectOption("Relay docs");
-        await project.selectOption("Relay code");
+        await picker.selectOption(docs.id);
+        assert.equal(await access.count(), 0);
+        await picker.selectOption(markdown.id);
         assert.ok(!(await access.isChecked()));
         await picker.selectOption(navigation.id);
         await verifyScope(note, navigation);
@@ -1698,7 +1710,7 @@ const assert = require("node:assert/strict");
         await p.reload();
         await button("Start worker").waitFor();
         await p.locator("#add").click();
-        await project.selectOption("Relay code");
+        await project.selectOption("Relay");
         await picker.selectOption(navigation.id);
         await project.selectOption(external.project);
         assert.equal(await picker.count(), 0);
@@ -2410,13 +2422,22 @@ async function checkSessions(p) {
     rev: 1,
     status: "idle",
   };
-  const waiting = {
-    id: other,
-    project,
-    title: "Check links",
-    rev: 12,
-    status: "approval",
+  const handoff = {
+    ...current,
+    id: "3".repeat(32),
+    title: "Continue the project",
   };
+  const sessions = [
+    handoff,
+    current,
+    {
+      id: other,
+      project,
+      title: "Check links",
+      rev: 12,
+      status: "approval",
+    },
+  ];
   const long = "x".repeat(220),
     changes = [];
   const items = Array.from({ length: 30 }, (_, i) => ({
@@ -2450,12 +2471,24 @@ async function checkSessions(p) {
   await p.route("**/api/board", (call) => call.fulfill({ json: [] }));
   await p.route("**/api/sessions", (call) => {
     const req = call.request().postDataJSON(),
-      session = req.id === id ? current : waiting;
+      session = sessions.find((row) => row.id === req.id);
     if (req.op === "list")
       return call.fulfill({
-        json: { projects: [project], sessions: [waiting, current] },
+        json: { projects: [project], sessions },
       });
     if (req.op === "read") {
+      if (session === handoff)
+        return call.fulfill({
+          json: {
+            ...handoff,
+            approval: "",
+            ...(handoff.rev === 1
+              ? { starter: "Starter task", items: [] }
+              : {
+                  items: [{ id: 1, kind: "user", text: changes.at(-1).text }],
+                }),
+          },
+        });
       const result = req.before
         ? [{ id: 1, kind: "user", text: "First message" }]
         : req.id === id
@@ -2478,6 +2511,28 @@ async function checkSessions(p) {
   await p.setViewportSize({ width: 1280, height: 800 });
   await p.goto("http://127.0.0.1:" + process.argv[2] + "/");
   const open = p.locator('#nav [data-do="sessions"]');
+  await open.waitFor();
+  // Check the narrowest fixed rail, where centered text used to wrap and
+  // shift both lines of History & terminal away from the icon.
+  for (const width of [1041, 1280]) {
+    await p.setViewportSize({ width, height: 800 });
+    const alignment = await p.locator("#nav").evaluate((nav) => {
+      const geometry = (action) => {
+        const row = nav.querySelector('[data-do="' + action + '"]');
+        const icon = row.querySelector("svg");
+        const range = document.createRange();
+        range.selectNodeContents(icon.nextSibling);
+        return {
+          lines: range.getClientRects().length,
+          left: range.getBoundingClientRect().left,
+          height: row.getBoundingClientRect().height,
+        };
+      };
+      return [geometry("sessions"), geometry("codex")];
+    });
+    assert.equal(alignment[0].lines, 1);
+    assert.deepEqual(alignment[1], alignment[0], "Sidebar at " + width);
+  }
   await open.click();
   const work = p.locator("#sessions"),
     log = work.locator("#session-log"),
@@ -2540,7 +2595,10 @@ async function checkSessions(p) {
   items.splice(0, 10);
   current.rev++;
   await work.locator("#session-pages").waitFor();
-  assert.equal(await log.locator("[data-anchor]").first().textContent(), anchor);
+  assert.equal(
+    await log.locator("[data-anchor]").first().textContent(),
+    anchor,
+  );
   assert.ok(await log.evaluate((el) => Math.abs(el.scrollTop - 100) < 2));
   assert.ok(await draft.isVisible());
   await click("earlier");
@@ -2558,10 +2616,36 @@ async function checkSessions(p) {
   assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 5 });
   await work.locator("#session-select").selectOption(other);
   assert.equal(await draft.inputValue(), "other draft");
+
+  // The first prompt is an editable suggestion. A deliberate empty draft
+  // survives a return visit in the same tab just like any other edit.
+  const starter = work.locator("#session-starter");
+  const select = work.locator("#session-select");
+  await select.selectOption(handoff.id);
+  await starter.waitFor();
+  assert.equal(await draft.inputValue(), "Starter task");
+  await draft.fill("");
+  await select.selectOption(other);
+  await work.locator("#session-title").getByText("Check links").waitFor();
+  assert.equal(await draft.inputValue(), "other draft");
+  await select.selectOption(handoff.id);
+  await work.locator("#session-title").getByText(handoff.title).waitFor();
+  assert.equal(await draft.inputValue(), "");
+  assert.equal(changes.length, 4);
+  await draft.fill("Edited prompt");
+  await work.locator("#session-send .primary").click();
+  await log.getByText("Edited prompt").waitFor();
+  assert.ok(await starter.isHidden());
+  assert.deepEqual(changes.at(-1), {
+    op: "send",
+    id: handoff.id,
+    rev: 1,
+    text: "Edited prompt",
+  });
   await p.keyboard.press("Escape");
   await work.waitFor({ state: "hidden" });
-  assert.equal(changes.length, 4);
+  assert.equal(changes.length, 5);
   console.log(
-    "Sessions, approvals, drafts, mobile scrolling and paging passed",
+    "Sessions, approvals, starter drafts, sidebar alignment, mobile scrolling and paging passed",
   );
 }

@@ -111,14 +111,34 @@ class Live(unittest.TestCase):
             time.sleep(.04)
         self.fail(page)
 
+    def test_starter_is_private_to_unsubmitted_session(self):
+        self.assertNotIn("starter", self.call("read", id=self.key))
+        starter = "é" * 2048
+        for invalid in [starter + "x", "  ", "a\x00b", 1]:
+            self.assertIn("error", self.call("new", project="Example", title="Draft", starter=invalid))
+        created = self.call("new", project="Example", title="Draft", starter=starter)
+        self.assertEqual(set(created), {"id"})
+        key = created["id"]
+        self.assertNotIn("starter", json.dumps(self.call("list")))
+        self.assertEqual(self.call("send", id=key, rev=2, text="stale"), {"error": "stale"})
+        page = self.call("read", id=key)
+        self.assertEqual((page["rev"], page["items"], page["starter"]), (1, [], starter))
+        self.assertFalse((self.work / "starts").exists())
+        self.assertEqual(self.call("send", id=key, rev=1, text="Edited"), {"ok": True})
+        page = self.call("read", id=key)
+        self.assertEqual(page["items"][0]["text"], "Edited")
+        self.assertNotIn("starter", page)
+        self.assertNotIn("starter", json.loads((self.state / (key + ".session")).read_text()))
+
     def test_disconnect_review_and_resume(self):
         job = self.launch("approve")
         page = self.wait_for("approval")
         rev = page["rev"]
         self.assertIn("echo fixture", page["approval"])
         self.assertNotIn("thread", page)
-        other = self.call("new", project="Docs", title="Guide")["id"]
+        other = self.call("new", project="Docs", title="Guide", starter="Unsent")["id"]
         self.assertEqual(self.call("send", id=other, rev=1, text="test"), {"error":"busy"})
+        self.assertEqual(self.call("read", id=other)["starter"], "Unsent")
         self.assertEqual(self.call("send", id=self.key, rev=1, text="repeat"), {"error":"stale"})
         self.assertIn("error", self.call("allow", id=self.key, rev=rev-1))
         self.assertEqual(self.call("allow", id=self.key, rev=rev), {"ok":True})

@@ -109,7 +109,7 @@ priv fn project_history(mut db: bsqlite.Database, project: str, exclude: Vec<u64
         let job = stored_task(data)?
         if job.id == 0 { job.id = id.to_u64() }
         if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
-        if !context_code(job) { continue }
+        if !context_code(job) && !(job.project == "Relay" && job.scope == "session") { continue }
         let milestone = values[1].as_str() ?? ""
         let names = failed_checks(job,values[2].as_str() ?? "")
         rank_open(mut order,job,milestone,names)

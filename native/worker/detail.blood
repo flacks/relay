@@ -63,7 +63,7 @@ priv fn packet_rows(mut db: bsqlite.Database, job: Task, move data: str, move fi
     let references = documents(mut db, "SELECT snapshot FROM task_references WHERE task=? ORDER BY source", id)?
     let handoff = optional_row(mut db, "SELECT snapshot FROM task_handoffs WHERE task=?", id)?
     let plan = optional_row(mut db, "SELECT json_object('rev',rev,'brief',brief,'title',title) FROM task_plans WHERE task=?", id)?
-    let investigation = if job.project == "Relay" {
+    let investigation = if investigation_task(job) {
         optional_row(mut db, "SELECT data FROM investigations WHERE task=?", id)?
     } else { std.json.Value.Null }
     PacketRows { job:job.clone(), data, files, guides, references, projectMemory, plan, handoff, investigation }
@@ -214,7 +214,7 @@ priv fn present(move rows: Inspection, move resolved: Resolved) -> str fails { b
     // Keep extensions and absent optional fields exactly as on the board.
     if input.task.worker == "openai" { data.insert("effort",.Str { value: input.task.effort.clone() }) }
     if !data.contains("speed") { data.insert("speed",.Str { value: input.task.speed.clone() }) }
-    let preview = context(input)
+    let preview = if input.task.scope == "session" { "" } else { context(input) }
     let view = TaskView {
         task: data, session: rows.session, scope: resolved.scope, scopeRequest: rows.scopeRequest,
         guides: rows.packet.guides, projectMemory: rows.packet.projectMemory,

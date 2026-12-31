@@ -516,7 +516,7 @@ fn act(input: Input) -> Decision {
     let text = input.text.trim()
     let running = job.stage == "Working"
     let resuming = op == "resume" && job.stage == "Blocked" && job.paused
-    if job.project=="Relay" {
+    if investigation_task(job) {
         if op=="memory" || ((op=="start" || resuming) && (input.edit || input.repair)) {
             return invalid("Source reviews are read-only.")
         }

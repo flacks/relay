@@ -47,7 +47,7 @@ fn snapshots(c: Settings, task: std.json.Value, files: std.json.Value, opened: V
     for path in file_keys(inputs) {
         rows.push(obj([
             ("path",js(path)),("text",member(inputs,path)),("opened",flag(opened.contains(path))),
-            ("writable",flag(name != "Relay" && !has(fixed,path)))
+            ("writable",flag((name != "Relay" || !field(task,"scope").is_empty()) && !has(fixed,path)))
         ]))
     }
     array(rows)
@@ -93,7 +93,7 @@ fn prepare(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.
             refs = member(bundle,"references")
         } else {
             refs = source_files(c.source)?
-            let inputs = if name == "Relay docs" { "docs" } else { "inputs" }
+            let inputs = if scope == "docs" { "docs" } else { "inputs" }
             snapshot = pick(refs,path_names(member(c.manifest,inputs))?)
         }
         files = pick(snapshot,path_names(member(grant,"files"))?)
@@ -110,7 +110,7 @@ fn prepare(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.
         ("project",js(name)),("title",js(title)),("sourceRev",js(revision)),("scope",js(scope)),
         ("worker",js("openai")),("model",js("gpt-6.3-astra")),("effort",js("medium")),("speed",js("standard"))
     ]),extra)
-    if pinned || has(member(c.manifest,"projects"),name) {
+    if (pinned && scope != "session") || has(member(c.manifest,"projects"),name) {
         let base = seed(c,req,snapshot)?
         req = overlay(req,obj([("base",js(base))]))
     }
@@ -133,7 +133,7 @@ fn prepare_source(c: Settings, data: std.json.Value, info: std.json.Value, files
 
 fn fork_source(c: Settings, task: std.json.Value, row: std.json.Value, data: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
     let name = field(task,"project")
-    let pinned = tracked(c,name)
+    let pinned = tracked(c,name) && (name != "Relay" || !scope_id(task).is_empty())
     if !pinned && !has(projects(c),name) && name != "Relay" {
         fail invalid("Choose a project and a short task title.")
     }

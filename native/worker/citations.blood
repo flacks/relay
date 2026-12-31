@@ -11,7 +11,7 @@ struct AcceptedRun {
 }
 
 fn context_code(job: Task) -> bool {
-    job.project == "Relay code" || job.scope == "subq-routing" || selected_scope(job.scope)
+    relay_code(job) || (job.project == "Relay" && job.scope == "docs") || job.scope == "subq-routing" || selected_scope(job.scope)
 }
 
 // Match Python's split/join before clipping UTF-8 bytes, including ASCII

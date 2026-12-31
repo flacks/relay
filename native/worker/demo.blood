@@ -35,7 +35,7 @@ priv fn demo_checks(job: Task, files: std.Map<str,str>, originals: std.Map<str,s
 }
 
 fn demo_result(job: Task, files: std.Map<str,str>, originals: std.Map<str,str>) -> Decision {
-    let (ok,text) = if job.project == "Relay" {
+    let (ok,text) = if investigation_task(job) {
         (true,"Read-only review of saved excerpts. No edits or tests ran.")
     } else { demo_checks(job,files,originals) }
     act(Input { op: if ok { "passed" } else { "failed" }, task: job.clone(), rev: job.rev, text })

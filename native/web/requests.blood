@@ -168,7 +168,7 @@ priv fn terminal_call(body: str) -> Call fails { BadView } {
 @std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
 enum SessionIntent {
     List {},
-    New { project: str, title: str },
+    New { project: str, title: str, @std.Json(omit_empty) starter: str = "" },
     Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
     Send { id: str, rev: u64, text: str },
     Stop { id: str, rev: u64 },
@@ -191,7 +191,8 @@ priv fn session_call(body: str) -> Call fails { BadView } {
     let req = std.json.decode<SessionIntent>(body) catch { _ => fail bad }
     let valid = match req {
         .List {} => true,
-        .New { project, title } => session_label(project,80) && session_label(title,100),
+        .New { project, title, starter } => session_label(project,80) && session_label(title,100) &&
+            starter.len() <= 4096 && !starter.contains("\u{0}") && (starter.is_empty() || !starter.trim().is_empty()),
         .Read { id, before } => session_target(id,before ?? 1),
         .Send { id, rev, text } => session_target(id,rev) && text.len() <= 16384 &&
             !text.trim().is_empty() && !text.contains("\u{0}"),
@@ -201,6 +202,14 @@ priv fn session_call(body: str) -> Call fails { BadView } {
     }
     if !valid { fail bad }
     Call { op:"sessions", body:std.json.encode(req) }
+}
+
+test "only session creation can carry a bounded unsent starter" {
+    let raw = r#"{"op":"new","project":"Demo","title":"A","starter":"draft"}"#
+    assert session_call(raw)?.body.contains("draft")
+    assert !session_call(raw.replace("draft",""))?.body.contains("starter")
+    assert (try session_call(raw.replace("draft","  "))).is_err()
+    assert (try session_call(r#"{"op":"list","starter":"draft"}"#)).is_err()
 }
 
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {

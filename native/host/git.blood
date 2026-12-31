@@ -48,20 +48,39 @@ fn ranged(scope: str) -> bool {
     scope == "context" || (scope.starts_with("ranges-") && selected(scope))
 }
 
+// Preserve the original repository paths, verification policies and
+// landing proofs independently of the name displayed on the board.
+fn profile_name(task: std.json.Value) -> str {
+    let name = field(task,"project")
+    let scope = field(task,"scope")
+    if name != "Relay" || scope.is_empty() || scope == "session" { return name }
+    if scope == "docs" { "Relay docs" } else { "Relay code" }
+}
+
+fn session_scope() -> std.json.Value {
+    obj([("id",js("session")),("label",js("Native session")),("files",array([])),
+        ("checks",js("Claim from Sessions and run checks in the checkout"))])
+}
+
 fn scope_id(task: std.json.Value) -> str {
     let scope = field(task,"scope")
-    if field(task,"project") == "Relay code" {
+    if profile_name(task) == "Relay docs" { return "docs" }
+    if profile_name(task) == "Relay code" {
         return if scope.is_empty() { "markdown" } else { scope }
     }
     if selected(scope) || scope == "subq-routing" { scope } else { "" }
 }
 
 fn scope_info(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    if field(task,"scope") == "session" { return session_scope() }
     let key = scope_id(task)
+    if key == "docs" {
+        return obj([("id",js("docs")),("label",js("Documentation")),("files",member(c.manifest,"docs")),("checks",js("Markdown checks"))])
+    }
     if key.is_empty() { return .Null }
     let names = file_keys(files)
     names.sort()
-    if field(task,"project") == "Relay code" {
+    if profile_name(task) == "Relay code" {
         if key.starts_with("expanded-") {
             let plan = git_review(c,c.root,"plan",obj([
                 ("project",js("Relay code")),("scope",js(key)),("expandable",member(c.manifest,"expandable")),
@@ -94,7 +113,7 @@ fn scope_info(c: Settings, task: std.json.Value, files: std.json.Value) -> std.j
 }
 
 fn writable(c: Settings, task: std.json.Value, files: std.json.Value) -> Vec<str> needs { std.sys.Process } fails { Problem } {
-    let name = field(task,"project")
+    let name = profile_name(task)
     if name == "Relay docs" { return path_names(member(c.manifest,"docs"))? }
     if !scope_id(task).is_empty() { return path_names(member(scope_info(c,task,files)?,"files"))? }
     file_keys(member(projects(c),name))
@@ -103,7 +122,7 @@ fn writable(c: Settings, task: std.json.Value, files: std.json.Value) -> Vec<str
 // The repository key remains identical to historical board data. Display
 // names never form a path component, including for retired registrations.
 fn task_repository(c: Settings, task: std.json.Value) -> str fails { Problem } {
-    let name = field(task,"project")
+    let name = profile_name(task)
     let scope = field(task,"scope")
     let rev = field(task,"sourceRev")
     let external = selected(scope) || has(member(c.manifest,"external"),scope)
@@ -134,7 +153,7 @@ fn stage_seed(c: Settings) -> str needs { std.sys.Fs } fails { Problem } {
 
 fn seed(c: Settings, task: std.json.Value, files: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let repo = task_repository(c,task)?
-    let name = field(task,"project")
+    let name = profile_name(task)
     let rev = field(task,"sourceRev")
     let scope = field(task,"scope")
     let sources = files.clone()
@@ -162,7 +181,10 @@ fn seed(c: Settings, task: std.json.Value, files: std.json.Value) -> str needs {
 
 priv fn compare_task(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
     let repo = task_repository(c,task)?
-    let payload = dump(obj([("repo",js(repo)),("task",pick(task,["project","base","edit","scope"])),("files",files.clone())]))
+    let profile = profile_name(task)
+    let key = if profile == "Relay docs" { "" } else { field(task,"scope") }
+    let check = overlay(pick(task,["base","edit"]),obj([("project",js(profile)),("scope",js(key))]))
+    let payload = dump(obj([("repo",js(repo)),("task",check),("files",files.clone())]))
     let env = git_env(c)
     let tools = setting(c,"RELAY_BUILD_TOOLS")
     if !tools.is_empty() { env.push("RELAY_BUILD_TOOLS=$tools") }
@@ -178,7 +200,7 @@ fn history(c: Settings, task: std.json.Value) -> std.json.Value needs { std.sys.
     let paths = Vec.new<str>()
     if !selected(scope) {
         paths = writable(c,task,.Null)?
-        for name in file_keys(member(member(c.manifest,"fixed"),field(task,"project"))) {
+        for name in file_keys(member(member(c.manifest,"fixed"),profile_name(task))) {
             paths.push(name.clone())
         }
         paths.sort()
@@ -224,7 +246,7 @@ fn approved_patch(c: Settings, row: std.json.Value, expected: str) -> std.json.V
 fn verify(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let scope = scope_id(task)
-    if has(member(c.manifest,"fixed"),field(task,"project")) || (!scope.is_empty() && !selected(scope)) {
+    if has(member(c.manifest,"fixed"),profile_name(task)) || (!scope.is_empty() && !selected(scope)) {
         let guard = lock(c,"build")?
         defer std.sys.Fs.Lock.release(move guard)
         return compare_task(c,task,files)?

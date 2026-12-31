@@ -43,7 +43,10 @@ fn next_alert(c: Settings) -> u64
     let data = field(row,"data")
     let alert = parse(data) catch { _ => std.json.Value.Null }
     let sent = false
-    if matrix_names(c).contains(field(alert,"Project")) {
+    // Previously queued alerts retain their original payload and transaction ID.
+    let name = field(alert,"Project")
+    let current = if name == "Relay docs" || name == "Relay code" { "Relay" } else { name }
+    if matrix_names(c).contains(current) {
         sent = bridge.matrix_direct(setting(c,"RELAY_MATRIX_SOCKET"),"send",data) == .Some("true")
     }
     let _ = worker(c,"outbox",overlay(pick(row,["preview","attempts"]),obj([("op",js("result")),("sent",flag(sent))])))?

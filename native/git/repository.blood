@@ -16,7 +16,8 @@ priv fn repository_binding(project: str, revision: str, scope: str, files: std.M
     if sorted { order.sort_by(|a: u64, b: u64| -> std.Ordering { keys[a].cmp(keys[b]) }) }
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
-    std.json.push_str(mut out,project)
+    // The verification profile is stable across display-name migrations.
+    std.json.push_str(mut out,if project == "Relay" { "Relay code" } else { project })
     out.push_byte(',')
     std.json.push_str(mut out,revision)
     out.push_byte(',')

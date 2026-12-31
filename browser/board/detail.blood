@@ -125,7 +125,8 @@ priv fn terminal_status(item: Item,mut body: str) -> i64 {
     let t = item.task
     let working = t.stage == "Working"
     let kind = if working { "terminal_checkpoint" } else if t.terminal == "help" { "terminal_help" } else { "terminal_review" }
-    let heading = if working && t.progress.is_empty() { "Claimed in a terminal" } else { event_label(kind,false) }
+    let heading = if t.scope == "session" { if working { "Claimed in Sessions" } else { "Session report" } }
+        else if working && t.progress.is_empty() { "Claimed in a terminal" } else { event_label(kind,false) }
     let current = -1i64
     let stamp = ""
     if !t.progress.is_empty() {
@@ -172,6 +173,9 @@ priv fn activity(s: Model, v: Activity) -> str {
         }
         body.push("</div>")
     } else if !s.item.review.is_null() && t.stage != "Ready" { body.push(result_card(s.item.review)) }
+    if t.scope == "session" && t.stage == "Ready" {
+        body.push("<p>Open a Relay conversation in Sessions and ask it to claim task #${t.id}. You choose when to send.</p>")
+    }
     body.push(investigation(s))
     body.push("<div class=\"history\"><h3>Timeline</h3>")
     if v.searchable { body.push(btn("find","${ico("search")}Search history","find")) }
@@ -239,7 +243,9 @@ priv fn footer(s: Model, status: str) -> str {
     let t = s.item.task
     let body = ""
     match status {
-        "Ready" => { body.push(btn("assign","Assign")); body.push(btn("start","${ico("bolt")}Start worker","primary")) },
+        "Ready" => if t.scope == "session" {
+            if s.cfg.sessions { body.push(btn("sessions","Open Sessions","primary")) }
+        } else { body.push(btn("assign","Assign")); body.push(btn("start","${ico("bolt")}Start worker","primary")) },
         "Review" => { body.push(btn("revise","Request changes")); body.push(btn("accept","${ico("check")}Accept review","primary")) },
         "Blocked" => body.push(btn("revise","Return to Ready","primary")),
         "Paused" => {
@@ -267,7 +273,9 @@ priv fn task_html(s: Model) -> str {
     if t.stage != "Working" && t.pendingScope.is_empty() { body.push(btn("fork","${ico("fork")}Fork")) }
     let label = if !t.pendingScope.is_empty() { "Scope review" } else { esc(status) }
     body.push("</div></div><div class=\"intro\"><h2>${esc(t.title)}</h2><div class=\"facts\"><span class=\"tag ${esc(status)}\"><i></i>$label</span>")
-    if t.terminal.is_empty() {
+    if t.scope == "session" {
+        body.push("<span>${ico("conversation")}Native session</span>")
+    } else if t.terminal.is_empty() {
         let worker = selection(t)
         body.push("<span title=\"${esc(t.model)}\">${ico("bolt")}${esc(provider_name(t.worker))} · ${provider_route(s.cfg.providers,worker)}</span>${session_fact(s.item.session)}<span>${esc(provider_summary(s.cfg.providers,worker))}</span>")
     } else { body.push("<span class=\"terminal-source\">${ico("terminal")}Codex CLI</span>") }

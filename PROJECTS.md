@@ -224,13 +224,13 @@ The worker starts with filenames and task context. Ask it to search for a symbol
 
 Only a worker read in the current run makes a line editable. Search hits, previous runs and shortened lines do not count. Lines over 1,600 UTF-8 bytes cannot be edited. Each replacement names its first line and must match the exact text across complete lines the worker has read. A change clears read access for further edits to that file until the worker reads it again. Navigation, edits and finishing share one budget. Review the Git diff before integrating.
 
-**Relay code → Worker prompts** uses the same line rules with isolated build and provider checks. Select it with `--scope context`.
+**Relay → Worker prompts** uses the same line rules with isolated build and provider checks. Select it with `--scope context`.
 
 ### Read beyond the edit scope
 
 In **New task**, expand the read-only file list and check **Allow read-only repository access** if the selected provider may receive excerpts from any listed file. This starts unchecked. Review the list again at **Start worker**. Relay keeps the snapshot on the board host. The provider receives task context and requested results, including paths and line numbers. Whole-file scopes also send the editable files. Activity retains results. Follow-ups inherit the same snapshot. Start a new task to use a different revision or remove access.
 
-**Relay code** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` or `ranges` profile with `--reference`. These paths stay outside the editable checkout and static checks unless you approve their inclusion. Review their contents before registering them.
+**Relay** offers the rest of the curated source bundle. For another project, add exact committed paths to the `files` or `ranges` profile with `--reference`. These paths stay outside the editable checkout and static checks unless you approve their inclusion. Review their contents before registering them.
 
 ```sh
 python3 project_bundle.py --repo "$repo" --revision "$revision" \
@@ -266,7 +266,7 @@ Use the task revision and the `scopeRequest.version` from the same `show` result
 ./relay deny-scope ID REV VERSION
 ```
 
-- **Relay code** can combine individual files from the Markdown checker, navigation and prompt scopes, plus `source.blood`. Relay builds the release in isolation and runs the applicable checks. The worker cannot choose a command.
+- **Relay** can combine individual files from the Markdown checker, navigation and prompt scopes, plus `source.blood`. Relay builds the release in isolation and runs the applicable checks. The worker cannot choose a command.
 - **Selected files and ranges** can expand to eight files and 128 KiB including paths. The expanded task uses line reads and static checks only. The registration must still match the snapshot. Expand before inheriting a changed base from an earlier external commit.
 - The approved selection follows a fork. A pending request must be resolved before forking. Neither decision changes the operator's registration, working checkout or another task.
 
@@ -298,7 +298,7 @@ Matrix delivery is off by default. To enable it, set `RELAY_MATRIX_SOCKET` on th
 Each connection carries one newline-terminated JSON object like this one.
 
 ```json
-{"ID":"relay-18","Project":"Relay docs","Reason":"Review requested"}
+{"ID":"relay-18","Project":"Relay","Reason":"Review requested"}
 ```
 
 The sender should restrict access to the board process, validate projects and reasons, verify the room and trusted devices, and encrypt only the project and reason. Keep account credentials separate from the board. Use the ID as a stable transaction identifier across retries. Reply with `{"OK":true}` and a newline only after the server accepts the event. Unconfirmed attempts retry with increasing delays up to 15 minutes, including after a restart.

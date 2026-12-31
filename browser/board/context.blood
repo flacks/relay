@@ -204,6 +204,10 @@ fn prior_reviews(s: Model,preview: bool = false) -> str {
 fn context_panel(s: Model) -> str {
     let t = s.item.task
     let body = plan_snapshot(s.item.plan)
+    if t.scope == "session" {
+        body.push("<h3>Native session</h3><p>Send your instructions from Sessions. The conversation can read this card’s title, checkpoint, latest guidance and progress with <code>relay_task</code>.</p>")
+        return body
+    }
     body.push(prior_reviews(s))
     body.push(project_memory(s))
     body.push(skill_panel(s))

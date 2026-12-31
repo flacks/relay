@@ -90,11 +90,11 @@ Load the JSON or a gzip copy as the `relay-source` credential and restart the ho
 
 ## Verify changes
 
-Use Cadence for an isolated Git edit or Folio and Parcel to test sandboxed Blood builds. A source snapshot enables **Relay docs** and, with a build manifest, **Relay code**. Read [the verification guide](native/README.md#verify-changes) for fixtures, isolated builds, browser tests and Python development tools. Installed builds run without Python.
+Use Cadence for an isolated Git edit or Folio and Parcel to test sandboxed Blood builds. A source snapshot enables **Relay** with a Documentation scope and, with a build manifest, code scopes. Read [the verification guide](native/README.md#verify-changes) for fixtures, isolated builds, browser tests and Python development tools. Installed builds run without Python.
 
 See `PROJECTS.md` for budgets, resuming, registration and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
-List available scopes with `./relay scopes`. For example, `./relay add "Relay code" "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
+List available scopes with `./relay scopes`. For example, `./relay add Relay "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
 
 Edits must pass all checks. Code tasks, local or cloud, allow one optional repair for a text mismatch or failed checks within the budget. Read-only tasks report existing failures.
 

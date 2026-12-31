@@ -64,7 +64,7 @@ fn task_packet(rows: PacketRows, move history: TaskHistory, fixed: std.Map<str,s
     if job.recall { input.memory = memory }
     for guide in rows.guides { input.guides.push(attachment(guide,"text")?) }
     for name in files.keys_view() { input.files.push(name.clone()) }
-    if job.project == "Relay" {
+    if investigation_task(job) {
         input.readonly = input.files.clone()
         attach_ranges(mut input,rows.investigation,files)?
     } else if job.project == "Relay docs" || pinned_code(job) {
@@ -91,7 +91,7 @@ fn task_packet(rows: PacketRows, move history: TaskHistory, fixed: std.Map<str,s
     // Fixed project files are visible to the operator and local tools.
     // Only their names are needed in the model's file list.
     for name in fixed.keys_view() {
-        if files.contains(name) || job.project == "Relay" { fail bsqlite.Error.Mismatch }
+        if files.contains(name) || investigation_task(job) { fail bsqlite.Error.Mismatch }
         let .Some(text) = fixed.get_cloned(name) else { fail bsqlite.Error.Mismatch }
         files.insert(name.clone(),text)
         input.readonly.push(name.clone())

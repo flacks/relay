@@ -5,8 +5,6 @@ fn ico(name: str) -> str {
         "terminal" => "M4 6l6 6-6 6m8 0h8",
         "conversation" => "M4 4h16v13H9l-5 4zM8 9h8M8 13h5",
         "jump" => "M12 4v13m-5-5 5 5 5-5M6 21h12",
-        "Relay code" => "M8 7 3 12l5 5m8-10 5 5-5 5M14 3l-4 18",
-        "Relay docs" => "M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3",
         "download" => "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
         "Relay" => "M8 6l-6 6 6 6m8-12 6 6-6 6M14 4l-4 16",
         "Parcel" => "M3 7l9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5",
@@ -130,7 +128,7 @@ fn nav(s: Model, board: Board, mut out: Vec<Command>) {
     flag(mut out,"#stage","hidden",s.mode != "Board")
     text(mut out,"header h1",if s.filter.is_empty() { s.mode.clone() } else { s.filter.clone() })
     flag(mut out,"#filter","hidden",s.mode == "Learning")
-    flag(mut out,"#add","hidden",s.mode == "Learning" || s.filter == "Relay")
+    flag(mut out,"#add","hidden",s.mode == "Learning" || (s.filter == "Relay" && !s.cfg.projects.contains("Relay")))
 }
 
 fn list(s: Model, board: Board, mut out: Vec<Command>) {

@@ -102,12 +102,15 @@ fn validate_change(c: Settings, data: std.json.Value) fails { Problem } {
 fn launch_task(c: Settings, data: std.json.Value) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     let row = project_snapshot(c,"launch",int_field(data,"id"))?
     let task = decode_task(field(row,"data"))?
+    if field(task,"project") == "Relay" && field(task,"scope") == "session" {
+        fail invalid("Open Sessions to work on this task in the checkout.")
+    }
     if field(data,"expectedRepository") != field(task,"repository") {
         fail invalid("Reopen the task and confirm the read-only repository.")
     }
     let scope = scope_id(task)
     if !scope.is_empty() {
-        if field(task,"project") != "Relay code" && !registration_matches(c,task,parse(field(row,"files"))?) {
+        if field(task,"project") != "Relay" && !registration_matches(c,task,parse(field(row,"files"))?) {
             fail invalid("This project is no longer registered.")
         }
         let expected = if has(data,"expectedScope") { field(data,"expectedScope") } else { "markdown" }

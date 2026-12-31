@@ -16,6 +16,8 @@ struct Sessions {
     reading: str = ""
     pending: str = ""
     drafts: std.Map<str,str> = std.Map.new<str,str>()
+    edited: std.Map<str,bool> = std.Map.new<str,bool>()
+    prefilled: bool = false
 }
 
 priv fn workspace_shell() -> str {
@@ -64,7 +66,7 @@ priv fn workspace_shell() -> str {
               <button data-do="sessions-allow">Allow once</button>
             </div>
             <form id="session-send" autocomplete="off">
-              <small>OpenAI · GPT-6.3 Astra · Checkout edits &amp; project tasks</small>
+              <small><strong id="session-starter" hidden>Unsent draft · Review before sending. </strong>OpenAI · GPT-6.3 Astra · Checkout edits &amp; project tasks</small>
               <textarea name="text" aria-label="Message" rows="2" maxlength="16384" placeholder="Message Codex…" spellcheck="false"></textarea>
               <button data-do="sessions-stop" type="button" hidden>Stop</button>
               <button class="primary" disabled>Send"#)
@@ -141,6 +143,8 @@ priv fn session_select(mut w: Sessions,id: str,mut out: Vec<Command>) {
         text(mut out,"#session-title,#session-project,#session-access pre,#session-log","")
         text(mut out,"#session-status",session_status(""))
         flag(mut out,"#session-access","hidden",true)
+        w.prefilled = false
+        flag(mut out,"#session-starter","hidden",true)
         emit(mut out,"value","#session-send textarea",field(w.drafts,id))
     }
     session_error(mut out,"")
@@ -212,6 +216,17 @@ priv fn session_snapshot(mut w: Sessions,data: std.json.Value,mut out: Vec<Comma
     let fresh = w.status.is_empty()
     w.rev = rev
     w.status = string(data,"status")
+    // A starter belongs to the empty session. Never overwrite local input,
+    // even when the user erased it while the first read was in flight.
+    let starter = string(data,"starter")
+    let ready = rev == 1 && w.status == "idle" && rows(data,"items").is_empty() &&
+        !starter.trim().is_empty() && starter.len() <= 4096
+    if !(w.edited.get(w.id) ?? false) {
+        if ready { emit(mut out,"value","#session-send textarea",starter) }
+        else if w.prefilled { emit(mut out,"value","#session-send textarea","") }
+        w.prefilled = ready
+    }
+    flag(mut out,"#session-starter","hidden",!ready)
     // Preserve the page being read when its anchor moves to the archive.
     // The status, Stop and one-time permission prompt still follow live data.
     if !w.held && !fresh && scrolled_back && w.first > 0 {
@@ -262,6 +277,8 @@ priv fn session_page(mut w: Sessions,op:str,mut out:Vec<Command>) {
 }
 
 priv fn session_draft(mut w: Sessions,value: str,mut out: Vec<Command>) {
+    w.edited.insert(w.id.clone(),true)
+    w.prefilled = false
     let was_empty = w.drafts.is_empty()
     if value.is_empty() { let _ = w.drafts.remove(w.id) }
     else { w.drafts.insert(w.id.clone(),value.clone()) }
@@ -305,6 +322,7 @@ priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) 
             if e.id.starts_with("sessions:send:") {
                 w.held = false
                 session_draft(mut w,"",mut out)
+                flag(mut out,"#session-starter","hidden",true)
                 emit(mut out,"value","#session-send textarea","")
                 emit(mut out,"scroll","#session-log","1000000000")
             }
@@ -436,6 +454,33 @@ test "session navigation rejects stale reads, replays only newer revisions and p
     assert out.is_empty() && w.rev == 3 && w.status == "idle"
     session_select(mut w,a,mut out)
     assert field(w.drafts,a) == "local" && field(w.drafts,b).is_empty()
+}
+
+test "a starter is editable, never sent on read and cannot overwrite a cleared or edited draft" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let w = Sessions { visible:true, id:id.clone() }
+    let out = Vec.new<Command>()
+    let first = std.json.Value.parse("{\"id\":\"$id\",\"rev\":1,\"status\":\"idle\",\"items\":[],\"starter\":\"Review plan\"}")?
+    session_snapshot(mut w,first,mut out)
+    assert w.prefilled && w.drafts.is_empty() && w.pending.is_empty()
+    let shown = false
+    for cmd in out {
+        assert cmd.op != "fetch"
+        if cmd.op == "value" && cmd.value == "Review plan" { shown = true }
+    }
+    assert shown
+    let sent = std.json.Value.parse("{\"id\":\"$id\",\"rev\":2,\"status\":\"running\"}")?
+    session_snapshot(mut w,sent,mut out)
+    assert !w.prefilled
+    for draft in ["local",""] {
+        session_draft(mut w,draft,mut out)
+        session_select(mut w,"",mut out)
+        session_select(mut w,id,mut out)
+        out.clear()
+        session_snapshot(mut w,first,mut out)
+        for cmd in out { assert cmd.op != "value" && cmd.op != "fetch" }
+        assert !w.prefilled && field(w.drafts,id) == draft
+    }
 }
 
 test "session polling pauses in hidden tabs and a closed view cannot repeat a pending decision" {

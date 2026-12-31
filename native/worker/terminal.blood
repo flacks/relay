@@ -69,6 +69,7 @@ fn terminal_sync(path: str, raw: str) -> str
     if a.op == "status" { return terminal_view(mut db,job,fingerprint)? }
     if a.rev < 0 || a.rev.to_u64() != job.rev { return action_error("Task changed. Read it again.") }
     if a.op == "claim" {
+        if investigation_task(job) { return action_error("Source investigations are read-only.") }
         if job.stage != "Ready" || !job.terminal.is_empty() || !job.commit.is_empty() ||
             job.paused || !job.pendingScope.is_empty() || !job.retryPaths.is_empty() {
             return action_error("Choose an unclaimed Ready task.")

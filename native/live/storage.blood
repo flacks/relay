@@ -10,10 +10,20 @@ fn store(name: str, raw: str) needs { std.sys.Fs } fails { Failure } {
     std.sys.Fs.write_durable(name,raw,.Stable) catch { _ => fail Failure {} }
 }
 
-fn load(id: str) -> Session needs { std.sys.Fs } fails { Failure } {
+fn load(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fails { Failure } {
     let data = saved("$id.session")?
     let s = std.json.decode<Session>(data) catch { _ => fail Failure {} }
     if s.id != id { fail Failure {} }
+    // Only saved records can use a retired label. An explicit registration
+    // always wins, and opening a conversation never rewrites its transcript.
+    if s.project == "Relay docs" || s.project == "Relay code" {
+        let unified = false
+        for p in projects {
+            if p.label == s.project { return s }
+            if p.label == "Relay" { unified = true }
+        }
+        if unified { s.project = "Relay" }
+    }
     s
 }
 
@@ -42,13 +52,13 @@ fn interrupt(mut s: Session) needs { std.sys.Fs } fails { Failure } {
 
 // The one-turn process owns this lock, independent of any browser connection.
 // If it vanished, reread under the lock before recovering an orphaned state.
-fn observe(id: str) -> Session needs { std.sys.Fs } fails { Failure } {
-    let s = load(id)?
+fn observe(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fails { Failure } {
+    let s = load(id,projects)?
     if !active(s) { return s }
     let guard = std.sys.Fs.try_lock_path("$id.writer") catch { _ => fail Failure {} }
     let .Some(lock) = move guard else { return s }
     defer std.sys.Fs.Lock.release(move lock)
-    let latest = load(id)?
+    let latest = load(id,projects)?
     if active(latest) { interrupt(mut latest)? }
     latest
 }
@@ -58,7 +68,10 @@ fn render(move s: Session, before: u64) -> str needs { std.sys.Fs } fails { Fail
         let data = saved("${s.id}-$before.page")?
         s.items = std.json.decode<Vec<Item>>(data) catch { _ => fail Failure {} }
     }
-    std.json.encode(Page { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),
+    let starter = if before == 0 && s.rev == 1 && s.status == "idle" && s.items.is_empty() {
+        s.starter.clone()
+    } else { "" }
+    std.json.encode(Page { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),starter,
         rev:s.rev,status:s.status.clone(),approval:s.approval.clone(),items:s.items.clone() })
 }
 
@@ -74,10 +87,11 @@ fn control(s: Session) -> str needs { std.sys.Fs } {
     ""
 }
 
-fn signal(id: str, rev: u64, op: str) -> str needs { std.sys.Fs } fails { Failure } {
+fn signal(id: str, rev: u64, op: str, projects: Vec<Project>) -> str needs { std.sys.Fs } fails { Failure } {
     let lock = std.sys.Fs.lock_path("$id.decide") catch { _ => fail Failure {} }
     defer std.sys.Fs.Lock.release(move lock)
-    let s = observe(id)?
+    let s = observe(id,projects)?
+    let _ = project(projects,s.project)?
     if !active(s) || rev < s.epoch || rev > s.rev { return stale() }
     if op == "stop" {
         store("$id.signal","stop ${s.epoch}")?

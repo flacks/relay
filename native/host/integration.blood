@@ -8,7 +8,7 @@ fn integration_sockets(c: Settings) -> std.json.Value {
     for name in file_keys(c.registry) {
         let path = field(sockets,name)
         if !path.starts_with("/") || path.contains("\u{0}") { continue }
-        if name == "Relay code" || name == "Relay docs" || selected(registered_scope(c,name)) {
+        if name == "Relay" || selected(registered_scope(c,name)) {
             map.push(name,js(path))
         }
     }
@@ -74,7 +74,7 @@ priv fn integration_checks(c: Settings, task: std.json.Value, files: std.json.Va
 
 fn integration_files(c: Settings, task: std.json.Value) -> std.json.Value
     needs {std.sys.Process} fails { Problem } {
-    let project = field(task,"project")
+    let project = profile_name(task)
     let files = member(member(c.bundles,project),"files")
     let inputs = match project {
         "Relay docs" => member(c.manifest,"docs"),
@@ -123,7 +123,7 @@ fn integrate(c: Settings, id: i64, intent: std.json.Value) -> std.json.Value
     let report = parse(field(row,"report"))?
     let inputs = integration_files(c,task)?
     let packet = overlay(pick(inputs,["before","after"]),obj([
-        ("op",js(op)),("project",js(project)),("source",js(source)),("id",num(id)),
+        ("op",js(op)),("project",js(profile_name(task))),("source",js(source)),("id",num(id)),
         ("commit",js(commit)),("diff",js(diff)),
         ("head",js(ticket.head)),("branch",js(ticket.branch)),("identity",js(ticket.identity))
     ]))

@@ -14,6 +14,7 @@ struct Config {
     docs: Option<str> = .None
     source: Option<str> = .None
     peek: bool = false
+    integrationProjects: Vec<str> = []
     library: std.json.Value = .Null
     skills: Vec<std.json.Value> = []
     related: std.json.Value = .Null
@@ -86,6 +87,7 @@ struct Model {
     dialog: Dialog = Dialog {}
     context: Context = Context {}
     delivery: Delivery = Delivery {}
+    integration: Integration = Integration {}
 }
 
 fn request(mut out: Vec<Command>, tag: str, path: str, body: str = "") {
@@ -228,7 +230,7 @@ fn refresh_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
     let .Some(tasks) = s.pending.board else { return }
     let .Some(cfg) = s.pending.settings else { return }
     let changed = !soft || cfg.skills != s.cfg.skills || cfg.source != s.cfg.source ||
-        cfg.matrixProjects != s.cfg.matrixProjects ||
+        cfg.matrixProjects != s.cfg.matrixProjects || cfg.integrationProjects != s.cfg.integrationProjects ||
         provider_live(cfg.providers,selection(s.item.task)) != provider_live(s.cfg.providers,selection(s.item.task))
     s.cfg = cfg.clone()
     s.tasks = tasks.clone()

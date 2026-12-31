@@ -1,0 +1,6 @@
+Package {
+    name: "land"
+    src: "."
+    entry: "land.main"
+    ffi: Ffi {}
+}

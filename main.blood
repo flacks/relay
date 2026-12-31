@@ -5,16 +5,21 @@ namespace relay
 fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let cmd = std.sys.command("curl")
     let url = "http://127.0.0.1:8492"
-    // Allow the full local MCP deadline plus a database write and response.
-    let timeout = if args.len()>0 && (args[0]=="memories" || args[0]=="include-memory") { "40" } else { "15" }
+    // Integration repeats the project checks before writing to a local branch.
+    let op = if args.is_empty() { "board" } else { args[0].clone() }
+    let timeout = match op {
+        "preview-integration" | "integrate" => "90",
+        "memories" | "include-memory" => "40",
+        _ => "15",
+    }
     let flags: Vec<str> = ["-q","--noproxy","*","--silent","--show-error","--max-time",timeout,"-H","X-Relay: 1"]
-    if args.len()==0 || args[0]=="board" {
+    if op=="board" {
         flags.push("$url/api/board")
-    } else if args[0]=="providers" {
+    } else if op=="providers" {
         flags.push("$url/api/providers")
-    } else if args[0]=="source" {
+    } else if op=="source" {
         flags.push("$url/api/source")
-    } else if args[0]=="patch" {
+    } else if op=="patch" {
         if args.len()!=3 || args[2].len()!=40 { fail std.Malformed { at: 0 } }
         let id=std.num.parse_u64(args[1]) ?? 0
         if id==0 { fail std.Malformed { at: 1 } }
@@ -24,7 +29,7 @@ fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoErr
         }
         flags.push("--fail")
         flags.push("$url/api/patch/$id/${args[2]}")
-    } else if args[0]=="show" && args.len()==2 {
+    } else if op=="show" && args.len()==2 {
         let id=std.num.parse_u64(args[1]) ?? 0
         flags.push("$url/api/task/$id")
     } else {
@@ -38,6 +43,9 @@ fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoErr
     let reply = std.sys.Process.run(cmd)?
     reply.stdout
 }
+
+@derive(std.Json)
+priv struct IntegrationReply { status: str = "" }
 
 fn summary(raw: str) -> str {
     let tasks=std.json.decode<Vec<Task>>(raw) catch { _ => return raw.clone() }
@@ -121,10 +129,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | fork ID REV TITLE [--inherit-session]\n")?
+        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | fork ID REV TITLE [--inherit-session]\n")?
         return
     }
     let raw=client(args)?
+    if args.len()>0 && (args[0]=="preview-integration" || args[0]=="integrate") {
+        let result=std.json.decode<IntegrationReply>(raw) catch { _ => IntegrationReply {} }
+        if result.status!="integrated" && !(args[0]=="preview-integration" && result.status=="ready") {
+            std.sys.Stdio.write_err_bytes("$raw\n")?
+            std.sys.Process.exit(1)
+            return
+        }
+    }
     if args.len()>0 && args[0]=="library" {
         std.sys.Stdio.write_out(library_cli(args,raw))?
         return

@@ -33,6 +33,7 @@ fn json_type(value: str) -> bool {
 fn post_routes() -> Vec<(str,str)> {
     [
         ("/api/action","action"), ("/api/cli","cli"),
+        ("/api/integration","integration"),
         ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
         ("/api/reviews","reviews"), ("/api/guides","guides"),
         ("/api/memories","memories"), ("/api/source/ask","ask"),
@@ -54,9 +55,38 @@ priv struct Reviews { id: i64, query: str }
 @std.Json(deny_unknown_fields)
 priv struct History { id: i64, phrase: str }
 
+// The tag determines the complete wire shape. In particular a missing,
+// empty or null confirmation cannot turn an apply request into a preview.
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+enum IntegrationIntent {
+    Preview { id: i64, commit: str },
+    Apply { id: i64, commit: str, token: str },
+}
+
+fn integration_call(request: IntegrationIntent) -> Call fails { BadView } {
+    let (task_id, commit) = match request {
+        .Preview { id, commit } => (id,commit.clone()),
+        .Apply { id, commit, token } => {
+            if !route_hex(token,64) { fail BadView { reason: "Confirm the exact integration preview." } }
+            (id,commit.clone())
+        }
+    }
+    if task_id < 1 || !route_hex(commit,40) {
+        fail BadView { reason: "Choose a task and its full reviewed commit." }
+    }
+    Call { op: "integration", task_id, body: std.json.encode(request) }
+}
+
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
     match op {
         "cli" => cli_call(body)?,
+        "integration" => {
+            let req = std.json.decode<IntegrationIntent>(body) catch {
+                _ => fail BadView { reason: "Check the integration request and try again." }
+            }
+            integration_call(req)?
+        }
         "guides" | "memories" => {
             let req = std.json.decode<TaskSearch>(body) catch {
                 _ => fail BadView { reason: if op == "guides" { "Choose a task and search its skills." }
@@ -101,7 +131,8 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         if index >= routes.len() { return reject(400) }
         let (route, op) = routes[index]
         if route != path { return reject(400) }
-        if op == "matrix" && (origin is .None || target != path) { return reject(403) }
+        let exact = target == path
+        if (op == "matrix" || op == "integration") && (origin is .None || !exact) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {
@@ -113,9 +144,11 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
             return reject(400)
         }
         let body = std.bytes.to_str(req.body_bytes()) catch { _ => return reject(400) }
-        post_call(op, move path, move body) catch {
+        let post = post_call(op, move path, move body) catch {
             BadView { reason } => return invalid_request(reason)
         }
+        if post.op == "integration" && !exact { return reject(403) }
+        post
     } else {
         if req.method() != .Get || !req.body_bytes().is_empty() { return reject(405) }
         let query = std.bytes.to_str(req.query()) ?? ""
@@ -136,4 +169,37 @@ test "Accept only explicit gzip and JSON media types" {
     assert !accepts_gzip("br, gzip;q=0")
     assert json_type("Application/Json; charset=utf-8")
     assert !json_type("application/jsonp")
+}
+
+test "integration requires an exact reviewed commit and an explicit apply token" {
+    let commit = "1234567890abcdef1234567890abcdef12345678"
+    let token = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    let target = "/api/integration"
+    let preview = "{\"op\":\"preview\",\"id\":2,\"commit\":\"$commit\"}"
+    let apply = "{\"op\":\"apply\",\"id\":2,\"commit\":\"$commit\",\"token\":\"$token\"}"
+    for (raw, command) in [(preview,"preview-integration 2 $commit"), (apply,"integrate 2 $commit --confirm $token")] {
+        let web = post_call("integration",target.clone(),raw.clone())?
+        let cli = cli_call(std.json.encode(command.split(" ")))?
+        assert web.op == "integration" && cli.op == web.op
+        assert web.body == raw && cli.body == web.body
+        assert web.task_id == 2 && cli.task_id == web.task_id
+    }
+    for raw in [
+        "{\"op\":\"preview\",\"id\":0,\"commit\":\"$commit\"}",
+        "{\"op\":\"preview\",\"id\":2,\"commit\":\"$commit\",\"token\":null}",
+        "{\"op\":\"preview\",\"id\":2,\"commit\":\"$commit\",\"path\":\"other\"}",
+        "{\"op\":\"preview\",\"id\":2,\"id\":2,\"commit\":\"$commit\"}",
+        "{\"op\":\"apply\",\"op\":\"preview\",\"id\":2,\"commit\":\"$commit\"}",
+        "{\"op\":\"apply\",\"id\":2,\"commit\":\"$commit\"}",
+        "{\"op\":\"apply\",\"id\":2,\"commit\":\"$commit\",\"token\":\"short\"}",
+        "{\"op\":\"accept\",\"id\":2,\"commit\":\"$commit\"}"
+    ] {
+        assert (try post_call("integration",target.clone(),raw.clone())).is_err()
+    }
+    for command in ["preview-integration 0 $commit","preview-integration 2 short",
+        "preview-integration 2 A${commit[1..40]}","preview-integration 2 $commit --confirm $token",
+        "integrate 2 $commit","integrate 2 $commit $token","integrate 2 $commit --yes $token",
+        "integrate 2 $commit --confirm x${token[1..64]}","integrate 2 $commit --confirm $token extra"] {
+        assert (try cli_call(std.json.encode(command.split(" ")))).is_err()
+    }
 }

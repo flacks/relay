@@ -149,6 +149,29 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(len(self.api("board")), 3)
         self.assertEqual(len(self.api("peek")["tasks"]), 3)
 
+    def test_integration_requires_an_exact_path_and_browser_origin(self):
+        self.start()
+        commit = "a" * 40
+        url = "/api/integration"
+        preview = {"op": "preview", "id": 1, "commit": commit}
+        self.assertEqual(self.http(url + "?other", preview)[0], 403)
+        self.assertEqual(self.http(url, preview, Origin="null")[0], 403)
+        self.assertEqual(
+            self.http("/api/cli?", ["preview-integration", "1", commit])[0], 403
+        )
+        origin = f"http://127.0.0.1:{self.port}"
+        for headers, expected in (
+            ({"X-Relay": "1", "Content-Type": "application/json"}, 403),
+            ({"Origin": origin, "Content-Type": "application/json"}, 400),
+            ({"X-Relay": "1", "Origin": origin, "Content-Type": "text/plain"}, 400),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            with closing(conn):
+                conn.request("POST", url, json.dumps(preview), headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, expected)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+
     def test_writer_queue_terminal_and_restart(self):
         self.start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:

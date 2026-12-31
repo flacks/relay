@@ -240,29 +240,35 @@ priv fn revisions(task: Task, commit: str) -> str {
     summary
 }
 
-priv fn full_revision(oid: str) -> bool {
-    if oid.len() != 40 { return false }
-    for i in 0..40 {
+fn hex_id(oid: str, length: u64) -> bool {
+    if oid.len() != length { return false }
+    for i in 0..length {
         let b = oid.byte(i)
         if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
     }
     true
 }
 
-priv fn review_index(item: Item, files: Vec<FileDiff>, view: Review) -> str {
+fn approved_edit(item: Item) -> bool {
+    item.task.stage == "Done" && item.task.edit && enabled(item.review,"passed") && enabled(item.review,"diff") &&
+        item.task.commit == string(item.review,"commit") && hex_id(item.task.commit,40)
+}
+
+priv fn review_index(s: Model, files: Vec<FileDiff>, view: Review) -> str {
+    let item = s.item
     let counts = Vec.new<str>()
     if view.passed > 0 { counts.push("${view.passed} passed") }
     if !view.failures.is_empty() { counts.push("${view.failures.len()} failed") }
     if view.skipped > 0 { counts.push("${view.skipped} skipped") }
     let passed = enabled(item.review,"passed")
-    let approved = item.task.stage == "Done" && item.task.edit && passed && enabled(item.review,"diff") &&
-        item.task.commit == string(item.review,"commit") && full_revision(item.task.commit)
+    let approved = approved_edit(item)
     let icon = if passed { ico("done") } else { ico("error") }
     let cls = if passed { "added" } else { "removed" }
     let out = "<div class=\"review-actions\">"
     out.push(btn("jump","$icon${std.text.join(counts," · ")}",cls,"checks"))
     if approved {
         out.push("<a href=\"/api/patch/${item.task.id}/${item.task.commit}\" download>${ico("download")}Download patch</a>")
+        if can_integrate(s) { out.push(btn("integrate","${ico("commit")}Check integration")) }
     }
     out.push("</div>")
     if approved && item.task.parent > 0 {
@@ -331,7 +337,7 @@ fn changes(s: Model) -> str {
         }
     }
     let view = review_view(s.item.review,s.item.files,s.explorer.selected)
-    out.push(review_index(s.item,files,view))
+    out.push(review_index(s,files,view))
     out.push(case_view(s.item,view))
     if files.is_empty() { out.push(snapshot) }
     for file in files { out.push(file.patch) }

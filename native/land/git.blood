@@ -1,0 +1,151 @@
+namespace land
+
+fn git_failure() -> Failure {
+    Failure {message:"Check the local checkout, Git configuration and branch."}
+}
+
+struct Repo {
+    path: str
+    index: str = ""
+    objects: str = ""
+}
+
+fn process(repo: Repo, args: Vec<str>) -> std.sys.IoChild
+    needs {std.sys.Env,std.sys.Process} fails {Failure} {
+    let cmd=std.sys.command("git")
+    cmd.args=["--no-pager","--no-replace-objects","--no-lazy-fetch","--literal-pathspecs","-C",repo.path.clone(),
+        "-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.autocrlf=false","-c","core.eol=lf",
+        "-c","core.fileMode=true","-c","core.abbrev=7","-c","commit.gpgsign=false","-c","gc.auto=0",
+        "-c","user.useConfigOnly=true"]
+    for arg in args {cmd.args.push(arg.clone())}
+    let path=std.os.env("PATH") catch {_=>fail git_failure()}
+    let identity=std.os.env("RELAY_GIT_CONFIG") ?? "/dev/null"
+    let vars:Vec<str>=["PATH=$path","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=$identity","GIT_OPTIONAL_LOCKS=0",
+        "GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=","LANG=C.UTF-8"]
+    if !repo.index.is_empty() {vars.push("GIT_INDEX_FILE=${repo.index}")}
+    if !repo.objects.is_empty() {
+        vars.push("GIT_OBJECT_DIRECTORY=${repo.objects}")
+        vars.push("GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo.path}/.git/objects")
+    }
+    cmd.env=.Some(vars)
+    cmd.timeout_ns=10_000_000_000
+    let pipes=std.sys.SpawnOptions.piped()
+    pipes.stderr=.Null
+    std.sys.spawn_io(cmd,pipes) catch {_=>fail git_failure()}
+}
+
+fn git(repo: Repo, args: Vec<str>, input: str = "") -> str
+    needs {std.sys.Env,std.sys.Process} fails {Failure} {
+    let child=process(repo,args)?
+    if !input.is_empty() {
+        child.write_all(input) catch {_=>{child.abort();fail git_failure()}}
+    }
+    child.close_stdin()
+    let out=std.bytes.Bytes.new()
+    loop {
+        let n=child.read_stdout_some(mut out) catch {_=>{child.abort();fail git_failure()}}
+        if n==0 {break}
+        if out.len()>4194304 {child.abort();fail git_failure()}
+    }
+    let status=child.close_exit() catch {_=>fail git_failure()}
+    if status!=(.Code{code:0}) {fail git_failure()}
+    out.to_str() catch {_=>fail git_failure()}
+}
+
+fn identity(repo: Repo) -> str needs {std.sys.Env,std.sys.Process} fails {Failure} {
+    let name=git(repo,["var","GIT_AUTHOR_IDENT"])?
+    let committer=git(repo,["var","GIT_COMMITTER_IDENT"])?
+    let first=name.split_once("> ") catch {_=>fail git_failure()}
+    let second=committer.split_once("> ") catch {_=>fail git_failure()}
+    if first.before!=second.before || !first.before.contains(" <") || first.before.ends_with("<") ||
+        first.before.contains("\n") || first.before.len()>512 {fail git_failure()}
+    "${first.before}>"
+}
+
+fn directory(path: str) needs {std.sys.Fs} fails {Failure} {
+    let stat=std.sys.Fs.lstat(path) catch {_=>fail git_failure()}
+    if stat.kind!=.Dir {fail git_failure()}
+}
+
+// Refuse redirected repositories, include files and filters before
+// inspecting contents. Even git status can invoke clean filters.
+fn checkout(path: str, branch: str) -> Repo
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs} fails {Failure} {
+    directory(path)?
+    directory("$path/.git")?
+    directory("$path/.git/objects")?
+    let real=std.sys.Fs.resolve(path) catch {_=>fail git_failure()}
+    if path!=real {fail git_failure()}
+    let repo=Repo{path:path.clone()}
+    let names=git(repo,["config","--no-includes","--local","--name-only","--list"])?
+    for full in names.lines() {
+        let key=std.text.lower(full)
+        if key.starts_with("include.") || key.starts_with("includeif.") ||
+            key.starts_with("filter.") || key.starts_with("extensions.") ||
+            key.starts_with("diff.") || key=="core.worktree" || key=="core.attributesfile" {
+            fail Failure{message:"Unsupported filters or configuration in the local checkout."}
+        }
+    }
+    let _=git(repo,["check-ref-format","--branch",branch.clone()])?
+    if git(repo,["rev-parse","--show-toplevel"])?!="$path\n" {fail git_failure()}
+    repo
+}
+
+fn tip(repo: Repo, branch: str) -> str needs {std.sys.Process,std.sys.Env} fails {Failure} {
+    let reference="refs/heads/$branch"
+    let actual=git(repo,["symbolic-ref","-q","--no-recurse","HEAD"]) catch {_=>""}
+    if actual!="$reference\n" {fail Failure{message:"Check out the configured $branch branch first."}}
+    let value=git(repo,["for-each-ref","--format=%(objectname) %(symref)",reference])?
+    let rev=value.trim()
+    if !oid(rev) || value!="$rev \n" {fail git_failure()}
+    rev
+}
+
+fn stale() -> Failure { Failure{message:"Branch or Git identity changed. Run the integration check again."} }
+fn dirty() -> Failure { Failure{message:"Finish local edits, staged changes and Git operations first."} }
+
+// The transaction locks HEAD and the local branch together. Check the
+// symbolic name and cleanliness again while those locks are held.
+fn clean(repo: Repo, branch: str, head: str, actor: str, locked: bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Failure} {
+    for state in ["MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","REBASE_HEAD","rebase-apply",
+        "rebase-merge","sequencer","index.lock","BISECT_START"] {
+        if (try std.sys.Fs.lstat("${repo.path}/.git/$state")) is .Ok(_) {fail dirty()}
+    }
+    if locked {
+        for lock in ["HEAD.lock","refs/heads/$branch.lock"] {
+            let stat=std.sys.Fs.lstat("${repo.path}/.git/$lock") catch {_=>fail stale()}
+            if stat.kind!=.File {fail stale()}
+        }
+    }
+    if tip(repo,branch)?!=head || identity(repo)?!=actor {fail stale()}
+    for file in git(repo,["ls-files","-v","--stage","-z"])?.split("\u{0}") {
+        if file.is_empty() {continue}
+        if !file.starts_with("H ") || file.starts_with("H 160000 ") {fail dirty()}
+    }
+    if !git(repo,["status","--porcelain=v1","--ignore-submodules=all","--untracked-files=all"])?.is_empty() {
+        fail dirty()
+    }
+}
+
+fn check_paths(repo: Repo, edits: Vec<str>, before: std.Map<str,str>)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Failure} {
+    for path in edits {
+        let dir=repo.path.clone()
+        let parts=path.split("/")
+        for i in 0..parts.len()-1 {
+            dir.push("/${parts[i]}")
+            directory(dir)?
+        }
+        let file="$dir/${parts[parts.len()-1]}"
+        let data=std.sys.Fs.read_regular_bounded_nofollow(file,4194304) catch {_=>fail dirty()}
+        let text=data.to_str() catch {_=>fail dirty()}
+        let expected=before.get(path) catch {_=>fail invalid()}
+        if git(repo,["hash-object","--stdin"],text)?.trim()!=expected {fail dirty()}
+        // Normalized LF text is used by Relay itself. Refuse transformations
+        // that could produce a working copy different from the reviewed bytes.
+        for line in git(repo,["check-attr","-a","--",path.clone()])?.lines() {
+            if line!="$path: text: auto" && line!="$path: text: set" && line!="$path: eol: lf" {fail dirty()}
+        }
+    }
+}

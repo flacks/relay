@@ -287,6 +287,40 @@ parent and tree. Download regenerates the diff from Git and compares the
 full patch and every file with the review. These operations never advance
 the project's main branch or push to a remote.
 
+## Optional local checkouts
+
+Keep the board isolated from working repositories. Give only the trusted host access
+to one private Unix socket per checkout. Set `RELAY_INTEGRATION_SOCKETS` on
+the host to a JSON object mapping registered names to absolute socket paths.
+For example, `{"Example":"/run/relay-example.sock"}` enables an external project.
+
+Run one `relay-land` process per accepted connection, with the socket on stdin and
+stdout. Supply the absolute checkout path and branch as fixed arguments. For an
+external project append the registered name and the complete selected file list.
+
+```sh
+relay-land /work/relay master
+relay-land /work/example dev Example README.md web/Cargo.toml
+```
+
+The first form supports Relay docs and Relay code on the same socket. The second
+supports selected files and line ranges. Use a normal Git checkout with a local
+`.git` directory, a recent Git on PATH and a configured name and email.
+`RELAY_GIT_CONFIG` can point at a dedicated Git config containing the default
+identity. Repository overrides take precedence. Run as the checkout owner with a
+private writable temporary directory, access to just that checkout and no network.
+Anyone who can write to the socket can ask the helper to change the checkout.
+Restrict access to the host and protect the board accordingly.
+
+The host proves the accepted diff and reruns the scope's checks in a detached
+review checkout on preview and confirmation. The helper verifies the original
+inputs and the exact resulting diff against the configured branch. Preview uses
+temporary Git objects and an isolated index. Confirmation creates a new commit
+on the real tip, with a local receipt under `refs/relay/integrations/` keyed
+by the approved commit. Branch and receipt use one ref transaction. Working
+files and index are updated separately. After an interruption, inspect any
+local changes before retrying. No checkout hooks, builds or pushes are requested.
+
 ## Isolated builds
 
 The host checks fixed fixture contents and supplies temporary directories.

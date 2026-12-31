@@ -2613,3 +2613,57 @@ article h2 {
     max-height: none;
   }
 }
+
+#integration[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(94vw, 470px);
+  max-height: calc(100dvh - 32px);
+  padding: clamp(16px, 4vw, 24px);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#integration h2,
+#integration .buttons {
+  flex: none;
+}
+#integration-task {
+  margin: 6px 0 14px;
+  color: var(--soft);
+  max-height: 3em;
+  overflow: auto;
+}
+#integration-info {
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+#integration-info dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+#integration-info dt {
+  color: var(--soft);
+}
+#integration-info dd {
+  margin: 0;
+}
+#integration-info .added {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+#integration-info .added svg {
+  flex: none;
+  align-self: start;
+  margin-top: 2px;
+}
+#integration-info p {
+  margin: 14px 0 0;
+  color: var(--ink);
+}
+#integration button {
+  min-height: 42px;
+}

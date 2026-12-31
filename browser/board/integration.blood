@@ -1,0 +1,192 @@
+namespace page
+
+// A preview is usable only while this dialog is open on this exact review.
+// Keep the single-use confirmation in Wasm, never in the DOM or a bookmark.
+struct Integration {
+    sequence: u64 = 0
+    task: u64 = 0
+    commit: str = ""
+    pending: str = ""
+    token: str = ""
+}
+
+@derive(std.Json)
+priv struct IntegrationResult {
+    status: str
+    commit: str
+    branch: str
+    head: str
+    source: str = ""
+    token: str = ""
+    identity: str = ""
+    files: Vec<str> = []
+    checks: Vec<str> = []
+    landed: str = ""
+}
+
+fn can_integrate(s: Model) -> bool {
+    let t = s.item.task
+    s.cfg.integrationProjects.contains(t.project) &&
+        t.id > 0 && approved_edit(s.item)
+}
+
+priv fn integration_request(mut d: Integration, apply: bool, mut out: Vec<Command>) {
+    let op = if apply { "apply" } else { "preview" }
+    let payload = std.json.object()
+    payload.push("op",encode_text(op))
+    payload.push("id",encode_num(d.task))
+    payload.push("commit",encode_text(d.commit))
+    if apply { payload.push("token",encode_text(d.token)) }
+    d.token = ""
+    d.sequence += 1
+    d.pending = "integration:$op:${d.sequence}"
+    flag(mut out,"#integration-confirm,#integration-retry","hidden",true)
+    text(mut out,"#integration-close",if apply { "Close" } else { "Cancel" })
+    text(mut out,"#integration-info",if apply { "Committing locally… Closing this window won’t stop the commit." }
+        else { "Checking the local branch and approved files…" })
+    request(mut out,d.pending,"integration",payload.finish().encode())
+}
+
+priv fn integration_problem(mut out: Vec<Command>, message: str) {
+    text(mut out,"#integration-info",message)
+    text(mut out,"#integration-close","Close")
+    flag(mut out,"#integration-retry","hidden",false)
+}
+
+priv fn integration_preview(task: Task, result: IntegrationResult) -> str {
+    let branch = esc(result.branch)
+    let out = "<dl><dt>Branch</dt><dd><strong>$branch</strong> · <code title=\"${esc(result.head)}\">${short_id(result.head)}</code></dd>"
+    out.push("<dt>Source</dt><dd><code title=\"${esc(result.source)}\">${short_id(result.source)}</code></dd>")
+    out.push("<dt>Review</dt><dd><code title=\"${esc(result.commit)}\">${short_id(result.commit)}</code></dd>")
+    out.push("<dt>Author</dt><dd>${esc(result.identity)}</dd><dt>Files</dt><dd>")
+    for file in result.files { out.push("<div><code>${esc(file)}</code></div>") }
+    out.push("</dd><dt>Checks</dt><dd>")
+    for check in result.checks { out.push("<div class=\"added\">${ico("check")}${esc(check)}</div>") }
+    out.push("</dd></dl>")
+    if result.head != result.source { out.push("<p>The branch has moved since this task’s snapshot. The approved patch still applies.</p>") }
+    if task.parent > 0 { out.push("<p>Only this follow-up patch is included. Earlier work must already be on the branch.</p>") }
+    out.push("<p>Commit this patch to <strong>$branch</strong> locally? Nothing will be pushed or deployed.</p>")
+    out
+}
+
+priv fn integration_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
+    let apply = e.id.starts_with("integration:apply:")
+    s.integration.pending = ""
+    let unknown = if apply { "Commit not confirmed. Check again to see whether it landed." }
+        else { "Couldn’t confirm the local checkout. Check again." }
+    if !ok(e) {
+        integration_problem(mut out,if e.status == 409 { problem(data) } else { unknown })
+        return
+    }
+    let result = std.json.decode_bytes<IntegrationResult>(data) catch { _ => { integration_problem(mut out,unknown); return } }
+    if result.commit != s.integration.commit || result.branch.trim().is_empty() || !hex_id(result.head,40) {
+        integration_problem(mut out,unknown)
+        return
+    }
+    if result.status == "integrated" && hex_id(result.landed,40) {
+        let note = "Integrated on <strong>${esc(result.branch)}</strong> in <code>${esc(result.landed)}</code>."
+        markup(mut out,"#integration-info",move note)
+        text(mut out,"#integration-close","Done")
+        return
+    }
+    if apply || result.status != "ready" || !hex_id(result.token,64) || !hex_id(result.source,40) ||
+        result.source != s.item.task.sourceRev || result.identity.trim().is_empty() ||
+        result.files.is_empty() || result.checks.is_empty() {
+        integration_problem(mut out,unknown)
+        return
+    }
+    s.integration.token = result.token.clone()
+    markup(mut out,"#integration-info",integration_preview(s.item.task,result))
+    flag(mut out,"#integration-confirm","hidden",false)
+}
+
+fn integration_event(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) -> bool {
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    if action == "integrate" {
+        if e.modal || s.integration.task > 0 || s.tab != "Changes" || (s.loading && !s.pending.soft) || !can_integrate(s) { return true }
+        s.integration.task = s.item.task.id
+        s.integration.commit = s.item.task.commit.clone()
+        emit(mut out,"append","body",r#"<dialog id="integration" aria-labelledby="integration-title">
+          <h2 id="integration-title">Local integration</h2>
+          <div id="integration-task"></div>
+          <div id="integration-info" role="status"></div>
+          <div class="buttons">
+            <button id="integration-close" data-do="integration-close" autofocus>Cancel</button>
+            <button id="integration-retry" data-do="integration-retry" hidden>Check again</button>
+            <button id="integration-confirm" data-do="integration-confirm" class="primary" hidden>Commit locally</button>
+          </div>
+        </dialog>"#)
+        text(mut out,"#integration-task","${s.item.task.project} · ${s.item.task.title}")
+        integration_request(mut s.integration,false,mut out)
+        emit(mut out,"open","#integration")
+        return true
+    }
+    if s.integration.task == 0 { return false }
+    if action == "integration-close" { emit(mut out,"close","#integration"); return true }
+    if e.op == "close" && e.id == "integration" {
+        emit(mut out,"detach","#integration")
+        s.integration = Integration { sequence: s.integration.sequence }
+        return true
+    }
+    if !e.modal || !can_integrate(s) || s.item.task.id != s.integration.task || s.item.task.commit != s.integration.commit { return false }
+    if e.op == "response" && !s.integration.pending.is_empty() && e.id == s.integration.pending {
+        integration_reply(mut s,e,data,mut out)
+        return true
+    }
+    if !s.integration.pending.is_empty() { return false }
+    if action == "integration-confirm" && !s.integration.token.is_empty() {
+        integration_request(mut s.integration,true,mut out)
+        return true
+    }
+    if action == "integration-retry" {
+        integration_request(mut s.integration,false,mut out)
+        return true
+    }
+    false
+}
+
+test "only a matching live integration preview can commit and it is consumed once" {
+    let s = Model { tab: "Changes" }
+    let out = Vec.new<Command>()
+    let t = Task { id: 5, edit: true, stage: "Done", project: "Sample",
+        commit: "0123456789abcdef0123456789abcdef01234567", sourceRev: "2123456789abcdef0123456789abcdef01234567" }
+    s.item.task = t.clone()
+    s.item.review = std.json.Value.parse(r#"{"passed":true,"diff":"reviewed","commit":"0123456789abcdef0123456789abcdef01234567"}"#)?
+    assert approved_edit(s.item) && !can_integrate(s)
+    s.cfg.integrationProjects = ["Sample"]
+    assert can_integrate(s)
+    let preview = IntegrationResult {
+        status: "ready", commit: t.commit.clone(), branch: "dev", head: t.sourceRev.clone(),
+        identity: "Sample contributor", files: ["example.txt"], checks: ["Sample check"],
+        token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    let start = Signal { op:"click" }
+    start.meta.insert("do","integrate")
+    let confirm = Signal { op:"click",modal:true }
+    confirm.meta.insert("do","integration-confirm")
+    update(mut s,start,[],mut out)
+    let first = Signal { op:"response", id:s.integration.pending.clone(), status:200, modal:true }
+    assert first.id == "integration:preview:1"
+    update(mut s,Signal { op:"close",id:"integration" },[],mut out)
+    update(mut s,start,[],mut out)
+    let stale = Signal { op:"response",id:s.integration.pending.clone(),status:200,modal:true }
+    update(mut s,first,std.bytes.of_str(std.json.encode(preview)),mut out)
+    assert s.integration.pending == stale.id && s.integration.token.is_empty()
+    update(mut s,stale,std.bytes.of_str(std.json.encode(preview)),mut out)
+    assert s.integration.token.is_empty() && s.integration.pending.is_empty()
+    preview.source = t.sourceRev.clone()
+    let retry = Signal { op:"click",modal:true }
+    retry.meta.insert("do","integration-retry")
+    update(mut s,retry,[],mut out)
+    let current = Signal { op:"response",id:s.integration.pending.clone(),status:200,modal:true }
+    update(mut s,current,std.bytes.of_str(std.json.encode(preview)),mut out)
+    assert s.integration.token == preview.token
+    s.item.task.id = 6
+    update(mut s,confirm,[],mut out)
+    assert s.integration.pending.is_empty()
+    s.item.task.id = t.id
+    update(mut s,confirm,[],mut out)
+    assert s.integration.token.is_empty() && s.integration.pending == "integration:apply:4"
+    update(mut s,confirm,[],mut out)
+    assert s.integration.sequence == 4
+}

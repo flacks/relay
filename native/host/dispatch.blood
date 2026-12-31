@@ -8,6 +8,7 @@ struct Job { task: i64, run: i64 }
 struct Pending {
     jobs: Vec<Job>
     tickets: str = ""
+    integrations: Vec<IntegrationTicket> = []
     alert: bool = true
     compare: bool = true
     until: u64 = 0
@@ -18,6 +19,8 @@ service Dispatch {
     fn next() -> Option<Job>;
     fn library_tickets() -> str;
     fn set_library_tickets(raw: str);
+    fn issue_integration(ticket: IntegrationTicket);
+    fn take_integration(key: str) -> Option<IntegrationTicket>;
     fn wake(compare: bool);
     fn notified(compare: bool) -> bool;
     fn models(now: u64) -> std.json.Value;
@@ -41,6 +44,22 @@ layer Dispatcher(q: std.sync.Shared<std.sync.Mutex<Pending>>): Dispatch {
         q.with_mutex(|mut p: Pending| -> Option<Job> {
             if p.jobs.is_empty() { return .None }
             .Some(p.jobs.remove(0) catch { _ => return .None })
+        })
+    }
+    fn issue_integration(ticket: IntegrationTicket) {
+        q.with_mutex(|mut p: Pending| -> () {
+            if p.integrations.len() >= 32 { p.integrations = p.integrations.slice(1,32) }
+            p.integrations.push(ticket.clone())
+        })
+    }
+    fn take_integration(key: str) -> Option<IntegrationTicket> {
+        q.with_mutex(|mut p: Pending| -> Option<IntegrationTicket> {
+            for i in 0..p.integrations.len() {
+                if p.integrations[i].token == key {
+                    return .Some(p.integrations.remove(i) catch { _ => return .None })
+                }
+            }
+            .None
         })
     }
     fn wake(compare: bool) {

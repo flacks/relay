@@ -25,6 +25,8 @@ Open [the board](http://127.0.0.1:8492/). The service listens on loopback and ha
 
 In the completed task’s **Changes** tab, choose **Download patch** or run `./relay patch ID COMMIT > change.patch` with the full approved commit ID. A follow-up patch is relative to its immediate base.
 
+If your operator enabled a local checkout, use **Check integration** to see the branch, author, files and checks. **Commit locally** creates one commit on that branch after a second check. Nothing is pushed or deployed. See `PROJECTS.md` for the CLI and conflict handling.
+
 ## CLI
 
 In another terminal, check models and task revisions.

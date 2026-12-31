@@ -25,7 +25,7 @@ fn setting(c: Settings, key: str) -> str {
 fn settings(root: str) -> Settings needs { std.sys.Env } {
     let vars = std.Map.new<str,str>()
     for key in ["PATH","CREDENTIALS_DIRECTORY","RELAY_PROJECTS_DIR","RELAY_BUILD_TOOLS","RELAY_LIBRARY",
-        "RELAY_LIBRARY_SOCKET","RELAY_MATRIX_SOCKET","RELAY_MEMORY_PROJECTS","RELAY_MEMORY_URL","RELAY_EMBED_URL",
+        "RELAY_INTEGRATION_SOCKETS","RELAY_LIBRARY_SOCKET","RELAY_MATRIX_SOCKET","RELAY_MEMORY_PROJECTS","RELAY_MEMORY_URL","RELAY_EMBED_URL",
         "RELAY_STRATA","RELAY_STRATA_URL","RELAY_SUBQ_URL","RELAY_CODEX_SOCKET"] {
         if std.sys.Env.var(key) is .Some(value) { vars.insert(key.clone(),value) }
     }

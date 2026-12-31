@@ -88,3 +88,47 @@ fn project_export(repo: str, raw: str) -> str needs { std.sys.Process } fails { 
     }
     std.json.encode(out)
 }
+
+@derive(std.Json)
+priv struct IntegrationInputs { base: str, commit: str, inputs: Vec<str>, writable: Vec<str> }
+
+// Recreate the exact check inputs from immutable reviewed objects. The main
+// checkout only needs the patch and blob IDs, never the synthetic history.
+@derive(std.Json)
+priv struct IntegrationFiles {
+    before: std.Map<str,str>
+    after: std.Map<str,str>
+    files: std.Map<str,str>
+    changed: Vec<str> = []
+}
+
+fn integration_inputs(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
+    let req = std.json.decode<IntegrationInputs>(raw) catch { _ => fail GitError.Failed }
+    if !oid(req.base) || !oid(req.commit) || req.inputs.is_empty() || req.inputs.len() > 64 ||
+        req.writable.is_empty() { fail GitError.Failed }
+    let base = export_entries(repo,req.base,req.inputs)?
+    let tip = export_entries(repo,req.commit,req.inputs)?
+    let out = IntegrationFiles { before: std.Map.new<str,str>(), after: std.Map.new<str,str>(),
+        files: std.Map.new<str,str>() }
+    let remaining: u64 = 524288
+    for name in req.inputs {
+        let .Some(old) = base.get_view(name) else { fail GitError.Failed }
+        let .Some(new) = tip.get_view(name) else { fail GitError.Failed }
+        out.before.insert(name.clone(),old.id.clone())
+        out.after.insert(name.clone(),new.id.clone())
+        if old.id != new.id {
+            if !req.writable.contains(name) { fail GitError.Failed }
+            out.changed.push(name.clone())
+        }
+        if req.writable.contains(name) {
+            if new.size > remaining { fail GitError.Failed }
+            let body = git(repo,["cat-file","blob",new.id.clone()])?
+            if body.len() != new.size { fail GitError.Failed }
+            remaining -= new.size
+            out.files.insert(name.clone(),move body)
+        }
+    }
+    if out.changed.is_empty() || out.files.len() != req.writable.len() { fail GitError.Failed }
+    out.changed.sort()
+    std.json.encode(out)
+}

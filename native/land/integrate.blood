@@ -1,0 +1,178 @@
+namespace land
+
+@derive(std.Json)
+struct Ready {
+    status: str = "ready"
+    branch: str
+    head: str
+    identity: str
+}
+
+@derive(std.Json)
+struct Integrated {
+    status: str = "integrated"
+    branch: str
+    head: str
+    landed: str
+}
+
+priv fn proof() -> Failure {
+    Failure {message:"The local patch differs from the accepted edit. Reopen the review."}
+}
+
+priv fn uncertain() -> Failure {
+    Failure {message:"Branch update not confirmed. Inspect the checkout and run the check again."}
+}
+
+priv fn ancestor(repo: Repo, older: str, newer: str)
+    needs {std.sys.Process,std.sys.Env} fails {Failure} {
+    let _=git(repo,["merge-base","--is-ancestor",older.clone(),newer.clone()]) catch {_=>
+        fail Failure{message:"The local branch does not include this source revision. Check its history."}}
+}
+
+priv fn images(repo: Repo, target: str, files: std.Map<str,str>)
+    needs {std.sys.Process,std.sys.Env} fails {Failure} {
+    let args:Vec<str>=["ls-tree","-r","-z",target.clone(),"--"]
+    for path in files.keys_view() {args.push(path.clone())}
+    let lines=git(repo,args)?.split("\u{0}")
+    for path in files.keys_view() {
+        let blob=files.get(path) catch {_=>fail invalid()}
+        if !lines.contains("100644 blob $blob\t$path") {
+            fail Failure{message:"$path differs from the tested input. Review the latest branch first."}
+        }
+    }
+}
+
+priv fn delta(repo: Repo, head: str, next: str, req: Request, edits: Vec<str>)
+    needs {std.sys.Process,std.sys.Env} fails {Failure} {
+    let args:Vec<str>=["diff","--no-ext-diff","--no-textconv","--no-color","--no-renames",
+        head.clone(),next.clone(),"--"]
+    let names=git(repo,["diff","--no-ext-diff","--no-textconv","--name-only","--no-renames","-z",
+        head.clone(),next.clone(),"--"])?
+    let expected=std.text.join(edits,"\u{0}")
+    if names!="$expected\u{0}" || git(repo,args)?!=req.diff {fail proof()}
+    images(repo,next,req.after)?
+}
+
+// Preview writes even the temporary objects outside the real repository.
+// Once confirmed, prepare those same Git objects but still use a private index.
+priv fn stage(repo: Repo, head: str, req: Request, edits: Vec<str>) -> str
+    needs {std.sys.Env,std.sys.Process} fails {Failure} {
+    let _=git(repo,["read-tree",head.clone()])?
+    let _=git(repo,["apply","--cached","--whitespace=nowarn","-"],req.diff) catch {_=>fail proof()}
+    let tree=git(repo,["write-tree"])?.trim()
+    if !oid(tree) {fail proof()}
+    delta(repo,head,tree,req,edits)?
+    tree
+}
+
+// Task titles and instructions are private, even in a public repository.
+priv fn message(req: Request, edits: Vec<str>) -> str {
+    let subject=if edits.len()==1 {"Update ${edits[0]}"} else {"Update ${edits.len()} reviewed files"}
+    "$subject\n\nRelay-Review: ${req.commit}\n"
+}
+
+// A receipt survives an interrupted client. Never trust a message alone:
+// verify ancestry, every input, and the complete change on the real parent.
+priv fn prior(repo: Repo, head: str, req: Request, edits: Vec<str>, receipt: str) -> str
+    needs {std.sys.Env,std.sys.Process} fails {Failure} {
+    let next=git(repo,["for-each-ref","--format=%(objectname) %(symref)",receipt.clone()])?.trim()
+    if next.is_empty() {return ""}
+    if !oid(next) {fail proof()}
+    ancestor(repo,next,head)?
+    let parent=git(repo,["show","-s","--no-notes","--format=%P",next.clone(),"--"])?.trim()
+    if !oid(parent) {fail proof()}
+    ancestor(repo,req.source,parent)?
+    images(repo,parent,req.before)?
+    delta(repo,parent,next,req,edits)?
+    if git(repo,["show","-s","--no-notes","--format=%B",next.clone(),"--"])?.trim()!=message(req,edits).trim() {
+        fail proof()
+    }
+    next
+}
+
+priv fn step(mut child: std.sys.IoChild, input: str, verb: str) fails {Failure} {
+    child.write_all("$input\n") catch {_=>fail uncertain()}
+    let expected="$verb: ok\n"
+    let received=std.bytes.Bytes.new()
+    while received.len()<expected.len() {
+        let n=child.read_stdout_some(mut received) catch {_=>fail uncertain()}
+        if n==0 {fail uncertain()}
+    }
+    if (received.to_str() ?? "")!=expected {fail uncertain()}
+}
+
+// Git tracks the executable bit only. Keep the operator's existing access
+// permissions when the socket service has a more restrictive umask.
+priv fn restore_mode(path: str, mode: u32) needs {std.os.Libc} fails {Failure} {
+    // O_NOFOLLOW on Linux.
+    let fd=std.os.open(path,std.os.O_RDONLY | std.os.O_CLOEXEC | 131072,0u32) catch {_=>fail uncertain()}
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(),mode) catch {_=>fail uncertain()}
+}
+
+priv fn publish(mut child: std.sys.IoChild, repo: Repo, req: Request, edits: Vec<str>, next: str, receipt: str)
+    needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure} {
+    step(mut child,"start","start")?
+    step(mut child,"update refs/heads/${req.branch} $next ${req.head}\ncreate $receipt $next\nprepare","prepare")?
+    clean(repo,req.branch,req.head,req.identity,true)?
+    check_paths(repo,edits,req.before)?
+    let modes=Vec.new<u32>()
+    for path in edits {
+        let stat=std.sys.Fs.lstat("${repo.path}/$path") catch {_=>fail dirty()}
+        if stat.kind!=.File {fail dirty()}
+        modes.push((stat.mode & 0o666u16).to_u32())
+    }
+    // Two-tree merge refuses conflicting working files and holds the Git
+    // index lock during checkout. Never reset or discard an operator edit.
+    let _=git(repo,["read-tree","-u","-m",req.head.clone(),next.clone()]) catch {_=>fail uncertain()}
+    for i in 0..edits.len() {restore_mode("${repo.path}/${edits[i]}",modes[i])?}
+    step(mut child,"commit","commit")?
+}
+
+priv fn advance(repo: Repo, tree: str, req: Request, edits: Vec<str>, receipt: str) -> str
+    needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure} {
+    let next=git(repo,["commit-tree",tree.clone(),"-p",req.head.clone()],message(req,edits))?.trim()
+    if !oid(next) {fail proof()}
+    let child=process(repo,["update-ref","--stdin","-m","Relay accepted edit"])?
+    let result=try publish(mut child,repo,req,edits,next,receipt)
+    child.close_stdin()
+    let status=child.close_exit() catch {_=>fail uncertain()}
+    if result is .Err(err) {fail err}
+    if status!=(.Code{code:0}) || tip(repo,req.branch)?!=next {fail uncertain()}
+    next
+}
+
+priv fn cleanup(path: str) needs {std.os.Libc} {
+    std.os.remove_all(path) catch {_=>()}
+}
+
+fn integrate(path: str, branch: str, req: Request, edits: Vec<str>) -> str
+    needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.os.Libc} fails {Failure} {
+    let repo=checkout(path,branch)?
+    let head=tip(repo,branch)?
+    let receipt="refs/relay/integrations/${req.commit}"
+    let landed=prior(repo,head,req,edits,receipt)?
+    if !landed.is_empty() {
+        return std.json.encode(Integrated{branch:branch.clone(),head,landed})
+    }
+    let actor=identity(repo)?
+    if req.op=="apply" && (head!=req.head || actor!=req.identity) {fail stale()}
+    clean(repo,branch,head,actor,false)?
+    ancestor(repo,req.source,head)?
+    images(repo,head,req.before)?
+    check_paths(repo,edits,req.before)?
+    let tmp=std.os.temp_dir("/tmp","relay-integration") catch {_=>fail git_failure()}
+    defer cleanup(tmp)
+    std.sys.Fs.create_dir_mode("$tmp/objects",448u32) catch {_=>fail git_failure()}
+    let trial=Repo{path:path.clone(),index:"$tmp/preview",objects:"$tmp/objects"}
+    let checked=stage(trial,head,req,edits)?
+    if req.op=="preview" {
+        return std.json.encode(Ready{branch:branch.clone(),head,identity:actor})
+    }
+    let final_repo=Repo{path:path.clone(),index:"$tmp/confirmed"}
+    let tree=stage(final_repo,head,req,edits)?
+    if tree!=checked {fail proof()}
+    let next=advance(repo,tree,req,edits,receipt)?
+    std.json.encode(Integrated{branch:branch.clone(),head:next.clone(),landed:next})
+}

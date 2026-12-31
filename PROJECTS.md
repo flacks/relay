@@ -140,6 +140,21 @@ A worker can submit up to four replacements in one patch. Each must match exactl
 
 In **Start worker**, enable edits to unlock **Allow one repair** where available. This gives the worker one chance per run to correct missing or ambiguous text matches or address failed checks. It needs two calls left to edit and finish. Repairing a failed check after a targeted edit also needs a call to reread the changed lines. After a mismatch, the corrected patch must cover all the original files together. Invalid targets and permission errors still stop the run. Check **Activity** for the reason and **Changes** for the final diff.
 
+### Commit an accepted patch locally
+
+Open **Changes** on a completed edit and choose **Check integration**. Inspect the diff, branch tip, source revision, Git identity and checks. A newer tip is fine when the source is still in its history and every checked input matches. Select **Commit locally** only when you're ready for Relay to update that checkout. The commit message uses a filename or file count and a `Relay-Review` trailer with the approved ID. Task titles stay private. Keep editors and other Git clients idle during the update.
+
+From the CLI, use the full approved commit ID. Preview returns the confirmation token. Keep it private and use it only after inspecting the preview.
+
+```sh
+./relay preview-integration ID COMMIT
+./relay integrate ID COMMIT --confirm TOKEN
+```
+
+Confirmations expire after ten minutes or a host restart. Each works once. If the branch tip or identity changes, check again. The checkout must be clean, including untracked files. Resolve local work yourself. If a checked file differs, review a fresh snapshot. A follow-up requires its predecessor's changes in the checkout.
+
+If a reply is interrupted, reopen **Changes** and check again. A completed integration shows the actual local commit ID. If the checkout is dirty, inspect the files, index and branch history before taking any other action. Relay never resets your changes. Approval and local integration are separate, and neither pushes nor deploys. See `native/README.md` for checkout configuration.
+
 ## Register a project
 
 Build Relay as described in the README. Set `repo` to the repository root and `revision` to a reviewed full Git commit ID. Use a private directory outside the checkout for `bundles`.

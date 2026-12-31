@@ -1,0 +1,168 @@
+namespace web
+
+// Socket paths come only from the local service definition. The board cannot
+// choose a repository, branch, check program or file list in a request.
+fn integration_sockets(c: Settings) -> std.json.Value {
+    let sockets = parse(setting(c,"RELAY_INTEGRATION_SOCKETS")) catch { _ => return obj([]) }
+    let map = std.json.object()
+    for name in file_keys(c.registry) {
+        let path = field(sockets,name)
+        if !path.starts_with("/") || path.contains("\u{0}") { continue }
+        if name == "Relay code" || name == "Relay docs" || selected(registered_scope(c,name)) {
+            map.push(name,js(path))
+        }
+    }
+    map.finish()
+}
+
+// A preview is short lived, one use, and intentionally lost on restart.
+// No patch, file content or repository path is cached here.
+struct IntegrationTicket {
+    token: str = ""
+    expires: u64 = 0
+    id: i64 = 0
+    commit: str = ""
+    base: str = ""
+    source: str = ""
+    project: str = ""
+    branch: str = ""
+    head: str = ""
+    identity: str = ""
+}
+
+priv fn preview_matches(t: IntegrationTicket, task: std.json.Value, now: u64) -> bool {
+    t.expires > now && t.id == int_field(task,"id") && t.commit == field(task,"commit") &&
+        t.base == field(task,"base") && t.source == field(task,"sourceRev") && t.project == field(task,"project")
+}
+
+priv fn integration_checkout(socket: str, packet: std.json.Value) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let raw = dump(packet)
+    if raw.len() >= 530432 { fail invalid("The patch exceeds the local integration limit.") }
+    let .Some(reply) = bridge.checkout_request(socket,raw) else {
+        fail invalid("No checkout confirmation. Check integration again before retrying.")
+    }
+    let result = checked(reply)?
+    if field(result,"branch").is_empty() || !route_hex(field(result,"head"),40) { fail unavailable() }
+    if field(result,"status") == "integrated" && route_hex(field(result,"landed"),40) {
+        return pick(result,["status","branch","head","landed"])
+    }
+    if field(packet,"op") != "preview" || field(result,"status") != "ready" ||
+        field(result,"identity").is_empty() { fail unavailable() }
+    pick(result,["status","branch","head","identity"])
+}
+
+// A detached worktree of the private review repository has the exact inputs
+// enforced by the checkout helper. Only the existing scoped verifier runs.
+// Neither the operator checkout nor any scripts in it are executed.
+priv fn integration_checks(c: Settings, task: std.json.Value, files: std.json.Value, diff: str, tree: str) -> std.json.Value
+    needs {std.sys.Process,std.sys.Fs} fails { Problem } {
+    let fresh = member(verify(c,task,files)?,"result")
+    let failed = invalid("The approved patch no longer passes its project checks. Check the source and run a new review.")
+    if !toggle(fresh,"passed") || field(fresh,"tree") != tree || field(fresh,"diff") != diff ||
+        field(fresh,"base") != field(task,"base") { fail failed }
+    let .List { items } = member(fresh,"tests") else { fail failed }
+    if items.len() == 0 { fail failed }
+    let checks = Vec.new<str>()
+    for i in 0..items.len() {
+        let check = items.get(i)
+        if !toggle(check,"pass") || field(check,"name").is_empty() { fail failed }
+        checks.push(field(check,"name"))
+    }
+    path_array(checks)
+}
+
+priv fn integration_files(c: Settings, task: std.json.Value) -> std.json.Value
+    needs {std.sys.Process} fails { Problem } {
+    let project = field(task,"project")
+    let files = member(member(c.bundles,project),"files")
+    let inputs = match project {
+        "Relay docs" => member(c.manifest,"docs"),
+        "Relay code" => member(c.manifest,"inputs"),
+        _ => {
+            if !selected(field(task,"scope")) || !registration_matches(c,task,files) ||
+                registered_scope(c,project) != field(task,"scope") {
+                fail invalid("This edit is outside the current project registration.")
+            }
+            path_array(file_keys(files))
+        },
+    }
+    let writable_paths = writable(c,task,if project == "Relay code" { .Null } else { files })?
+    let request = overlay(pick(task,["base","commit"]),obj([
+        ("inputs",inputs),("writable",path_array(writable_paths))
+    ]))
+    git_review(c,task_repository(c,task)?,"integration",request)?
+}
+
+fn integrate(c: Settings, id: i64, intent: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let guard = exclusive(c,"integration","Another checkout check is running. Try again shortly.")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let started = std.sys.Clock.now()
+    let row = project_snapshot(c,"patch",id)?
+    let task = parse(field(row,"data"))?
+    let project = field(task,"project")
+    let commit = field(intent,"commit")
+    let socket = field(integration_sockets(c),project)
+    let source = field(task,"sourceRev")
+    if socket.is_empty() || !route_hex(source,40) {
+        fail invalid("Local integration is not configured for this project.")
+    }
+    let op = field(intent,"op")
+    let ticket = IntegrationTicket {}
+    if op == "apply" {
+        let stale = invalid("Preview expired or changed. Check integration again.")
+        let .Some(saved) = Dispatch.take_integration(field(intent,"token")) else { fail stale }
+        if !preview_matches(saved,task,started) || saved.commit != commit { fail stale }
+        ticket = saved.clone()
+    } else if op != "preview" { fail invalid("Unknown integration action.") }
+    // Reprove the accepted review ref, parent, tree and exact per-file diffs
+    // for both actions. Synthetic commit IDs are never fast-forward targets.
+    let diff = approved_patch(c,row,commit)?.as_str() ?? ""
+    if diff.is_empty() { fail unavailable() }
+    let report = parse(field(row,"report"))?
+    let inputs = integration_files(c,task)?
+    let packet = overlay(pick(inputs,["before","after"]),obj([
+        ("op",js(op)),("project",js(project)),("source",js(source)),("id",num(id)),
+        ("commit",js(commit)),("diff",js(diff)),
+        ("head",js(ticket.head)),("branch",js(ticket.branch)),("identity",js(ticket.identity))
+    ]))
+    let info = obj([("source",js(source)),("commit",js(commit)),("files",member(inputs,"changed"))])
+    let preview = std.json.Value.Null
+    if op == "preview" {
+        preview = integration_checkout(socket,packet)?
+        if field(preview,"status") == "integrated" { return overlay(info,preview) }
+    }
+    let checks = integration_checks(c,task,member(inputs,"files"),diff,field(report,"tree"))?
+    let now = std.sys.Clock.now()
+    if op == "apply" {
+        if ticket.expires <= now || now - started >= 50_000_000_000 {
+            fail invalid("Checks took too long. Check integration again before applying.")
+        }
+        return overlay(info,integration_checkout(socket,packet)?)
+    }
+    let entropy = std.sys.Random.bytes(32) catch { _ => fail unavailable() }
+    let token = std.enc.hex_str(entropy.view_of())
+    Dispatch.issue_integration(IntegrationTicket {
+        token:token.clone(), expires:now+600_000_000_000, id, commit:commit.clone(),
+        project, source, base:field(task,"base"), branch:field(preview,"branch"),
+        head:field(preview,"head"), identity:field(preview,"identity")
+    })
+    overlay(overlay(info,preview),obj([("checks",checks),("token",js(token))]))
+}
+
+test "a local confirmation expires, binds the parent and is consumed once" {
+    let q = std.sync.Shared.new_mutex(Pending { jobs: Vec.new<Job>() })
+    defer q.release_mutex()
+    provide { Dispatcher(q) } {
+        let ticket = IntegrationTicket { id:1, token:"sample", expires:5, base:"parent", commit:"approved" }
+        Dispatch.issue_integration(ticket)
+        let saved = Dispatch.take_integration("sample") ?? IntegrationTicket {}
+        assert Dispatch.take_integration("sample") is .None
+        let task = obj([("id",num(1)),("base",js("parent")),("commit",js("approved"))])
+        assert preview_matches(saved,task,4)
+        assert !preview_matches(saved,task,5)
+        assert !preview_matches(saved,overlay(task,obj([("base",js("other"))])),4)
+        assert !preview_matches(saved,overlay(task,obj([("id",num(2))])),4)
+    }
+}

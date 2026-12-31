@@ -75,6 +75,17 @@ fn cli_call(raw: str) -> Call fails { BadView } {
     if op == "related" && n == 1 { return Call { op: "related" } }
     match op {
         "library" => return library_command(args)?,
+        "preview-integration" => {
+            if n == 3 {
+                return integration_call(.Preview { id: cli_number(args[1])?, commit: args[2].clone() })?
+            }
+        }
+        "integrate" => {
+            if n != 5 || args[3] != "--confirm" {
+                fail BadView { reason: "Use integrate ID COMMIT --confirm TOKEN after preview-integration." }
+            }
+            return integration_call(.Apply { id: cli_number(args[1])?, commit: args[2].clone(), token: args[4].clone() })?
+        }
         "memories" | "guides" => {
             if n == 4 || (op == "guides" && n == 3) {
                 return Call { op: op.clone(), task_id: cli_number(args[1])?, rev: cli_number(args[2])?,

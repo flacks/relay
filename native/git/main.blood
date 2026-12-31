@@ -54,6 +54,7 @@ priv fn dispatch(repo: str, action: str) -> str
         "catalog" => project_catalog(raw),
         "choose" => select_project(raw),
         "export" => export_registered(repo,raw)?,
+        "integration" => integration_inputs(repo,raw)?,
         "extract" => project_export(repo,raw)?,
         "history" => history(repo,raw)?,
         "scope" => expand_scope(repo,raw)?,

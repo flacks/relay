@@ -16,7 +16,7 @@ for p in http runner; do
 done
 # The optional third argument builds the test-only pipe adapter.
 bash native/build.sh "$out/relay-peek" "$out/relay-worker" "${RELAY_TEST_WEB:-}" "$out/relay-git" "$out/relay-bridge"
-for p in host skills verify; do
+for p in host skills verify land; do
     bash "native/$p/build.sh" "$out/relay-$p"
 done
 install -m644 web/*.{html,css,js,svg} "$out/web/"

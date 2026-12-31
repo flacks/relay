@@ -86,6 +86,32 @@ async function exercise(browser, engine, width) {
     turn: 3,
     budget: 6,
   };
+  const integration = [];
+  const commit = "b".repeat(40);
+  const source = "c".repeat(40);
+  const head = "d".repeat(40);
+  const token = "a".repeat(64);
+  const file = "docs/long-" + "path".repeat(17) + ".md";
+  const integrated = {
+    status: "integrated",
+    branch: "dev",
+    head,
+    commit,
+    landed: "f".repeat(40),
+  };
+  const preview = {
+    status: "ready",
+    branch: "dev",
+    head,
+    source,
+    commit,
+    files: [file],
+    checks: ["Verify <links>", "Check whitespace"],
+    identity: "Contributor <author@example.org>",
+    token,
+  };
+  let projects = [];
+  let receipt = null;
   const events = [];
   function add(kind, text) {
     const seq = events.length + 1;
@@ -131,6 +157,21 @@ async function exercise(browser, engine, width) {
       await noteSaved;
       return route.fulfill({ json: {} });
     }
+    if (
+      origin === site &&
+      req.method() === "POST" &&
+      pathname === "/api/integration"
+    ) {
+      integration.push(req.postDataJSON());
+      if (integration.length === 3)
+        return route.fulfill({
+          status: 409,
+          json: { error: "Branch moved. Check again." },
+        });
+      return route.fulfill({
+        json: integration.length >= 5 ? integrated : preview,
+      });
+    }
     if (req.method() === "GET" && origin === site) {
       if (pathname === "/api/task/1" && (!search || search === "?before=4")) {
         if (search && firstPage) {
@@ -143,7 +184,7 @@ async function exercise(browser, engine, width) {
             events: search ? events.slice(0, 3) : events.slice(-60),
             more: !search,
             files: { "pages.blood": "// fixture\n" },
-            review: task.stage === "Review" ? review() : null,
+            review: task.stage === "Review" ? review() : receipt,
             guides: [],
             previews: [],
             context: "",
@@ -151,7 +192,9 @@ async function exercise(browser, engine, width) {
         });
       }
       if (pathname === "/api/settings")
-        return route.fulfill({ json: settings });
+        return route.fulfill({
+          json: { ...settings, integrationProjects: projects },
+        });
       if (pathname === "/api/board") return route.fulfill({ json: [task] });
       if (pathname === "/peek/board.wasm") {
         loads++;
@@ -191,7 +234,7 @@ async function exercise(browser, engine, width) {
     const overflow = await page.evaluate(() =>
       [
         ...document.querySelectorAll(
-          "html,body,#detail,article,.timeline,.event,.walkthrough,.case-body,.review-actions,.compare",
+          "html,body,#detail,article,.timeline,.event,.walkthrough,.case-body,.review-actions,.compare,#integration,#integration-info,#integration-info dl",
         ),
       ]
         .filter((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1)
@@ -333,6 +376,88 @@ async function exercise(browser, engine, width) {
   assert.equal(await note.inputValue(), width === 320 ? "Next draft" : "");
   assert.ok(disabled);
   assert.ok(await el("#note button").isEnabled());
+  task.stage = "Done";
+  task.project = "Sample";
+  task.parent = 10;
+  task.edit = true;
+  task.commit = commit;
+  task.sourceRev = source;
+  task.rev++;
+  const diff = "diff\nindex\n--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n";
+  receipt = {
+    commit,
+    passed: true,
+    diff,
+    patches: [{ path: file, diff }],
+    before: [],
+    tests: [{ name: "Docs", pass: true }],
+  };
+  await page.clock.fastForward(4100);
+  await button("Follow up").waitFor();
+  await button("Changes").click();
+  const check = button("Check integration");
+  const dialog = page.locator("#integration");
+  const apply = button("Commit locally");
+  await el(".review-actions [download]").waitFor();
+  assert.equal(
+    await check.count(),
+    0,
+    "A download alone grants no checkout access",
+  );
+  projects = ["Sample"];
+  await page.clock.fastForward(4100);
+  await check.click();
+  await apply.waitFor();
+  await layout();
+  const content = await dialog.textContent();
+  for (const label of [
+    "dev",
+    head.slice(0, 7),
+    source.slice(0, 7),
+    file,
+    preview.identity,
+    ...preview.checks,
+    "branch has moved",
+    "follow-up",
+    "Nothing will be pushed or deployed",
+  ]) {
+    assert.ok(content.includes(label), label);
+  }
+  assert.ok(!(await dialog.innerHTML()).includes(token));
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "detached" });
+  const lookup = { op: "preview", id: task.id, commit };
+  const confirm = { ...lookup, op: "apply", token };
+  assert.deepEqual(integration, [lookup]);
+  await check.click();
+  await apply.click();
+  await dialog.filter({ hasText: "Branch moved." }).waitFor();
+  assert.equal(
+    await apply.count(),
+    0,
+    "Recheck before submitting a stale change",
+  );
+  await button("Check again").click();
+  await apply.waitFor();
+  assert.deepEqual(integration, [lookup, lookup, confirm, lookup]);
+  await apply.click();
+  await dialog.filter({ hasText: integrated.landed }).waitFor();
+  await layout();
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await page.reload();
+  await check.click();
+  await dialog.filter({ hasText: integrated.landed }).waitFor();
+  assert.equal(await apply.count(), 0);
+  assert.deepEqual(integration, [
+    lookup,
+    lookup,
+    confirm,
+    lookup,
+    confirm,
+    lookup,
+  ]);
+
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -345,7 +470,7 @@ async function exercise(browser, engine, width) {
   try {
     for (const width of [1280, 320]) await exercise(browser, "blood", width);
     console.log(
-      "Activity, review cases and drafts pass on desktop and mobile.",
+      "Activity, review cases, drafts and integration pass on desktop and mobile.",
     );
   } finally {
     await browser.close();

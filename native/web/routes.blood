@@ -31,6 +31,15 @@ priv fn project_name(query: str, reason: str) -> str fails { BadView } {
     value.clone()
 }
 
+fn route_hex(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for i in 0..length {
+        let b = value.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
 priv fn by_id(path: str, query: str) -> Call fails { BadView } {
     let parts = path.split("/")
     if parts.len() < 4 || parts[1] != "api" { fail BadView {} }
@@ -44,12 +53,8 @@ priv fn by_id(path: str, query: str) -> Call fails { BadView } {
             return Call { op: "milestone", task_id, project: project_name(query, "Choose one project.")? }
         }
     }
-    if parts.len() != 5 || parts[2] != "patch" || parts[3].len() > 18 || parts[4].len() != 40 {
+    if parts.len() != 5 || parts[2] != "patch" || parts[3].len() > 18 || !route_hex(parts[4],40) {
         fail BadView {}
-    }
-    for i in 0..40 {
-        let b = parts[4].byte(i)
-        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { fail BadView {} }
     }
     Call { op: "patch", task_id, oid: parts[4].clone() }
 }

@@ -1,0 +1,107 @@
+namespace land
+
+struct Failure { message: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Request {
+    op: str
+    project: str
+    source: str
+    id: i64
+    commit: str
+    diff: str
+    before: std.Map<str,str>
+    after: std.Map<str,str>
+    head: str
+    identity: str
+    branch: str = ""
+}
+
+fn invalid() -> Failure { Failure { message: "Choose a tested, accepted Relay edit." } }
+
+fn oid(s: str) -> bool {
+    if s.len()!=40 || s=="0000000000000000000000000000000000000000" {return false}
+    for c in s.chars() {
+        if !(c>=48 && c<=57) && !(c>=97 && c<=102) {return false}
+    }
+    true
+}
+
+// The editable list is independent of the caller's filenames. A code edit
+// must also prove the unchanged compiler inputs against the real checkout.
+fn changes(req: Request, args: Vec<str>) -> Vec<str> fails {Failure} {
+    if req.id<=0 || !oid(req.source) || !oid(req.commit) || req.diff.is_empty() ||
+        req.diff.contains("\u{0}") {fail invalid()}
+    if req.op=="apply" {
+        if !oid(req.head) || req.identity.is_empty() || args[1]!=req.branch {fail invalid()}
+    } else if req.op!="preview" || !req.head.is_empty() || !req.identity.is_empty() || !req.branch.is_empty() {fail invalid()}
+    let config=manifest()
+    let docs=req.project=="Relay docs"
+    let external=args.len()>2
+    let paths=Vec.new<str>()
+    if external {
+        if args.len()<4 || args.len()>11 || req.project!=args[2] || docs || req.project=="Relay code" {fail invalid()}
+        for i in 3..args.len() {
+            let path=args[i]
+            if path.len()>240 || paths.contains(path) {fail invalid()}
+            for part in path.split("/") {
+                if part.is_empty() || part.starts_with(".") || part.starts_with("-") {fail invalid()}
+                for c in part.chars() {
+                    if !(c>=48 && c<=57) && !(c>=65 && c<=90) && !(c>=97 && c<=122) &&
+                        c!=45 && c!=46 && c!=95 {fail invalid()}
+                }
+            }
+            paths.push(path.clone())
+        }
+    } else {
+        if !docs && req.project!="Relay code" {fail invalid()}
+        paths=if docs {config.docs.clone()} else {config.inputs.clone()}
+    }
+    if req.before.len()!=paths.len() || req.after.len()!=paths.len() {fail invalid()}
+    let edits=Vec.new<str>()
+    for path in paths {
+        let .Some(old)=req.before.get_view(path) else {fail invalid()}
+        let .Some(next)=req.after.get_view(path) else {fail invalid()}
+        if !oid(old) || !oid(next) {fail invalid()}
+        if old==next {continue}
+        if !external && !docs && !config.expandable.contains(path) {fail invalid()}
+        edits.push(path.clone())
+    }
+    if edits.is_empty() {fail invalid()}
+    edits.sort()
+    edits
+}
+
+priv fn frame() -> Request needs {std.sys.Stdio} fails {Failure} {
+    let bytes=std.bytes.Bytes.new()
+    while bytes.len()<530432 {
+        let n=std.sys.Stdio.read_in_max(mut bytes,530432-bytes.len()) catch {_=>fail invalid()}
+        if n==0 {fail invalid()}
+        if bytes.view_of()[bytes.len()-1]!=10 {continue}
+        let raw=bytes.to_str_range(0,bytes.len()-1) catch {_=>fail invalid()}
+        if raw.contains("\n") {fail invalid()}
+        if raw.contains("\\u") {
+            let _=std.json.Doc.parse_with(raw,std.json.ParseOptions{surrogates:.Reject}) catch {_=>fail invalid()}
+        }
+        return std.json.decode<Request>(raw) catch {_=>fail invalid()}
+    }
+    fail invalid()
+}
+
+priv fn run(args: Vec<str>) -> str
+    needs {std.sys.Process,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.os.Libc} fails {Failure} {
+    if args.len()<2 || !args[0].starts_with("/") || args[0].contains(":") ||
+        args[1].is_empty() || args[1].starts_with("-") {fail invalid()}
+    let req=frame()?
+    let edits=changes(req,args)?
+    integrate(args[0],args[1],req,edits)?
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.SystemProcess,std.sys.SystemEnv,std.sys.SystemStdio,std.sys.SystemFs,std.os.Libc} {
+        let reply=run(std.os.args()) catch {Failure{message}=>"{\"error\":${std.json.encode(message)}}"}
+        std.sys.Stdio.write_out("$reply\n") catch {_=>return 1}
+        0
+    }
+}

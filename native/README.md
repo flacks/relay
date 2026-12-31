@@ -487,6 +487,35 @@ The two tools take no arguments. `relay_open_tasks` returns up to 20 open tasks 
 
 The server reads from the existing board on loopback port 8492 and needs `curl` on its path. It starts no listener, worker or Codex session. A separate MCP process is required for each project. The project selection limits these tools only. Other commands available to the same local user retain their usual access.
 
+### Terminal task sync
+
+Enable this only for a trusted checkout. Set `RELAY_TERMINAL_PROJECT` on the board host to the exact project label. In the checkout config above, add `"--tasks"` after the project argument and include the following six tools in `enabled_tools`. Restart the MCP client. The original two tools remain read-only.
+
+| Tool | When to use it |
+| --- | --- |
+| `relay_task` | Read the current revision, brief, latest Guide direction, progress, source revision and claim status. |
+| `relay_claim` | Claim a fresh Ready card with its ID and revision. |
+| `relay_checkpoint` | Post progress to Activity while retaining the claim. |
+| `relay_request_help` | Explain a blocker and hand the card to a human in Blocked. |
+| `relay_submit_review` | Put a report in Review for a human decision. |
+| `relay_release` | Return the card to Ready without submitting a report. |
+
+Ask the CLI to pick a task, claim it and checkpoint important decisions. Read `relay_task` before changing direction or submitting work. **Guide** changes the revision. When an update conflicts or its result is unclear, read the current card and reconcile the direction before deciding what to do. The CLI reads guidance when it calls the tool. It receives no keystrokes or automatic prompt injections from the board.
+
+All writes use the latest card revision. Checkpoints, help requests and reports take up to 2,000 UTF-8 bytes of text. These entries stay on the board. Omit private logs and credentials. Where delivery is configured, help and review each enqueue one Matrix alert with the project and reason.
+
+A claim belongs to one MCP process. It survives a board restart. If the process exits, use **Release claim** in the task before reclaiming it. This leaves the terminal running. After a help request or change request, return the card to Ready with a direction and claim it again. Use a fresh card for work that already has managed run history.
+
+The CLI operates in its own checkout with its usual permissions. Compare the local commit with `sourceRev` before editing. Use separate worktrees when other sessions may be editing the same files. A card claim coordinates board workers only. A report is unverified local work. Accepting it closes the card without approving files, creating a commit, merging or deploying.
+
+### Shared terminal
+
+The optional terminal launcher is installed separately. On a host configured with `relay-share`, run it from a terminal in the project directory. To continue a saved conversation, exit its existing CLI first and run `relay-share resume`. Select the conversation there. In **Codex sessions**, refresh and choose **Open shared terminal**. Close the browser tab to disconnect. Exit the CLI in the shared terminal to stop sharing.
+
+Both views control the same terminal and display unsent input. Coordinate typing. Anyone with access to this private view can act with the CLI user's permissions, including approving prompts. Keep secrets and unrelated projects out of the shared terminal. Relay does not capture the terminal stream in task history.
+
+For integrators, set `RELAY_TERMINAL_MARKER` to a private launcher-owned file. While sharing, publish a fresh 32-character lowercase hexadecimal path component there without a newline. Remove it at shutdown. The picker reads this file on refresh and opens `http://127.0.0.1:8493/<component>/` in a separate tab. The board accepts no arbitrary terminal URLs. Restrict the listener and its client-side forward to the intended OS user. Use an authenticated private tunnel on remote clients. The path alone does not authenticate a user.
+
 ## Strata, SubQ, local embeddings and memory
 
 ```sh

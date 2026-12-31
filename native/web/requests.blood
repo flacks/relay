@@ -33,6 +33,7 @@ fn json_type(value: str) -> bool {
 fn post_routes() -> Vec<(str,str)> {
     [
         ("/api/action","action"), ("/api/cli","cli"), ("/api/codex","codex"),
+        ("/api/terminal","terminal"),
         ("/api/integration","integration"), ("/api/refresh","refresh"), ("/api/rebase","rebase"),
         ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
         ("/api/reviews","reviews"), ("/api/guides","guides"),
@@ -138,8 +139,32 @@ fn codex_id(id: str) -> bool {
         route_hex(parts[3],4) && route_hex(parts[4],12)
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TerminalRequest {
+    op: str, project: str, id: i64, owner: str
+    rev: i64 = -1
+    text: str = ""
+}
+
+priv fn terminal_call(body: str) -> Call fails { BadView } {
+    let bad = BadView { reason:"Check the terminal task and revision." }
+    let req = std.json.decode<TerminalRequest>(body) catch { _ => fail bad }
+    let with_text = match req.op {
+        "help" | "checkpoint" | "review" => true,
+        "status" | "claim" | "release" => false,
+        _ => fail bad,
+    }
+    if req.id <= 0 || req.project.is_empty() || !route_hex(req.owner,64) ||
+        ((req.op == "status") != (req.rev == -1)) || req.rev < -1 ||
+        with_text != !req.text.is_empty() || (with_text && req.text.trim().is_empty()) ||
+        req.text.len() > 2000 || req.text.contains("\u{0}") { fail bad }
+    Call { op:"terminal", body:std.json.encode(req), project:req.project.clone() }
+}
+
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
     match op {
+        "terminal" => terminal_call(body)?,
         "codex" => {
             let req = std.json.decode<CodexIntent>(body) catch { _ => fail BadView {} }
             let valid = match req {
@@ -221,7 +246,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let (route, op) = routes[index]
         if route != path { return reject(400) }
         let exact = target == path
-        if (op == "matrix" || op == "codex" || checkout_operation(op)) && (origin is .None || !exact) { return reject(403) }
+        if (op == "matrix" || op == "codex" || op == "terminal" || checkout_operation(op)) && (origin is .None || !exact) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {

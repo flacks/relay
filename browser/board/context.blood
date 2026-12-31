@@ -207,6 +207,10 @@ fn context_panel(s: Model) -> str {
     body.push(prior_reviews(s))
     body.push(project_memory(s))
     body.push(skill_panel(s))
+    if !t.terminal.is_empty() {
+        body.push("<h3>Saved task context</h3><p>Codex CLI runs in a separate terminal. This view shows the context Relay keeps with the task.</p><pre>${esc(s.item.context)}</pre>")
+        return body
+    }
     let source = !s.item.investigation.is_null()
     if !source && t.sourceRev.is_empty() {
         let note = if t.recall { "Using simulated matches" } else { "Off" }

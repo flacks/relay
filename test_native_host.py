@@ -22,6 +22,266 @@ ROOT = Path(__file__).resolve().parent
 
 
 class NativeHost(unittest.TestCase):
+    def terminal_task(self):
+        self.env["RELAY_TERMINAL_PROJECT"] = "Cadence"
+        self.start()
+        task = self.api(
+            "action", {"op": "add", "project": "Cadence", "text": "Test terminal"}
+        )
+        return {"project": "Cadence", "id": task["id"], "owner": "b" * 64}, task["rev"]
+
+    def test_terminal_locator_only_comes_from_local_launcher(self):
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        path = str(self.base / "history.sock")
+        marker = self.base / "active"
+        self.env.update(RELAY_TERMINAL_MARKER=str(marker), RELAY_PERSONAL_SOCKET=path)
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(5)
+        self.start()
+
+        def history():
+            with listener.accept()[0] as conn, conn.makefile("rb") as f:
+                self.assertEqual(json.loads(f.readline()), {"op": "list"})
+                conn.sendall(b'{"threads":[],"shared":"spoof"}\n')
+
+        def check(expected):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as p:
+                future = p.submit(history)
+                data = self.api("codex", {"op": "list"})
+                future.result()
+            self.assertTrue(data["sharing"])
+            self.assertEqual(data["shared"], expected)
+
+        check("")
+        for invalid in ("https://example.org", "b" * 33, "a" * 31 + "?"):
+            marker.write_text(invalid)
+            check("")
+        marker.write_text("a" * 32)
+        check("a" * 32)
+        marker.rename(self.base / "saved")
+        marker.symlink_to(self.base / "saved")
+        check("")
+
+    def test_terminal_help_only_delivers_project_and_reason_once(self):
+        key, rev = self.terminal_task()
+        self.stop()
+        key["project"] = "Relay code"
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute(
+                "UPDATE tasks SET data=json_set(data,'$.project',?) WHERE id=?",
+                (key["project"], key["id"]),
+            )
+            db.commit()
+        path = str(self.base / "matrix.sock")
+        self.env.update(RELAY_MATRIX_SOCKET=path, RELAY_TERMINAL_PROJECT=key["project"])
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(6)
+        self.start()
+        claim = self.api("terminal", dict(key, op="claim", rev=rev))
+        req = dict(key, op="help", rev=claim["rev"], text="Private question")
+        self.api("terminal", req)
+        with listener.accept()[0] as conn, conn.makefile("rb") as f:
+            data = json.loads(f.readline())
+            conn.sendall(b'{"OK":true}\n')
+        self.assertRegex(data.pop("ID"), r"^relay-[0-9]+$")
+        self.assertEqual(
+            data, {"Project": "Relay code", "Reason": "Intervention required"}
+        )
+        self.api("terminal", req, 409)
+        self.assertFalse(select.select([listener], [], [], 0.15)[0])
+
+    def test_terminal_claim_concurrency_recovery_and_human_release(self):
+        key, rev = self.terminal_task()
+        self.assertEqual(self.api("terminal", dict(key, op="status"))["rev"], rev)
+        claims = [dict(key, op="claim", rev=rev, owner=k * 64) for k in "ab"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(
+                pool.map(lambda req: self.http("/api/terminal", req)[0], claims)
+            )
+        self.assertEqual(sorted(results), [200, 409])
+        owner = dict(key, owner=claims[results.index(200)]["owner"])
+        other = dict(key, owner=claims[results.index(409)]["owner"])
+        self.stop()
+        self.start()
+        task = self.api("terminal", dict(owner, op="status"))
+        self.assertTrue(task["mine"] and task["claimed"])
+        self.assertEqual(task["stage"], "Working")
+        self.assertNotIn(owner["owner"], json.dumps(self.api("board")))
+        rival = self.api("terminal", dict(other, op="status"))
+        self.assertFalse(rival["mine"])
+        self.api("terminal", dict(other, op="release", rev=task["rev"]), 409)
+        self.api("action", {"op": "start", "id": key["id"], "rev": task["rev"]}, 409)
+        release = self.api(
+            "action", {"op": "stop", "id": key["id"], "rev": task["rev"]}
+        )
+        self.assertEqual(release["stage"], "Ready")
+        self.assertFalse(release.get("terminal"))
+        task = self.api("terminal", dict(other, op="claim", rev=release["rev"]))
+        self.api("terminal", dict(owner, op="help", rev=task["rev"], text="Old"), 409)
+        self.assertEqual(
+            self.api("terminal", dict(other, op="release", rev=task["rev"]))["stage"],
+            "Ready",
+        )
+
+    def test_terminal_review_round_trip_and_conflicts(self):
+        key, rev = self.terminal_task()
+        task = self.api("terminal", dict(key, op="claim", rev=rev))
+        note = dict(key, op="checkpoint", rev=task["rev"], text="Read the failing test")
+        new = self.api("terminal", note)
+        self.api("terminal", note, 409)
+        self.assertEqual(new["progress"], note["text"])
+        guide = self.api(
+            "action",
+            {
+                "op": "guide",
+                "id": key["id"],
+                "rev": new["rev"],
+                "text": "Test a second input",
+            },
+        )
+        report = dict(key, op="review", rev=new["rev"], text="Two inputs checked")
+        self.api("terminal", report, 409)
+        current = self.api("terminal", dict(key, op="status"))
+        self.assertEqual(current["direction"], "Test a second input")
+        report["rev"] = guide["rev"]
+        reviewed = self.api("terminal", report)
+        self.assertEqual(reviewed["stage"], "Review")
+        self.assertFalse(reviewed["claimed"] or reviewed["mine"])
+        self.api("terminal", report, 409)
+        self.api("terminal", dict(key, op="accept", rev=reviewed["rev"]), 409)
+        detail = self.api("task/" + str(key["id"]))
+        self.assertIsNone(detail["review"])
+        self.assertEqual(detail["task"]["progress"], report["text"])
+        self.assertEqual(
+            [event["kind"] for event in detail["events"]].count("terminal_checkpoint"),
+            1,
+        )
+        done = self.api(
+            "action", {"op": "accept", "id": key["id"], "rev": reviewed["rev"]}
+        )
+        self.assertEqual(done["stage"], "Done")
+        self.assertFalse(done["commit"])
+
+    def test_terminal_request_help_and_limits(self):
+        key, rev = self.terminal_task()
+        request = dict(key, op="claim", rev=rev)
+        self.assertEqual(self.http("/api/terminal?bad", request)[0], 403)
+        self.assertEqual(self.http("/api/terminal", request, Origin="null")[0], 403)
+        for bad in [
+            dict(request, project="Relay code"),
+            dict(request, owner="X" * 64),
+            dict(request, notify=True),
+            dict(request, op="start"),
+            dict(request, text="extra"),
+        ]:
+            self.api("terminal", bad, 409)
+        claim = self.api("terminal", request)
+        help_req = dict(
+            key, op="help", rev=claim["rev"], text="Need help with a private test"
+        )
+        for bad in [" ", "a\0b", "Ω" * 1001]:
+            self.api("terminal", dict(help_req, text=bad), 409)
+        help_task = self.api("terminal", help_req)
+        self.assertEqual(help_task["stage"], "Blocked")
+        self.api("terminal", help_req, 409)
+        with closing(sqlite3.connect(self.db)) as db:
+            rows = db.execute(
+                "SELECT data FROM previews WHERE channel='Matrix' AND task=?",
+                (key["id"],),
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(set(json.loads(rows[0][0])), {"ID", "Project", "Reason"})
+            self.assertNotIn("private", rows[0][0])
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM matrix_outbox").fetchone()[0], 0
+            )
+        ready = self.api(
+            "action",
+            {
+                "op": "revise",
+                "id": key["id"],
+                "rev": help_task["rev"],
+                "text": "Use test mode",
+            },
+        )
+        self.assertFalse(ready.get("terminal") or ready["progress"])
+        self.assertEqual(
+            self.api("terminal", dict(key, op="status"))["direction"], "Use test mode"
+        )
+        self.stop()
+        del self.env["RELAY_TERMINAL_PROJECT"]
+        self.start()
+        self.api("terminal", dict(key, op="status"), 409)
+
+    @unittest.skipUnless(
+        os.getenv("RELAY_TEST_SOURCE") and os.getenv("RELAY_BUILD_TOOLS"),
+        "Needs committed source and build manifest",
+    )
+    def test_terminal_direction_begins_at_the_pinned_fork(self):
+        (self.base / "relay-source").write_bytes(
+            gzip.compress(Path(os.environ["RELAY_TEST_SOURCE"]).read_bytes())
+        )
+        project = "Relay code"
+        self.env.update(
+            CREDENTIALS_DIRECTORY=str(self.base),
+            RELAY_TERMINAL_PROJECT=project,
+            RELAY_BUILD_TOOLS=os.environ.get("RELAY_BUILD_TOOLS", ""),
+        )
+        self.start()
+        card = self.api(
+            "action",
+            {
+                "op": "add",
+                "text": "First question",
+                "project": project,
+                "sourceRev": self.api("settings")["code"],
+                "scope": "markdown",
+            },
+        )
+        key = {"project": project, "owner": "a" * 64, "id": card["id"]}
+        claim = self.api("terminal", dict(key, op="claim", rev=card["rev"]))
+        guide = self.api(
+            "action",
+            {
+                "op": "guide",
+                "text": "Only for the parent",
+                "id": card["id"],
+                "rev": claim["rev"],
+            },
+        )
+        review = self.api(
+            "terminal",
+            dict(key, op="review", text="Finished the parent", rev=guide["rev"]),
+        )
+        child = self.api(
+            "action",
+            {
+                "op": "fork",
+                "text": "Different question",
+                "id": card["id"],
+                "rev": review["rev"],
+            },
+        )
+        key["id"] = child["id"]
+        self.assertEqual(self.api("terminal", dict(key, op="status"))["direction"], "")
+        claim = self.api("terminal", dict(key, op="claim", rev=child["rev"]))
+        self.assertEqual(claim["direction"], "")
+        self.api(
+            "action",
+            {
+                "op": "guide",
+                "text": "Child only",
+                "id": child["id"],
+                "rev": claim["rev"],
+            },
+        )
+        self.assertEqual(
+            self.api("terminal", dict(key, op="status"))["direction"], "Child only"
+        )
+
     def test_codex_disabled_without_socket(self):
         self.start()
         self.assertFalse(self.api("settings")["codex"])

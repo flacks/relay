@@ -15,6 +15,10 @@ struct Task {
     budget: u64 = 6
     paused: bool = false
     progress: str = ""
+    // A terminal claim belongs to one connected CLI adapter. Resolved
+    // reports retain their provenance without keeping the claim.
+    @std.Json(omit_empty: true)
+    terminal: str = ""
     recall: bool = false
     edit: bool = false
     repair: bool = false

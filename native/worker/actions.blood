@@ -69,6 +69,13 @@ fn board_action(path: str, raw: str) -> str
     if a.rev < 0 || job.rev != a.rev.to_u64() {
         return action_error("Task changed. Refresh and try again.")
     }
+    if a.op == "stop" && job.stage == "Working" && !job.terminal.is_empty() {
+        // Reclaim the card even after its stdio client has gone away.
+        // The board cannot stop the user's Codex process.
+        let released = release_terminal(mut db,job)?
+        let _ = db.exec("COMMIT")?
+        return std.json.encode(BoardResult { task: released })
+    }
 
     if a.op == "accept" && !source_matches(mut db,id,data,!job.commit.is_empty(),a.proof)? {
         return action_error("Task changed. Refresh and try again.")
@@ -76,6 +83,10 @@ fn board_action(path: str, raw: str) -> str
     let d = act(Input { op: a.op.clone(), oid: a.oid.clone(), task: job.clone(), rev: job.rev, text: a.text.clone(),
         worker: a.worker.clone(), model: a.model.clone(), effort: a.effort.clone(), speed: a.speed.clone() })
     if !d.error.is_empty() { return action_error(d.error) }
+    if a.op == "revise" && !job.terminal.is_empty() {
+        d.task.terminal = ""
+        d.task.progress = ""
+    }
     if d.kind != kind || d.task.id != job.id || d.task.rev != job.rev + 1 ||
         !d.alert.is_empty() || !d.launch.is_empty() || !d.effect.is_empty() ||
         !d.following.is_empty() || d.uncertainTurn != (a.op == "stop") {

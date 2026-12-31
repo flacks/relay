@@ -176,6 +176,7 @@ NATIVE_FILES = [
     "native/worker/storage.blood",
     "test_worker_store.py",
     "native/worker/actions.blood",
+    "native/worker/terminal.blood",
     "native/worker/activity.blood",
     "native/worker/approval.blood",
     "native/worker/cards.blood",

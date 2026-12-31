@@ -86,11 +86,13 @@ priv fn suggestion(s: Model,e: Event) -> std.json.Value {
 }
 
 priv fn timeline(s: Model) -> Activity {
+    // Earlier worker checks stay in history. A terminal report has no Relay test result.
     let req = ActivityRequest { op: "activity", stage: s.item.task.stage.clone(),
         pending: !s.item.task.pendingScope.is_empty(), more: s.item.more, kinds: [], suggested: [] }
     for e in s.item.events {
         if !suggestion(s,e).is_null() { req.suggested.push(req.kinds.len()) }
-        req.kinds.push(e.kind.clone())
+        if e.kind == "report" && !s.item.task.terminal.is_empty() { req.kinds.push("prior_report") }
+        else { req.kinds.push(e.kind.clone()) }
     }
     activity_projection(std.bytes.of_str(std.json.encode(req))) ?? Activity { testing: false, searchable: false }
 }
@@ -107,11 +109,37 @@ priv fn event_label(kind: str, source: bool) -> str {
         "findings" => "Read-only findings", "testing" => "Git worktree", "repair" => "Repair attempt",
         "blocked" => "Needs you", "paused" => "Worker paused", "scope-request" => "Requested edit access",
         "scope-approved" => "Edit scope expanded", "scope-denied" => "Edit scope unchanged",
+        "terminal_claim" => "Codex CLI claimed task", "terminal_release" => "Claim released",
+        "terminal_checkpoint" => "Codex CLI checkpoint", "terminal_help" => "Codex CLI needs help",
+        "terminal_review" => "Codex CLI report",
         "stop" => "Worker stopped", "suggestion" => "Skill suggested", "created" => "Task created",
         "report" => "Worker report", "guide" => "Direction", "recall" => "Searched history",
         "reference" => "Prior review", "memory" => "Memory", "checkpoint" => "Checkpoint",
         "fork" => "Forked task", _ => esc(kind)
     }
+}
+
+// Lift the latest checkpoint or report above the timeline exactly once.
+// It may predate the visible page, in which case progress is still available.
+priv fn terminal_status(item: Item,mut body: str) -> i64 {
+    let t = item.task
+    let working = t.stage == "Working"
+    let kind = if working { "terminal_checkpoint" } else if t.terminal == "help" { "terminal_help" } else { "terminal_review" }
+    let heading = if working && t.progress.is_empty() { "Claimed in a terminal" } else { event_label(kind,false) }
+    let current = -1i64
+    let stamp = ""
+    if !t.progress.is_empty() {
+        for i in 0..item.events.len() {
+            let e = item.events[i]
+            if e.kind == kind && e.text == t.progress { current = i.to_i64(); stamp = age(e.at) }
+        }
+    }
+    body.push("<section class=\"terminal-status review-card\"><div class=\"line\"><strong>$heading</strong>$stamp</div>")
+    if !t.progress.is_empty() { body.push("<div class=\"prose\">${code(t.progress)}</div>") }
+    let hint = if working { "<strong>Guide</strong> saves your latest direction. Codex CLI can read it with <code>relay_task</code>." }
+        else { "Unverified local work. Relay hasn’t checked the files or run tests." }
+    body.push("<div class=\"run-hint\">$hint</div></section>")
+    current
 }
 
 priv fn activity(s: Model, v: Activity) -> str {
@@ -120,8 +148,10 @@ priv fn activity(s: Model, v: Activity) -> str {
     let source = !s.item.investigation.is_null()
     let body = ""
     if !t.pendingScope.is_empty() { body.push(scope_review(s.item)) }
-    if t.paused && !t.progress.is_empty() { body.push(saved_progress(t)) }
-    if v.report >= 0 && v.checks >= 0 {
+    if t.terminal.is_empty() && t.paused && !t.progress.is_empty() { body.push(saved_progress(t)) }
+    let current = -1i64
+    if !t.terminal.is_empty() { current = terminal_status(s.item,mut body) }
+    else if v.report >= 0 && v.checks >= 0 {
         let report = events[v.report.to_u64()]
         body.push("<div class=\"outcome\"><div class=\"line\"><h3>${ico("bolt")} Worker report</h3>${age(report.at)}</div><div class=\"prose\">${code(report.text)}</div>")
         if !s.item.review.is_null() { body.push(result_card(s.item.review)) }
@@ -147,8 +177,10 @@ priv fn activity(s: Model, v: Activity) -> str {
     if v.searchable { body.push(btn("find","${ico("search")}Search history","find")) }
     body.push("</div><div class=\"timeline\">")
     for row in v.feed {
+        if row.row.to_i64() == current { continue }
         let e = events[row.row]
-        let label = event_label(e.kind,source)
+        let label = if !t.terminal.is_empty() && e.kind == "checks" { "Earlier worker checks" }
+            else { event_label(e.kind,source) }
         body.push("<section data-event=\"${e.seq}\" data-anchor=\"${e.seq}\" class=\"event")
         if row.output >= 0 || e.kind == "evidence" {
             let ref = if row.output >= 0 { row.output.to_u64() } else { row.row }
@@ -191,7 +223,9 @@ priv fn loose_files(item: Item) -> str {
 
 priv fn panel(s: Model,v: Activity) -> str {
     match s.tab {
-        "Files" => if !s.item.task.base.is_empty() || !s.item.investigation.is_null() {
+        "Files" => if !s.item.task.terminal.is_empty() {
+            "<p>Saved task files. Local edits in the terminal stay on that machine.</p>${files_panel(s)}"
+        } else if !s.item.task.base.is_empty() || !s.item.investigation.is_null() {
             "${code_scope(s,s.item.task.sourceRev)}${files_panel(s)}"
         } else { loose_files(s.item) },
         "Changes" => changes(s),
@@ -216,7 +250,7 @@ priv fn footer(s: Model, status: str) -> str {
                 body.push(btn("resume","${ico("bolt")}Resume worker","primary"))
             }
         },
-        "Working" => body.push(btn("stop","Stop worker")),
+        "Working" => body.push(btn("stop",if t.terminal.is_empty() { "Stop worker" } else { "Release claim" })),
         "Done" => body.push(btn("fork","Follow up","primary")),
         _ => {}
     }
@@ -233,8 +267,11 @@ priv fn task_html(s: Model) -> str {
     if t.stage != "Working" && t.pendingScope.is_empty() { body.push(btn("fork","${ico("fork")}Fork")) }
     let label = if !t.pendingScope.is_empty() { "Scope review" } else { esc(status) }
     body.push("</div></div><div class=\"intro\"><h2>${esc(t.title)}</h2><div class=\"facts\"><span class=\"tag ${esc(status)}\"><i></i>$label</span>")
-    let worker = selection(t)
-    body.push("<span title=\"${esc(t.model)}\">${ico("bolt")}${esc(provider_name(t.worker))} · ${provider_route(s.cfg.providers,worker)}</span>${session_fact(s.item.session)}<span>${esc(provider_summary(s.cfg.providers,worker))}</span></div><div class=\"tabs\">")
+    if t.terminal.is_empty() {
+        let worker = selection(t)
+        body.push("<span title=\"${esc(t.model)}\">${ico("bolt")}${esc(provider_name(t.worker))} · ${provider_route(s.cfg.providers,worker)}</span>${session_fact(s.item.session)}<span>${esc(provider_summary(s.cfg.providers,worker))}</span>")
+    } else { body.push("<span class=\"terminal-source\">${ico("terminal")}Codex CLI</span>") }
+    body.push("</div><div class=\"tabs\">")
     for name in tabs(t) { body.push(btn("tab",name,if s.tab == name { "active" } else { "" },name)) }
     body.push("</div></div><article>${rebase_offer(s)}${panel(s,v)}</article><footer><form id=\"note\"><select id=\"note-type\" name=\"kind\" aria-label=\"Note type\">")
     let guide = note_kind(t) == "guide"
@@ -245,13 +282,16 @@ priv fn task_html(s: Model) -> str {
         let text = match kind { "learn" => "Skill", "guide" => "Guide", "note" => "Note", _ => "Checkpoint" }
         body.push("<option value=\"$kind\"$selected>$text</option>")
     }
-    let placeholder = if guide { "Guide the next step…" } else { "Add a note or decision…" }
+    let placeholder = if !t.terminal.is_empty() { "Add to task…" }
+        else if guide { "Guide the next step…" } else { "Add a note or decision…" }
     let disabled = if draft.sending { " disabled" } else { "" }
     body.push("</select><input id=\"note-text\" name=\"text\" value=\"${esc(draft.value)}\" aria-label=\"Task note\" placeholder=\"$placeholder\" maxlength=\"1800\"><button aria-label=\"Add note\" class=\"icon\"$disabled>${ico("send")}</button></form>")
     let actions = footer(s,status)
     let hide = if actions.is_empty() { " hidden" } else { "" }
     body.push("<div class=\"buttons\"$hide>")
-    if status == "Working" {
+    if status == "Working" && !t.terminal.is_empty() {
+        body.push("<small>Release won’t stop the CLI</small>")
+    } else if status == "Working" {
         let call = if v.testing { "Running checks…" } else { calls(t) }
         body.push("<small class=\"calls\" role=\"status\">$call</small>")
     } else if status == "Review" { body.push("<small>No merge or deployment</small>") }
@@ -261,6 +301,7 @@ priv fn task_html(s: Model) -> str {
 }
 
 fn detail(mut s: Model,mut out:Vec<Command>,live:bool=false,reset:bool=false) {
+    if s.tab == "Changes" && !s.item.task.terminal.is_empty() { s.tab = "Activity" }
     if reset || s.item.task.id == 0 { emit(mut out,"forget") }
     else if !s.last_tab.is_empty() && (live || s.tab != s.last_tab || s.tab == "Activity") {
         emit(mut out,"remember","#detail article","",s.last_tab)
@@ -271,4 +312,48 @@ fn detail(mut s: Model,mut out:Vec<Command>,live:bool=false,reset:bool=false) {
     else { markup(mut out,"#detail",task_html(s)) }
     emit(mut out,"restore","#detail article","",s.tab)
     bind_context(mut s,mut out)
+}
+
+test "terminal claims show the latest checkpoint and direction without exposing a claim or a managed run" {
+    let s = Model {}
+    s.item.task = Task {id: 1, project: "Sample", stage: "Working", terminal: "opaque-claim", progress: "Latest <step>"}
+    s.item.events = [
+        Event {seq:1,at:1,kind:"terminal_claim",text:"From terminal"},
+        Event {seq:2,at:2,kind:"terminal_checkpoint",text:"First checkpoint"},
+        Event {seq:3,at:3,kind:"terminal_checkpoint",text:"Latest <step>"},
+        Event {seq:4,at:4,kind:"guide",text:"Try the small case"}
+    ]
+    s.tasks = [s.item.task.clone()]
+    s.query = "codex cli"
+    let out = Vec.new<Command>()
+    list(s,board_view(s),mut out)
+    let row = out[out.len()-1].value
+    assert row.contains("Codex CLI") && !row.contains("opaque-claim") && !row.contains("Call ")
+    let panel = task_html(s)
+    assert panel.contains("Release claim") && panel.contains("relay_task") && panel.contains("Try the small case")
+    assert panel.contains("First checkpoint") && panel.split("Latest &lt;step&gt;").len() == 2
+    assert !panel.contains("opaque-claim") && !panel.contains("Stop worker") && !panel.contains("Call ")
+    s.item.task.terminal = ""
+    let managed = task_html(s)
+    assert managed.contains("Stop worker") && managed.contains("Call ") && !managed.contains("Release claim")
+}
+
+test "terminal reports keep previous checks in history without presenting a verified review" {
+    let s = Model {}
+    s.item.task = Task {id:1, stage:"Review", terminal:"review", base:"saved", progress:"Local result"}
+    s.item.events = [
+        Event {seq:1,at:1,kind:"checks",text:"Historical check"},
+        Event {seq:2,at:2,kind:"report",text:"Earlier result"},
+        Event {seq:3,at:3,kind:"terminal_review",text:"Local result"}
+    ]
+    for status in ["Review","Done","Blocked"] {
+        s.item.task.stage = status.clone()
+        if status == "Blocked" { s.item.task.terminal = "help" }
+        let panel = task_html(s)
+        assert panel.contains("Unverified local work") && panel.contains("Historical check")
+        assert !panel.contains("Checks passed") && !tabs(s.item.task).contains("Changes")
+        if status == "Review" { assert panel.contains("Accept review") && panel.contains("Request changes") }
+        if status == "Blocked" { assert panel.contains("Return to Ready") && panel.contains("needs help") }
+        else { assert panel.contains("Codex CLI report") }
+    }
 }

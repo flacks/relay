@@ -117,7 +117,8 @@ fn recover(path: str, projects: Vec<str>) -> u64
             if id <= last { fail bsqlite.Error.Mismatch }
             last = id
             let job = stored_task(data)?
-            if job.stage != "Working" { continue }
+            // An independent terminal may outlive the Relay host.
+            if job.stage != "Working" || !job.terminal.is_empty() { continue }
             if job.id.to_i64() != id { fail bsqlite.Error.Mismatch }
             let _ = interrupt(mut db,job,projects,
                 "Service restarted. Check the last saved step before resuming.",false)?

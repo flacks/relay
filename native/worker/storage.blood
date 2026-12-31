@@ -67,7 +67,7 @@ fn active_task(mut db: bsqlite.Database, id: i64, run: i64) -> Option<Task>
     let .Some(data) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
     let current = stored_task(data)?
     if current.id.to_i64() != id { fail bsqlite.Error.Mismatch }
-    if current.stage != "Working" { return .None }
+    if current.stage != "Working" || !current.terminal.is_empty() { return .None }
     .Some(current)
 }
 

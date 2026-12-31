@@ -71,7 +71,7 @@ fn stage(t: Task) -> str { if t.stage == "Blocked" && t.paused { "Paused" } else
 fn calls(t: Task) -> str { "Call ${t.turn} / ${t.budget}" }
 fn board_mode(t: Task) -> str { if t.stage == "Done" { "Completed" } else { "Board" } }
 fn tabs(t: Task) -> Vec<str> {
-    if t.base.is_empty() { ["Activity","Files","Context","Delivery"] }
+    if t.base.is_empty() || !t.terminal.is_empty() { ["Activity","Files","Context","Delivery"] }
     else { ["Activity","Changes","Files","Context","Delivery"] }
 }
 
@@ -83,7 +83,8 @@ fn show_theme(s: Model, mut out: Vec<Command>) {
 fn board_view(s: Model) -> Board {
     let rows = Vec.new<BoardTask>()
     for task in s.tasks {
-        let matches = s.query.is_empty() || std.text.lower("${task.title} ${task.project} ${reference(task)} ${task.worker}").contains(s.query)
+        let worker = if task.terminal.is_empty() { task.worker.clone() } else { "Codex CLI" }
+        let matches = s.query.is_empty() || std.text.lower("${task.title} ${task.project} ${reference(task)} $worker").contains(s.query)
         rows.push(BoardTask { project: task.project.clone(), stage: task.stage.clone(), paused: task.paused, matches })
     }
     let req = BoardRequest {
@@ -154,9 +155,10 @@ fn list(s: Model, board: Board, mut out: Vec<Command>) {
             let t = s.tasks[i]
             let label = "<span class=\"meta\">${project(t.project)}<small>${reference(t)}</small></span><strong>${esc(t.title)}</strong><span class=\"worker\">"
             if t.priority { label.push(ico("star")) }
-            label.push("${ico("bolt")}${esc(provider_name(t.worker))}")
+            if t.terminal.is_empty() { label.push("${ico("bolt")}${esc(provider_name(t.worker))}") }
+            else { label.push("${ico("terminal")}Codex CLI") }
             if t.parent > 0 { label.push(" · Fork of #${t.parent}") }
-            if g.stage == "Working" || g.stage == "Paused" {
+            if t.terminal.is_empty() && (g.stage == "Working" || g.stage == "Paused") {
                 let status = if !t.pendingScope.is_empty() { "Scope review" } else { calls(t) }
                 label.push("<span class=\"calls\">$status</span>")
             }

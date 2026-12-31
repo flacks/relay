@@ -97,6 +97,9 @@ priv fn start_note(item: Item) -> str {
 
 priv fn fork_note(item: Item) -> str {
     let t = item.task
+    if !t.terminal.is_empty() {
+        return "<p>Start a Ready task with Relay’s saved files and activity. Local changes and the Codex CLI session stay in the terminal.</p>"
+    }
     let body = if t.commit.is_empty() { "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>" }
         else { "<p>Start from commit <code>${short_id(t.commit)}</code> with the saved activity. The new task starts in Ready.</p>" }
     if range_scope(item.scope) { body.push(scope_note(t.sourceRev,item.scope)) }
@@ -182,14 +185,22 @@ priv fn open_dialog(mut s: Model,op: str,mut out: Vec<Command>) -> bool {
             flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected))
         },
         "accept" => {
-            let body = if t.commit.is_empty() { "<p>Mark the task Done. The changes remain in the lab.</p>" }
+            let body = if !t.terminal.is_empty() {
+                "<p>Accept the Codex CLI report and mark this task Done. Relay hasn’t verified the local work. No files will change.</p>"
+            } else if t.commit.is_empty() { "<p>Mark the task Done. The changes remain in the lab.</p>" }
                 else { "<p>Mark commit <code>${short_id(t.commit)}</code> reviewed and move this task to Done. The commit stays in the lab. Nothing will be merged or pushed.</p>" }
             dialog(mut s,op,"Accept review","Mark done",body,mut out)
         },
-        "stop" => dialog(mut s,op,"Stop this run","Stop","<p>Relay keeps completed steps and ignores any outstanding response. Resume when you’re ready to continue.</p>",mut out),
+        "stop" => if !t.terminal.is_empty() {
+            dialog(mut s,op,"Release this claim?","Release claim","<p>Return this task to Ready. This won’t stop Codex CLI. Check the terminal before starting another worker.</p>",mut out)
+        } else {
+            dialog(mut s,op,"Stop this run","Stop","<p>Relay keeps completed steps and ignores any outstanding response. Resume when you’re ready to continue.</p>",mut out)
+        },
         "revise" => {
             let body = ""
-            if t.stage == "Review" && !t.base.is_empty() {
+            if !t.terminal.is_empty() {
+                body.push("<p>Save your direction and return the task to Ready. Codex CLI can claim it again. No worker will start.</p>")
+            } else if t.stage == "Review" && !t.base.is_empty() {
                 body.push("<p>Short corrections can appear in Learning after you accept two tasks that pass checks in this project.")
                 if !s.cfg.related.is_null() && string(s.cfg.related,"state") != "disabled" { body.push(" Local Ollama compares eligible corrections after approval.") }
                 body.push("</p>")
@@ -245,7 +256,7 @@ priv fn task_payload(s: Model,fields: std.Map<str,str>) -> str {
         if fields.contains("session") { payload.insert("session",encode_text(field(fields,"session"))) }
     }
     if op == "fork" && fields.contains("inheritSession") { payload.insert("inheritSession",encode_flag(true)) }
-    if op == "accept" && !t.commit.is_empty() { payload.insert("oid",encode_text(t.commit)) }
+    if op == "accept" && t.terminal.is_empty() && !t.commit.is_empty() { payload.insert("oid",encode_text(t.commit)) }
     std.json.encode(payload)
 }
 
@@ -430,4 +441,22 @@ test "a draft keeps the displayed registration and plan until the user reviews a
     choose_project(mut s,"Sample",mut out)
     let revised = std.json.Value.parse(task_payload(s,fields))?
     assert string(revised,"sourceRev") == "second" && string(revised,"scope") == "ranges-b" && num(revised,"planRev") == 6
+}
+
+test "release and report acceptance target only the current board revision" {
+    let s = Model {}
+    s.item.task = Task {id:7,rev:9,stage:"Working",terminal:"opaque-claim"}
+    let out = Vec.new<Command>()
+    assert open_dialog(mut s,"stop",mut out)
+    assert out[0].value.contains("Ready") && out[0].value.contains("won’t stop Codex CLI")
+    let fields = std.Map.new<str,str>()
+    let payload = task_payload(s,fields)
+    let data = std.json.Value.parse(payload)?
+    assert string(data,"op") == "stop" && num(data,"rev") == 9 && !payload.contains("opaque-claim")
+    s.item.task.stage = "Review"
+    s.item.task.terminal = "review"
+    s.item.task.commit = "older-commit"
+    out.clear()
+    assert open_dialog(mut s,"accept",mut out)
+    assert out[0].value.contains("Codex CLI report") && !task_payload(s,fields).contains("oid")
 }

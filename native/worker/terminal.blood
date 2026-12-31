@@ -1,0 +1,121 @@
+namespace relay
+
+// This is a claim on a board card, never a lease on a checkout or a
+// managed run. No submitted text becomes a trusted check or Git receipt.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TerminalAction {
+    op: str, project: str, owner: str, id: i64, rev: i64, text: str, notify: bool
+}
+
+@derive(std.Json)
+priv struct TerminalView {
+    project: str, id: i64, title: str, rev: u64, stage: str
+    claimed: bool, mine: bool, brief: str, direction: str, progress: str, sourceRev: str
+}
+
+priv fn terminal_view(mut db: bsqlite.Database, job: Task, fingerprint: str) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    // A fork copies its parent's events for reading. Only this card's
+    // directions can steer the terminal, even when the title is similar.
+    let rows = db.query_params(r#"SELECT text FROM events WHERE task=?1 AND kind='guide'
+        AND seq>coalesce((SELECT max(seq) FROM events WHERE task=?1 AND kind='fork'),0)
+        ORDER BY seq DESC LIMIT 1"#,[.Int(id)])?
+    let direction = if rows.len() == 0 { "" } else { rows.rows[0].vals[0].as_str() ?? "" }
+    let claimed = job.stage == "Working" && !job.terminal.is_empty()
+    std.json.encode(TerminalView {
+        project:job.project.clone(), id, title:job.title.clone(), rev:job.rev,
+        stage:if job.paused { "Paused" } else { job.stage.clone() },
+        claimed, mine:claimed && job.terminal == fingerprint,
+        brief:job.brief.clone(), direction, progress:job.progress.clone(), sourceRev:job.sourceRev.clone()
+    })
+}
+
+priv fn record_terminal(mut db: bsqlite.Database, job: Task, kind: str, text: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let id = job.id.to_i64()
+    let n = db.exec_params("UPDATE tasks SET data=? WHERE id=?",
+        [bsqlite.OwnedVal.text(std.json.encode(job)), .Int(id)])?
+    if n != 1 { fail bsqlite.Error.Mismatch }
+    append_observation(mut db,id,kind,text)?
+}
+
+fn release_terminal(mut db: bsqlite.Database, job: Task) -> Task
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let ready = Task { rev:job.rev+1, stage:"Ready", terminal:"", progress:"", ..job.clone() }
+    record_terminal(mut db,ready,"terminal_release","Claim released. The terminal can keep running.")?
+    let _ = db.exec_params("DELETE FROM matrix_runs WHERE task=?", [.Int(job.id.to_i64())])?
+    ready
+}
+
+// Both the revision and the process identity are checked under the same
+// lock as the event, card and optional outbox insert. If a response is
+// lost, status is safe to repeat and the old revision cannot write twice.
+fn terminal_sync(path: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let a = std.json.decode<TerminalAction>(raw) catch { _ => return action_error("Invalid terminal request.") }
+    if a.id <= 0 || a.project.is_empty() || a.owner.len() != 64 { return action_error("Invalid terminal request.") }
+    let db = begin_write(path,a.id.to_u64())?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT data FROM tasks WHERE id=?", [.Int(a.id)])?
+    if rows.len() != 1 { return action_error("Task unavailable.") }
+    let .Some(raw_task) = rows.rows[0].vals[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let job = stored_task(raw_task)?
+    if job.id.to_i64() != a.id || job.project != a.project { return action_error("Task unavailable.") }
+    // Different tasks have different labels even when one client owns both.
+    let key = "terminal/${job.id}/${a.owner}"
+    let fingerprint = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))
+    if a.op == "status" { return terminal_view(mut db,job,fingerprint)? }
+    if a.rev < 0 || a.rev.to_u64() != job.rev { return action_error("Task changed. Read it again.") }
+    if a.op == "claim" {
+        if job.stage != "Ready" || !job.terminal.is_empty() || !job.commit.is_empty() ||
+            job.paused || !job.pendingScope.is_empty() || !job.retryPaths.is_empty() {
+            return action_error("Choose an unclaimed Ready task.")
+        }
+        // A prior managed run has independent review evidence and can have
+        // resumable context. Never present it as an external report.
+        let managed = db.query_params(r#"SELECT 1 WHERE
+            EXISTS(SELECT 1 FROM worker_launches WHERE task=?1) OR
+            EXISTS(SELECT 1 FROM codex_sessions WHERE task=?1) OR
+            EXISTS(SELECT 1 FROM events WHERE task=?1 AND kind='started'
+                AND seq>coalesce((SELECT max(seq) FROM events WHERE task=?1 AND kind='fork'),0))"#,[.Int(a.id)])?
+        if managed.len() != 0 { return action_error("Choose a fresh Ready task without a managed run.") }
+        job.rev += 1
+        job.stage = "Working"
+        job.terminal = fingerprint.clone()
+        job.progress = ""
+        record_terminal(mut db,job,"terminal_claim","Claimed in Codex CLI.")?
+        if a.notify {
+            let _ = db.exec_params("INSERT INTO matrix_runs(task) VALUES(?)",[.Int(a.id)])?
+        }
+    } else {
+        if job.stage != "Working" || job.terminal != fingerprint {
+            return action_error("This terminal does not hold the claim.")
+        }
+        if a.op == "release" {
+            job = release_terminal(mut db,job)?
+        } else {
+            let text = a.text.trim()
+            if text.is_empty() || a.text.len() > 2000 || text.contains("\u{0}") {
+                return action_error("Write an update within 2,000 bytes.")
+            }
+            job.rev += 1
+            job.progress = text.clone()
+            if a.op == "checkpoint" {
+                record_terminal(mut db,job,"terminal_checkpoint",text)?
+            } else if a.op == "help" || a.op == "review" {
+                let help = a.op == "help"
+                job.stage = if help { "Blocked" } else { "Review" }
+                job.terminal = a.op.clone()
+                record_terminal(mut db,job,if help { "terminal_help" } else { "terminal_review" },text)?
+                let seq = db.last_insert_rowid()
+                let reason = if help { "Intervention required" } else { "Review requested" }
+                let _ = save_alert(mut db,job,reason,seq,a.notify)?
+            } else { return action_error("Unknown terminal action.") }
+        }
+    }
+    let result = terminal_view(mut db,job,fingerprint)?
+    let _ = db.exec("COMMIT")?
+    result
+}

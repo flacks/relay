@@ -168,6 +168,18 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
         "ask" => ask_source(c,parse(call.body)?)?,
         "rebase" => rebase_task(c,tid,parse(call.body)?)?,
         "codex" => codex_session(c,parse(call.body)?)?,
+        "terminal" => {
+            if call.project.is_empty() || setting(c,"RELAY_TERMINAL_PROJECT") != call.project {
+                fail invalid("Terminal sync is unavailable for this project.")
+            }
+            let req = parse(call.body)?
+            let notify = matrix_names(c).contains(call.project)
+            let row = worker(c,"terminal",overlay(req,obj([("notify",flag(notify))])))?
+            if notify && (field(req,"op") == "review" || field(req,"op") == "help") {
+                Dispatch.wake(false)
+            }
+            row
+        },
         "refresh" => refresh_project(c,parse(call.body)?)?,
         "integration" => integrate(c,tid,parse(call.body)?)?,
         "matrix" => matrix(c,call.path,call.body)?,

@@ -39,6 +39,14 @@ priv fn pending(c: Settings, id: str) -> Option<ForkResult> needs { std.sys.Fs }
     .Some(f)
 }
 
+// The user-owned launcher publishes just the current path component.
+// Only the explicit picker request gets this value. Never accept a URL.
+priv fn terminal_share(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,32) catch { _ => return "" }
+    let name = data.to_str() catch { _ => return "" }
+    if route_hex(name,32) { name } else { "" }
+}
+
 priv fn saved_sessions(c: Settings, raw: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
     let page = std.json.decode<Sessions>(raw) catch { _ => fail unavailable() }
     if page.threads.len() > 50 { fail unavailable() }
@@ -50,7 +58,10 @@ priv fn saved_sessions(c: Settings, raw: str) -> std.json.Value needs { std.sys.
             .None => false,
         }
     }
-    parse(std.json.encode(page))?
+    let result = parse(std.json.encode(page))?
+    let marker = setting(c,"RELAY_TERMINAL_MARKER")
+    if !marker.starts_with("/") { return result }
+    overlay(result,obj([("sharing",flag(true)),("shared",js(terminal_share(marker)))]))
 }
 
 priv fn preview_turns(c: Settings, raw: str, id: str) -> std.json.Value

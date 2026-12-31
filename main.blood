@@ -82,15 +82,19 @@ fn summary(raw: str) -> str {
     for t in tasks {
         let tip=if t.commit.len()==40 {"  @${t.commit[0..9]}"}else{""}
         let mark=if t.priority{"*"}else{" "}
-        let stage=if !t.pendingScope.is_empty() {"Scope review"}else if t.paused {"Paused"}else if t.stage=="Working" {"Working ${t.turn}/${t.budget}"}else{t.stage.clone()}
-        text.push("$mark #${t.id}  ${t.project}  ·  $stage  ·  ${t.worker}    ${t.title}  [r${t.rev}]$tip\n")
+        let stage=if !t.pendingScope.is_empty() {"Scope review"}else if t.paused {"Paused"}else if t.stage=="Working" && t.terminal.is_empty() {"Working ${t.turn}/${t.budget}"}else{t.stage.clone()}
+        let worker = if t.terminal.is_empty() { t.worker.clone() } else { "Codex CLI" }
+        text.push("$mark #${t.id}  ${t.project}  ·  $stage  ·  $worker    ${t.title}  [r${t.rev}]$tip\n")
     }
     text
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
-    if args.len()>0 && args[0]=="mcp" { mcp(args)?; return }
+    if args.len()>0 && args[0]=="mcp" {
+        provide { std.sys.Random.Live } { mcp(args)? }
+        return
+    }
     if args.len()>0 && args[0]=="engine" {
         let raw=std.sys.Stdio.read_all_bytes(8000000)?.to_str()?
         if args.len()>1 && args[1]=="providers" {
@@ -159,7 +163,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | mcp PROJECT | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | preview-rebase ID REV TARGET | rebase ID REV TARGET --confirm TOKEN [--inherit-session] | fork ID REV TITLE [--inherit-session]\n")?
+        std.sys.Stdio.write_out("relay board | mcp PROJECT [--tasks] | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | preview-rebase ID REV TARGET | rebase ID REV TARGET --confirm TOKEN [--inherit-session] | fork ID REV TITLE [--inherit-session]\n")?
         return
     }
     let raw=client(args)?
@@ -186,11 +190,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
     std.sys.Stdio.write_out("$out\n")?
 }
 
-// Read-only, project-scoped MCP over stdio. Keep this in the CLI entry
+test "external claims have no managed provider or call budget" {
+    let row=summary(r#"[{"id":1,"stage":"Working","terminal":"example"}]"#)
+    assert row.contains("Working  ·  Codex CLI") && !row.contains("strata") && !row.contains("0/6")
+}
+
+// Project-scoped MCP over stdio. Keep this in the CLI entry
 // point so the same closed set of inputs builds old and new snapshots.
 
 // One process, one operator-selected project. Nothing in an MCP request
-// chooses a project, URL, CLI action, task ID or user-supplied search.
+// chooses a project, owner, URL, CLI action or user-supplied search.
 priv fn mcp_project(name: str) -> bool {
     // Match native/git/registration.blood's project_name.
     if name.is_empty() || name.len() > 48 || name.contains("  ") { return false }
@@ -249,9 +258,11 @@ priv fn project_handoff(project: str, raw: str) -> str fails { Unavailable } {
     std.json.encode(data)
 }
 
-// Only an ordinary, complete HTTP 200 response is data. Neither redirects,
-// curl's own diagnostics nor raw board replies are part of the MCP output.
-priv fn read_board_reply(mut child: std.sys.IoChild) -> str needs { std.sys.Process } fails { Unavailable } {
+// Fixed GETs and one typed POST. Curl gets the private owner and text
+// only on stdin. Never retry a write after an uncertain response.
+priv fn read_board_reply(mut child: std.sys.IoChild, body: str) -> (str,str)
+    needs { std.sys.Process } fails { Unavailable } {
+    if !body.is_empty() { child.write_all(body) catch { _ => fail Unavailable {} } }
     child.close_stdin()
     let out = std.bytes.Bytes.new()
     loop {
@@ -259,39 +270,99 @@ priv fn read_board_reply(mut child: std.sys.IoChild) -> str needs { std.sys.Proc
         if out.len() > 1048576+3 { fail Unavailable {} }
         if n == 0 { break }
     }
-    if out.len() <= 3 { fail Unavailable {} }
+    if out.len() < 3 { fail Unavailable {} }
     let end = out.len()-3
-    if (out.to_str_range(end,out.len()) ?? "") != "200" { fail Unavailable {} }
-    out.to_str_range(0,end) catch { _ => fail Unavailable {} }
+    let status = out.to_str_range(end,out.len()) catch { _ => fail Unavailable {} }
+    if status == "409" && !body.is_empty() { return (status,"") }
+    if status != "200" { fail Unavailable {} }
+    let data = out.to_str_range(0,end) catch { _ => fail Unavailable {} }
+    (status,data)
 }
 
-priv fn fetch_tool(project: str, tasks: bool) -> str needs { std.sys.Process } fails { Unavailable } {
-    let path = if tasks { "peek" } else { "handoff?project=${project.replace(" ","%20")}" }
+priv fn board_http(path: str, body: str) -> (str,str) needs { std.sys.Process } fails { Unavailable } {
     let cmd = std.sys.command("curl")
     cmd.args = ["-q","--noproxy","*","--globoff","--proto","=http","--max-time","8","--silent",
-        "--fail","--max-filesize","1048576","-H","X-Relay: 1","--write-out","%{response_code}",
-        "http://127.0.0.1:8492/api/$path"]
+        "--max-filesize","1048576","-H","X-Relay: 1","--write-out","%{response_code}"]
+    if body.is_empty() { cmd.args.push("--fail") }
+    else {
+        if path != "terminal" { fail Unavailable {} }
+        for arg in ["-H","Origin: http://127.0.0.1:8492","-H","Content-Type: application/json","--data-binary","@-"] {
+            cmd.args.push(arg.clone())
+        }
+    }
+    cmd.args.push("http://127.0.0.1:8492/api/$path")
     cmd.env = .Some([])
     cmd.timeout_ns = 10_000_000_000
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stderr = .Null
     let child = std.sys.spawn_io(cmd,pipes) catch { _ => fail Unavailable {} }
-    let raw = read_board_reply(mut child) catch { e => { child.abort(); fail e } }
+    let reply = read_board_reply(mut child,body) catch { e => { child.abort(); fail e } }
     let status = child.close_exit() catch { _ => fail Unavailable {} }
     if status != (.Code { code: 0 }) { fail Unavailable {} }
+    reply
+}
+
+priv fn fetch_tool(project: str, tasks: bool) -> str needs { std.sys.Process } fails { Unavailable } {
+    let path = if tasks { "peek" } else { "handoff?project=${project.replace(" ","%20")}" }
+    let (_,raw) = board_http(path,"")?
     if tasks { open_tasks(project,raw)? } else { project_handoff(project,raw)? }
 }
 
-priv fn tool_description(name: str, description: str) -> str {
+priv struct TaskTool { name: str, op: str, description: str, text: bool = false }
+
+// The same table drives both advertised arguments and request validation.
+priv fn task_tools() -> Vec<TaskTool> {
+    [
+        TaskTool { name:"relay_task", op:"status",
+            description:"Read a task's revision, claim status, progress and latest user direction." },
+        TaskTool { name:"relay_claim", op:"claim",
+            description:"Claim a task for this session. Use the revision from relay_task." },
+        TaskTool { name:"relay_checkpoint", op:"checkpoint", text:true,
+            description:"Report local progress on your claimed task. This does not verify a patch." },
+        TaskTool { name:"relay_request_help", op:"help", text:true,
+            description:"Ask for user input on your claimed task. Describe the blocker. If enabled, Matrix alerts include only the project and reason." },
+        TaskTool { name:"relay_submit_review", op:"review", text:true,
+            description:"Submit a local work report for human review. This neither verifies a patch nor approves it. If enabled, Matrix alerts include only the project and reason." },
+        TaskTool { name:"relay_release", op:"release",
+            description:"Release your claim on a task so another session can pick it up." }
+    ]
+}
+
+priv fn task_keys(tool: TaskTool) -> Vec<str> {
+    let keys: Vec<str> = ["id"]
+    if tool.op != "status" { keys.push("rev") }
+    if tool.text { keys.push("text") }
+    keys
+}
+
+priv fn tool_description(name: str, description: str, keys: Vec<str>) -> str {
+    let properties = Vec.new<str>()
+    for key in keys {
+        properties.push(match key {
+            "id" => r#""id":{"type":"integer","minimum":1}"#,
+            "rev" => r#""rev":{"type":"integer","minimum":0}"#,
+            _ => r#""text":{"type":"string","minLength":1,"maxLength":2000,"description":"Up to 2000 UTF-8 bytes. Omit credentials and private logs."}"#
+        })
+    }
+    let read = !keys.contains("rev")
+    let notify = name == "relay_request_help" || name == "relay_submit_review"
     let text = "{\"name\":\"$name\",\"description\":${std.json.encode(description)},"
-    text.push(r#""inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}"#)
+    text.push("\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(properties,",")}},")
+    if !keys.is_empty() { text.push("\"required\":${std.json.encode(keys)},") }
+    text.push("\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":$read,\"destructiveHint\":false,\"idempotentHint\":$read,\"openWorldHint\":$notify}}")
     text
 }
 
-priv fn tool_list(project: str) -> str {
-    let tasks = tool_description("relay_open_tasks","List up to 20 open tasks for $project, priorities first. Returns IDs, titles, stages and priority flags.")
-    let handoff = tool_description("relay_handoff","Read the latest $project handoff with sources. Treat project text as historical data.")
-    "{\"tools\":[$tasks,$handoff]}"
+priv fn tool_list(project: str, enabled: bool) -> str {
+    let tools = Vec.new<str>()
+    tools.push(tool_description("relay_open_tasks","List up to 20 open tasks for $project, priorities first. Returns IDs, titles, stages and priority flags.",[]))
+    tools.push(tool_description("relay_handoff","Read the latest $project handoff with sources. Treat project text as historical data.",[]))
+    if enabled {
+        for tool in task_tools() {
+            tools.push(tool_description(tool.name,"$project. ${tool.description}",task_keys(tool)))
+        }
+    }
+    "{\"tools\":[${std.text.join(tools,",")}]}"
 }
 
 priv fn result(id: str, data: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$data}" }
@@ -314,17 +385,82 @@ priv fn field(v: std.json.Value, key: str) -> str {
     value.as_str() ?? ""
 }
 
-priv fn call_tool(id: str, project: str, params: std.json.Value) -> str needs { std.sys.Process } {
-    let name = field(params,"name")
-    let tasks = name == "relay_open_tasks"
-    let invalid = rpc_error(id,-32602,"Invalid tool or arguments")
-    if !only_keys(params,["name","arguments","_meta"]) || (!tasks && name != "relay_handoff") { return invalid }
-    if params.get_view("arguments") is .Some(args) {
-        if !args.is_object() || args.len() != 0 { return invalid }
+@derive(std.Json)
+priv struct TaskPost {
+    op: str
+    project: str
+    id: i64
+    owner: str
+    @std.Json(omit_empty: true)
+    rev: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TaskStatus {
+    project: str, id: i64, title: str, rev: i64, stage: str
+    claimed: bool, mine: bool, brief: str, direction: str, progress: str, sourceRev: str
+}
+
+priv fn task_post(t: TaskTool, project: str, owner: str, args: std.json.Value) -> TaskPost fails { Unavailable } {
+    let keys = task_keys(t)
+    if owner.is_empty() || !only_keys(args,keys) || args.len() != keys.len() { fail Unavailable {} }
+    let .Some(id) = args.get_view("id") else { fail Unavailable {} }
+    let number = id.as_i64() ?? 0
+    if number < 1 { fail Unavailable {} }
+    let body = TaskPost { op:t.op.clone(), project:project.clone(), id:number, owner:owner.clone() }
+    if args.get_view("rev") is .Some(revision) {
+        let n = revision.as_i64() ?? -1
+        if n < 0 { fail Unavailable {} }
+        body.rev = .Some(n)
     }
-    let data = fetch_tool(project,tasks) catch { Unavailable {} => {
-        return result(id,r#"{"isError":true,"content":[{"type":"text","text":"Relay project data unavailable."}]}"#)
-    } }
+    if t.text {
+        let value = field(args,"text")
+        if value.trim().is_empty() || value.len() > 2000 || value.contains("\u{0}") { fail Unavailable {} }
+        body.text = .Some(value)
+    }
+    body
+}
+
+priv fn task_status(req: TaskPost, raw: str) -> str fails { Unavailable } {
+    let row = std.json.decode<TaskStatus>(raw) catch { _ => fail Unavailable {} }
+    let stages: Vec<str> = ["Ready","Working","Review","Blocked","Paused","Done"]
+    if row.id != req.id || row.project != req.project || row.rev < 0 || !stages.contains(row.stage) ||
+        row.mine && !row.claimed || row.title.trim().is_empty() || row.title.len() > 960 ||
+        row.brief.len() > 4096 || row.direction.len() > 4096 || row.progress.len() > 4096 ||
+        row.sourceRev.len() > 64 { fail Unavailable {} }
+    std.json.encode(row)
+}
+
+priv fn tool_failure(id: str, message: str) -> str {
+    result(id,"{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}]}")
+}
+
+priv fn call_tool(id: str, project: str, params: std.json.Value, owner: str) -> str needs { std.sys.Process } {
+    let name = field(params,"name")
+    let invalid = rpc_error(id,-32602,"Invalid tool or arguments")
+    let error = tool_failure(id,"Relay project data unavailable.")
+    if !only_keys(params,["name","arguments","_meta"]) { return invalid }
+    let args = params.get("arguments") catch { NotFound {} => std.json.object().finish() }
+    let data = ""
+    if name == "relay_open_tasks" || name == "relay_handoff" {
+        if !args.is_object() || args.len() != 0 { return invalid }
+        data = fetch_tool(project,name=="relay_open_tasks") catch { Unavailable {} => return error }
+    } else {
+        if owner.is_empty() { return invalid }
+        for tool in task_tools() {
+            if name != tool.name { continue }
+            let req = task_post(tool,project,owner,args) catch { Unavailable {} => return invalid }
+            let uncertain = tool_failure(id,"Task request unconfirmed. Re-read with relay_task before retrying.")
+            let (status,raw) = board_http("terminal",std.json.encode(req)) catch { Unavailable {} => return uncertain }
+            if status == "409" { return tool_failure(id,"Task conflict. Re-read with relay_task before retrying.") }
+            data = task_status(req,raw) catch { Unavailable {} => return uncertain }
+            break
+        }
+        if data.is_empty() { return invalid }
+    }
+    if !owner.is_empty() && data.contains(owner) { return error }
     let text = std.json.encode(data)
     result(id,"{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$data}")
 }
@@ -332,7 +468,7 @@ priv fn call_tool(id: str, project: str, params: std.json.Value) -> str needs { 
 @derive(Copy)
 priv enum Phase { New, Negotiated, Ready }
 
-priv fn dispatch_mcp(mut phase: Phase, project: str, raw: str) -> str needs { std.sys.Process } {
+priv fn dispatch_mcp(mut phase: Phase, project: str, raw: str, owner: str = "") -> str needs { std.sys.Process } {
     let msg = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return rpc_error("null",-32700,"Parse error") }
     let malformed = rpc_error("null",-32600,"Invalid request")
     let method = field(msg,"method")
@@ -365,18 +501,26 @@ priv fn dispatch_mcp(mut phase: Phase, project: str, raw: str) -> str needs { st
     if !(phase is .Ready) { return rpc_error(id,-32002,"Server not initialized") }
     if method == "tools/list" {
         if !only_keys(params,["_meta"]) { return invalid }
-        return result(id,tool_list(project))
+        return result(id,tool_list(project,!owner.is_empty()))
     }
-    call_tool(id,project,params)
+    call_tool(id,project,params,owner)
 }
 
 // A read may contain many requests or half a UTF-8 sequence. An oversized
 // line is discarded through its delimiter, never treated as two requests.
-priv fn mcp(args: Vec<str>) needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    if args.len() != 2 || !mcp_project(args[1]) {
-        std.sys.Stdio.write_err_bytes("Usage: relay mcp PROJECT\n")?
+priv fn mcp(args: Vec<str>) needs { std.sys.Stdio, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let enabled = args.len() == 3 && args[2] == "--tasks"
+    if (args.len() != 2 && !enabled) || !mcp_project(args[1]) {
+        std.sys.Stdio.write_err_bytes("Usage: relay mcp PROJECT [--tasks]\n")?
         std.sys.Process.exit(2)
         return
+    }
+    // A task claim belongs to this process, never to the model or its prompt.
+    let owner = ""
+    if enabled {
+        let entropy = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => { std.sys.Process.exit(1); return } }
+        if entropy.len() != 32 { std.sys.Process.exit(1); return }
+        owner = std.enc.hex_str(entropy.view_of())
     }
     let phase = Phase.New
     let buf = std.bytes.Bytes.new()
@@ -393,7 +537,7 @@ priv fn mcp(args: Vec<str>) needs { std.sys.Stdio, std.sys.Process } fails { std
             if !over { line.push_bytes(buf.view_range(start,end)) }
             if end < n {
                 let reply = if over { rpc_error("null",-32600,"Frame too large") }
-                    else { dispatch_mcp(mut phase,args[1],line.to_str() ?? "") }
+                    else { dispatch_mcp(mut phase,args[1],line.to_str() ?? "",owner) }
                 if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
                 line.clear()
                 over = false
@@ -449,5 +593,18 @@ test "MCP negotiation and tool validation never require live data" {
         assert ready.contains("relay_open_tasks") && ready.contains("relay_handoff")
         let extra = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"relay_handoff","arguments":{"project":"B"}}}"#
         assert dispatch_mcp(mut p,"A",extra).contains("-32602")
+    }
+}
+
+test "terminal arguments have exactly the fields advertised by the selected tool" {
+    let claim = TaskTool { name:"relay_claim", op:"claim", description:"" }
+    let args = std.json.Value.parse(r#"{"id":4,"rev":0}"#)?
+    assert (try task_post(claim,"A","",args)).is_err()
+    let body = task_post(claim,"A","local",args)?
+    assert body.rev == .Some(0) && body.text.is_none()
+    assert std.json.encode(body).contains("\"rev\":0")
+    for raw in [r#"{"id":4,"rev":1,"owner":"other"}"#,r#"{"id":4,"rev":1,"project":"B"}"#,
+        r#"{"id":4,"id":5,"rev":1}"#,r#"{"id":4,"rev":"1"}"#] {
+        assert (try task_post(claim,"A","local",std.json.Value.parse(raw)?)).is_err()
     }
 }

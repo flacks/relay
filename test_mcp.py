@@ -14,22 +14,51 @@ CLI = Path(os.getenv("RELAY_NATIVE_DIR", ROOT)).resolve() / "relay"
 PROJECT = "Relay code"
 PEEK = "http://127.0.0.1:8492/api/peek"
 HANDOFF = "http://127.0.0.1:8492/api/handoff?project=Relay%20code"
+TERMINAL = "http://127.0.0.1:8492/api/terminal"
+ENABLED = (PROJECT, "--tasks")
 TASKS = "relay_open_tasks"
 SUMMARY = "relay_handoff"
 HIDDEN = "fixture-private-text"
 
 CURL = r"""
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
 base = Path(__file__).parent
+body, status, code = json.loads((base / "board").read_text()).get(sys.argv[-1], ("", "503", 0))
+record = {"args": sys.argv[1:]}
+if sys.argv[-1].endswith("/api/terminal"):
+    payload = json.loads(sys.stdin.buffer.read())
+    owner = payload.pop("owner")
+    assert re.fullmatch("[0-9a-f]{64}", owner)
+    assert not any(owner in arg or payload.get("text", "fixture-private-text") in arg for arg in sys.argv)
+    # Only a temporary equality marker, never the claim itself.
+    record["session"] = hashlib.sha256(owner.encode()).hexdigest()
+    record["payload"] = payload
+    body = body.replace("$OWNER", owner)
 with (base / "requests").open("a") as log:
-    print(json.dumps(sys.argv[1:]), file=log)
-body, status, code = json.loads((base / "board").read_text())[sys.argv[-1]]
+    print(json.dumps(record), file=log)
 sys.stdout.write(body + status)
 sys.exit(code)
 """
+
+
+STATUS = {
+    "id": 9,
+    "project": PROJECT,
+    "title": "Review the readme",
+    "rev": 1,
+    "stage": "Working",
+    "claimed": True,
+    "mine": True,
+    "brief": "Phase 1",
+    "direction": "Check the example first",
+    "progress": "Running checks",
+    "sourceRev": "a" * 40,
+}
 
 
 def rpc(key, method, **params):
@@ -88,21 +117,34 @@ class MCP(unittest.TestCase):
                     child.kill()
         out = first + out
         self.assertNotIn(HIDDEN.encode(), out + err)
+        if projects == ENABLED:
+            self.assertEqual(err, b"")
         self.urls = []
+        self.posts = []
+        self.sessions = []
         for line in log.read_text().splitlines():
-            args = json.loads(line)
+            record = json.loads(line)
+            args = record["args"]
             self.assertEqual(args[0:3], ["-q", "--noproxy", "*"])
-            self.assertIn(args[-1], (PEEK, HANDOFF))
             self.assertIn("X-Relay: 1", args)
             self.assertIn("%{response_code}", args)
-            self.assertFalse(
-                any(
-                    a.startswith(("--data", "--request", "-X", "-d", "-F"))
-                    for a in args
+            if args[-1] == TERMINAL:
+                self.assertEqual(projects, ENABLED)
+                self.assertIn("Origin: http://127.0.0.1:8492", args)
+                self.assertIn("Content-Type: application/json", args)
+                self.assertEqual(args[args.index("--data-binary") + 1], "@-")
+                self.posts.append(record["payload"])
+                self.sessions.append(record["session"])
+            else:
+                self.assertIn(args[-1], (PEEK, HANDOFF))
+                self.assertFalse(
+                    any(
+                        a.startswith(("--data", "--request", "-X", "-d", "-F"))
+                        for a in args
+                    )
                 )
-            )
             self.urls.append(args[-1])
-        if projects != (PROJECT,):
+        if projects not in ((PROJECT,), ENABLED):
             self.assertNotEqual(child.returncode, 0)
             self.assertEqual(out, b"")
             self.assertFalse(self.urls)
@@ -238,3 +280,133 @@ class MCP(unittest.TestCase):
                 self.assertIs(reply["result"]["isError"], True)
                 self.assertNotIn("structuredContent", reply["result"])
                 self.assertEqual(pong["result"], {})
+
+    def test_task_tools_are_opt_in_and_only_read_tools_advertise_read_only(self):
+        for bad in (("--tasks",), ("--tasks", PROJECT), (PROJECT, "--tasks", "owner")):
+            self.exchange(INIT, READY, rpc(2, "tools/list"), projects=bad)
+        _, *rejected = self.exchange(
+            INIT,
+            READY,
+            call(2, "relay_claim", id=9, rev=0),
+            call(3, "relay_task", id=9),
+        )
+        self.assertTrue(all(r["error"]["code"] == -32602 for r in rejected))
+        self.assertFalse(self.urls)
+        _, reply = self.exchange(INIT, READY, rpc(2, "tools/list"), projects=ENABLED)
+        tools = {t["name"]: t for t in reply["result"]["tools"]}
+        self.assertEqual(
+            set(tools),
+            {
+                TASKS,
+                SUMMARY,
+                "relay_task",
+                "relay_claim",
+                "relay_checkpoint",
+                "relay_request_help",
+                "relay_submit_review",
+                "relay_release",
+            },
+        )
+        for name, tool in tools.items():
+            read = name in (TASKS, SUMMARY, "relay_task")
+            self.assertIs(tool["annotations"]["readOnlyHint"], read)
+            self.assertIs(tool["annotations"]["idempotentHint"], read)
+            if name in ("relay_request_help", "relay_submit_review"):
+                self.assertIn("Matrix", tool["description"])
+            schema = tool["inputSchema"]
+            required = set() if name in (TASKS, SUMMARY) else {"id"}
+            if not read:
+                required.add("rev")
+            if name in (
+                "relay_checkpoint",
+                "relay_request_help",
+                "relay_submit_review",
+            ):
+                required.add("text")
+            self.assertEqual(set(schema["properties"]), required)
+            self.assertEqual(set(schema.get("required", [])), required)
+            self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(self.urls)
+
+    def test_each_call_is_one_scoped_post_with_a_private_per_process_owner(self):
+        reply = dict(STATUS, owner="$OWNER", logs=HIDDEN, files=[HIDDEN])
+        self.board[TERMINAL] = (json.dumps(reply), "200", 0)
+        steps = [
+            ("task", "status", {}),
+            ("claim", "claim", {"rev": 0}),
+            ("checkpoint", "checkpoint", {"rev": 1, "text": "é" * 1000}),
+            ("request_help", "help", {"rev": 2, "text": "Please check the screen."}),
+            (
+                "submit_review",
+                "review",
+                {"rev": 3, "text": "Ready.\nTwo checks passed."},
+            ),
+            ("release", "release", {"rev": 4}),
+        ]
+        calls = [
+            call(i, "relay_" + name, id=9, **args)
+            for i, (name, _, args) in enumerate(steps, 2)
+        ]
+        _, *results = self.exchange(INIT, READY, *calls, projects=ENABLED, split=True)
+        for message in results:
+            self.assertEqual(self.content(message), STATUS)
+        self.assertEqual(self.urls, [TERMINAL] * len(steps))
+        self.assertEqual(
+            self.posts,
+            [dict(op=op, id=9, project=PROJECT, **args) for _, op, args in steps],
+        )
+        self.assertEqual(len(set(self.sessions)), 1)
+        previous = self.sessions[0]
+        self.exchange(INIT, READY, calls[0], projects=ENABLED)
+        self.assertNotEqual(previous, self.sessions[0])
+
+    def test_invalid_or_unacknowledged_task_calls_never_contact_relay(self):
+        notice = call(8, "relay_claim", id=9, rev=0)
+        del notice["id"]
+        bad = [
+            call(2, "relay_task", id=9, rev=0),
+            call(3, "relay_task", id=9, project="Other"),
+            call(4, "relay_claim", id=9, owner="a" * 64, rev=1),
+            call(5, "relay_release", id=9, rev=2, text="extra"),
+            call(6, "relay_claim", id=9),
+            call(7, "relay_submit_review", id=9, rev=0),
+        ]
+        bad += [
+            call(i, "relay_checkpoint", id=9, rev=0, text=text)
+            for i, text in enumerate(("", "  ", "\0", 3, "é" * 1000 + "!"), 10)
+        ]
+        bad += [
+            call(i, "relay_release", id=task, rev=rev)
+            for i, (task, rev) in enumerate(
+                ((0, 1), (-1, 0), (True, 0), (9, -1), (9, 0.5), (9, "0")), 20
+            )
+        ]
+        _, *denied = self.exchange(INIT, READY, notice, *bad, projects=ENABLED)
+        self.assertTrue(all(r["error"]["code"] == -32602 for r in denied))
+        self.assertFalse(self.urls)
+
+    def test_failed_task_updates_are_not_retried_or_disclosed(self):
+        for response, status, code in (
+            ({"error": HIDDEN}, "409", 0),
+            (dict(STATUS, title=HIDDEN), "200", 7),
+            (dict(STATUS, project="Other", title=HIDDEN), "200", 0),
+            (dict(STATUS, id=10, title=HIDDEN), "200", 0),
+            (dict(STATUS, direction="$OWNER"), "200", 0),
+            (dict(STATUS, progress=HIDDEN), "302", 0),
+            ({"title": HIDDEN}, "200", 0),
+        ):
+            with self.subTest(status=status, code=code):
+                self.board[TERMINAL] = (json.dumps(response), status, code)
+                _, failed, pong = self.exchange(
+                    INIT,
+                    READY,
+                    call(2, "relay_claim", id=9, rev=0),
+                    rpc(3, "ping"),
+                    projects=ENABLED,
+                )
+                self.assertEqual(self.urls, [TERMINAL])
+                self.assertEqual(pong["result"], {})
+                self.assertTrue(failed["result"]["isError"])
+                self.assertNotIn("structuredContent", failed["result"])
+                if status == "409":
+                    self.assertIn("relay_task", failed["result"]["content"][0]["text"])

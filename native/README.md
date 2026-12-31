@@ -239,8 +239,16 @@ guidance when verification returns.
 ## Project repositories and Git reviews
 
 The host locates operator-installed bundles and cleans up staging directories.
-The Blood Git helper chooses a verification runner from the registered
-profiles. For Relay changes, it derives the exact approved file list and
+The Blood Git helper builds a catalog of available edits and read-only
+references from the installed snapshots and runner profiles. The host
+caches one catalog keyed by snapshot contents and build availability.
+Browser and CLI submissions must match the offered revision and scope.
+Attaching references also requires the current repository version, which
+covers the paths and contents in sorted order. The detail worker verifies
+saved snapshots in their original order after closing the SQLite read
+transaction. Only paths, byte count and version cross the detail pipe.
+
+The Git helper chooses a verification runner from the registered profiles. For Relay changes, it derives the exact approved file list and
 the suites that exercise those files. Checking related behavior grants
 no extra edit permissions. The host caches only the plan metadata. The Git helper reads only the requested
 blobs from an exact commit. It validates project names, permissions, byte

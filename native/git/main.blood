@@ -51,6 +51,8 @@ priv fn dispatch(repo: str, action: str) -> str
         "seed" => seed(repo,raw)?,
         "select" => selection(raw),
         "register" => register_bundle(raw),
+        "catalog" => project_catalog(raw),
+        "choose" => select_project(raw),
         "export" => export_registered(repo,raw)?,
         "extract" => project_export(repo,raw)?,
         "history" => history(repo,raw)?,

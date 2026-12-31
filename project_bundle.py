@@ -17,16 +17,17 @@ MAX_RANGES = 128 * 1024
 MAX_EXTENDED_JSON = 768 * 1024
 
 
-def _helper(action, request, repo=None):
+def request(action, payload, repo=None):
+    """Send one operator-selected project request to the Git helper."""
     from git_project import _review
 
-    return _review(repo if repo is not None else Path(__file__).parent, action, request)
+    return _review(repo if repo is not None else Path(__file__).parent, action, payload)
 
 
 @lru_cache(maxsize=128)
 def _validated_names(names):
     # Cache only bounded path tuples and their IDs, never project contents.
-    result = _helper("select", {"files": names})
+    result = request("select", {"files": names})
     return tuple(result["files"]), result["id"]
 
 
@@ -55,7 +56,7 @@ def ranges_scope(files):
 
 
 def _register(text, reserved=()):
-    return _helper("register", {"text": text, "reserved": sorted(reserved)})
+    return request("register", {"text": text, "reserved": sorted(reserved)})
 
 
 def load(path: Path, reserved=()):
@@ -72,7 +73,7 @@ def export(
     repo: Path, revision: str, project: str, profile: str, files=(), references=()
 ):
     settings = {"project": project, "revision": revision, "profile": profile}
-    data = _helper(
+    data = request(
         "export",
         {**settings, "files": list(files), "references": list(references)},
         repo,

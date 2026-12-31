@@ -1,0 +1,196 @@
+namespace review
+
+// Only the host supplies registrations and runner descriptions. The catalog
+// contains names, counts and versions, never file bodies or build commands.
+@derive(std.Json)
+priv struct CatalogScope {
+    id: str
+    label: str
+    files: Vec<str>
+    checks: str
+    @std.Json(omit_empty) repository: Option<RepositoryInfo> = .None
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    project: str
+    revision: str
+    scopes: Vec<CatalogScope> = []
+}
+
+@derive(std.Json)
+priv struct CatalogFile { path: str, text: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RegistrationInput {
+    project: str
+    revision: str
+    build: bool
+    profile: str = ""
+    files: Vec<CatalogFile>
+    references: std.Map<str,str> = std.Map.new<str,str>()
+    inputs: Vec<str> = []
+    presets: Vec<CatalogScope> = []
+}
+
+// Eligibility is per scope. Large read-only compiler inputs must not
+// exclude an otherwise available edit. The two limits include path bytes
+// for selected files and ranged edits, but not the original fixed presets.
+priv fn offer_scope(mut catalog: Catalog, move choice: CatalogScope, files: std.Map<str,str>,
+        references: std.Map<str,str>) {
+    let selected = choice.id.starts_with("files-") || choice.id.starts_with("ranges-")
+    let ranged = choice.id == "context" || choice.id.starts_with("ranges-")
+    let bytes: u64 = 0
+    let paths: u64 = 0
+    for path in choice.files {
+        let .Some(body) = files.get_view(path) else { return }
+        if !editable(body) { return }
+        bytes += body.len()
+        paths += path.len()
+    }
+    let total = bytes + paths
+    if ranged {
+        if total > 131072 { return }
+    } else if bytes > 13000 || (selected && total > 13000) { return }
+
+    choice.repository = .None
+    if ranged || total <= 11000 {
+        if catalog.project == "Relay code" && files.len() > choice.files.len() {
+            choice.repository = .Some(repository_info(catalog.project,catalog.revision,choice.id,files,choice.files))
+        } else if !references.is_empty() {
+            choice.repository = .Some(repository_info(catalog.project,catalog.revision,choice.id,references))
+        }
+    }
+    catalog.scopes.push(move choice)
+}
+
+priv fn describe(req: RegistrationInput) -> Catalog {
+    let result = Catalog { project: req.project.clone(), revision: req.revision.clone() }
+    if !oid(req.revision) { return result }
+    let files = std.Map.new<str,str>()
+    for row in req.files {
+        if files.contains(row.path) || req.references.contains(row.path) { return result }
+        files.insert(row.path.clone(),row.text.clone())
+    }
+    if files.is_empty() { return result }
+    for name in req.inputs { if !files.contains(name) { return result } }
+    if req.profile == "files" || req.profile == "ranges" {
+        let paths = files.keys()
+        paths.sort()
+        let id = selection_id(paths) catch { _ => return result }
+        let ranged = req.profile == "ranges"
+        let choice = CatalogScope {
+            id: "${req.profile}-$id", files: paths,
+            label: if ranged { "Selected ranges" } else { "Selected files" },
+            checks: "Text checks and JSON/TOML syntax only"
+        }
+        offer_scope(mut result,move choice,files,req.references)
+        return result
+    }
+    if !req.build && req.project != "Relay docs" { return result }
+    let internal = req.project == "Relay code"
+    for preset in req.presets {
+        if !internal && req.profile != preset.id { continue }
+        offer_scope(mut result,preset.clone(),files,req.references)
+    }
+    result
+}
+
+fn project_catalog(raw: str) -> str {
+    let request = std.json.decode<RegistrationInput>(raw) catch { _ => return rejected("Invalid project catalog.") }
+    std.json.encode(describe(request))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SelectionRequest {
+    offer: Catalog
+    scope: str
+    sourceRev: str
+    repository: str
+    terminal: bool
+    confirmRepository: bool
+}
+
+@derive(std.Json)
+priv struct Grant {
+    sourceRev: str
+    scope: str
+    files: Vec<str>
+    @std.Json(omit_empty) repository: str = ""
+    @std.Json(omit_empty) references: Vec<str> = []
+}
+
+// A CLI preview binds flags to current versions. Creation checks those
+// versions again, identically for browser and terminal submissions.
+fn select_project(raw: str) -> str {
+    let req = std.json.decode<SelectionRequest>(raw) catch { _ => return rejected("Invalid project request.") }
+    let offer = req.offer
+    if !oid(offer.revision) || (!req.terminal && req.sourceRev != offer.revision) {
+        return rejected("Project snapshot changed. Refresh the project list.")
+    }
+    let key = req.scope
+    if key.is_empty() && offer.project == "Relay code" { key = "markdown" }
+    if key.is_empty() && req.terminal && offer.scopes.len() == 1 { key = offer.scopes[0].id.clone() }
+    for option in offer.scopes {
+        if option.id != key { continue }
+        let grant = Grant { sourceRev: offer.revision.clone(), scope: key.clone(), files: option.files.clone() }
+        let attach = if req.terminal { req.confirmRepository } else { !req.repository.is_empty() }
+        if attach {
+            let .Some(repo) = option.repository else {
+                return rejected("No read-only repository is registered for this scope.")
+            }
+            if !req.terminal && repo.version != req.repository {
+                return rejected("Repository changed. Review the read-only files again.")
+            }
+            grant.repository = repo.version.clone()
+            grant.references = repo.files.clone()
+        }
+        return std.json.encode(grant)
+    }
+    rejected("Choose a registered project scope.")
+}
+
+test "catalog requires the runner and every pinned build input" {
+    let req = RegistrationInput {
+        project: "Relay code", revision: "0123456789abcdef0123456789abcdef01234567",
+        build: false, inputs: ["guide.md"],
+        files: [CatalogFile { path: "guide.md", text: "Hello" }],
+        presets: [CatalogScope { id: "markdown", label: "Guide", files: ["guide.md"], checks: "Docs" }]
+    }
+    assert describe(req).scopes.is_empty()
+    req.build = true
+    assert describe(req).scopes.len() == 1
+    req.inputs.push("package.blood")
+    assert describe(req).scopes.is_empty()
+}
+
+test "selected files are sorted and disjoint from optional references" {
+    let req = RegistrationInput {
+        project: "Workshop", revision: "0123456789abcdef0123456789abcdef01234567", build: false, profile: "files",
+        files: [CatalogFile { path: "z.md", text: "Z" }, CatalogFile { path: "a.md", text: "A" }]
+    }
+    req.references.insert("extra.md","Reference")
+    let offer = describe(req)
+    assert offer.scopes.len() == 1
+    assert offer.scopes[0].files == ["a.md","z.md"]
+    let choice = SelectionRequest {
+        scope: offer.scopes[0].id.clone(), sourceRev: req.revision.clone(), repository: "",
+        terminal: false, confirmRepository: false, offer
+    }
+    let plain = select_project(std.json.encode(choice))
+    assert plain.contains("a.md") && !plain.contains("extra.md")
+    choice.repository = "old"
+    assert select_project(std.json.encode(choice)).contains("Repository changed")
+    choice.repository = ""
+    choice.sourceRev = ""
+    assert select_project(std.json.encode(choice)).contains("snapshot changed")
+    choice.terminal = true
+    choice.confirmRepository = true
+    assert select_project(std.json.encode(choice)).contains("extra.md")
+    choice.scope = "unknown"
+    assert select_project(std.json.encode(choice)).contains("registered project scope")
+    req.references.insert("a.md","Overlap")
+    assert describe(req).scopes.is_empty()
+}

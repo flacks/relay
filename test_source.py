@@ -94,7 +94,7 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 182)
+        self.assertEqual(len(latest), 185)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
@@ -119,6 +119,9 @@ class Source(unittest.TestCase):
             "test_runner.py",
             "native/git/export.blood",
             "native/git/registration.blood",
+            "native/git/catalog.blood",
+            "native/git/repository.blood",
+            "test_catalog.py",
             "native/git/seed.blood",
             "native/git/history.blood",
             "native/git/scope.blood",
@@ -262,7 +265,12 @@ class Source(unittest.TestCase):
             self.assertEqual(written.returncode, 0, written.stderr)
             self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
             with patch.object(host, "SOURCE", host.load_source(bundle)):
-                files = host.pinned_snapshot(git_project.DOCS)
+                grant = host.choose_project(git_project.DOCS, "", revision)
+                files = {
+                    f["path"]: f["text"]
+                    for f in host.SOURCE["files"]
+                    if f["path"] in grant["files"]
+                }
                 self.assertTrue(
                     files, "Keep Relay docs available in the project picker"
                 )

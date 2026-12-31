@@ -181,60 +181,111 @@ def import_transcript(project, title, raw):
     return checked(out.stdout)["task"]
 
 
-def pinned_snapshot(project, scope=""):
-    # A trusted offline export supplies the only project files. Neither a
-    # browser request nor a worker may supply checkout names or contents.
-    if not SOURCE or not re.fullmatch("[0-9a-f]{40}", SOURCE["revision"]):
-        return None
-    if project == git_project.CODE and not os.environ.get("RELAY_BUILD_TOOLS"):
-        return None
-    paths = git_project.pinned_inputs(project)
-    rows = [f for f in SOURCE.get("files", []) if f["path"] in paths]
-    files = {row["path"]: row["text"] for row in rows}
-    if (
-        len(rows) != len(paths)
-        or set(files) != set(paths)
-        or not valid_edit(
-            project, {p: files[p] for p in git_project.writable(project, scope)}, scope
+def registry():
+    # One immutable key covers the current installation. It references the
+    # already loaded strings and changes even for same-pin replacements.
+    rows = (
+        tuple((f["path"], f["text"]) for f in SOURCE.get("files", ())) if SOURCE else ()
+    )
+    bundles = tuple(
+        (
+            name,
+            b["revision"],
+            b["profile"],
+            tuple(b["files"].items()),
+            tuple(b.get("references", {}).items()),
         )
-    ):
-        return None
-    return files
+        for name, b in PROJECT_BUNDLES.items()
+    )
+    revision = SOURCE["revision"] if SOURCE else ""
+    return json.loads(
+        _registry(revision, rows, bundles, bool(os.getenv("RELAY_BUILD_TOOLS")))
+    )
+
+
+@lru_cache(maxsize=1)
+def _registry(revision, rows, bundles, build):
+    # One bounded frame per operator export. Cache only the serialized
+    # projection so callers cannot edit the next request's permissions.
+    entries = {}
+
+    def add(name, rev, files, *, inputs=(), presets=(), profile="", refs=()):
+        entry = project_bundle.request(
+            "catalog",
+            {
+                "project": name,
+                "revision": rev,
+                "build": build,
+                "profile": profile,
+                "files": [{"path": path, "text": text} for path, text in files],
+                "references": dict(refs),
+                "inputs": inputs,
+                "presets": presets,
+            },
+        )
+        if entry["scopes"]:
+            entries[name] = entry
+
+    if rows:
+        code, docs = git_project.CODE, git_project.DOCS
+        add(
+            code,
+            revision,
+            rows,
+            inputs=git_project.pinned_inputs(code),
+            presets=[s.describe(k) for k, s in git_project.SCOPES.items()],
+        )
+        paths = git_project.DOC_PATHS
+        add(
+            docs,
+            revision,
+            ((p, v) for p, v in rows if p in paths),
+            inputs=paths,
+            presets=[
+                {"id": "", "label": docs, "files": paths, "checks": "Markdown checks"}
+            ],
+        )
+    for name, rev, profile, files, refs in bundles:
+        fixed = git_project.EXTERNAL.get(profile)
+        add(
+            name,
+            rev,
+            files,
+            profile=profile,
+            refs=refs,
+            inputs=project_bundle.PROFILES.get(profile, ()),
+            presets=[fixed.describe(profile)] if fixed else [],
+        )
+    return dump(entries)
+
+
+def registered_projects():
+    return [entry for name, entry in registry().items() if name != git_project.DOCS]
+
+
+def choose_project(
+    project, scope, revision="", repository="", *, terminal=False, confirm=False
+):
+    offer = registry().get(project)
+    if not offer:
+        raise ValueError("Project checks or source snapshot unavailable.")
+    return project_bundle.request(
+        "choose",
+        {
+            "offer": offer,
+            "scope": scope,
+            "sourceRev": revision,
+            "repository": repository,
+            "terminal": terminal,
+            "confirmRepository": confirm,
+        },
+    )
 
 
 def repository_version(project, revision, scope, files):
     # A path list alone is not a binding if an offline export is replaced.
     data = dump([project, revision, scope, files])
     return hashlib.sha256(data.encode()).hexdigest()
-
-
-def repository_info(version, files):
-    return {
-        "version": version,
-        "files": list(files),
-        "bytes": sum(len(body.encode()) for body in files.values()),
-    }
-
-
-def repository_candidate(project, revision, scope, targets):
-    if project == git_project.CODE:
-        rows = SOURCE["files"]
-        files = {r["path"]: r["text"] for r in rows if r["path"] not in targets}
-    else:
-        files = PROJECT_BUNDLES[project].get("references", {})
-    if not files:
-        return "", {}
-    files = dict(sorted(files.items()))
-    return repository_version(project, revision, scope, files), files
-
-
-def describe_scope(project, revision, key, scope, targets):
-    info = scope.describe(key)
-    if fits_repository(targets, key):
-        version, extra = repository_candidate(project, revision, key, targets)
-        if version:
-            info["repository"] = repository_info(version, extra)
-    return info
 
 
 def fits_repository(files, scope):
@@ -259,66 +310,6 @@ def check_repository(task, raw):
     raise ValueError("The saved repository snapshot is unavailable.")
 
 
-def available_scopes():
-    result = []
-    for key, scope in git_project.SCOPES.items():
-        snapshot = pinned_snapshot(git_project.CODE, key)
-        if snapshot:
-            targets = {path: snapshot[path] for path in scope.files}
-            result.append(
-                describe_scope(
-                    git_project.CODE, SOURCE["revision"], key, scope, targets
-                )
-            )
-    return result
-
-
-def bundle_key(bundle):
-    if bundle["profile"] == "ranges":
-        return project_bundle.ranges_scope(bundle["files"])
-    if bundle["profile"] == "files":
-        return project_bundle.files_scope(bundle["files"])
-    return bundle["profile"]
-
-
-def available(bundle):
-    return bundle["profile"] in project_bundle.SELECTED_PROFILES or bool(
-        os.environ.get("RELAY_BUILD_TOOLS")
-    )
-
-
-def registered_projects():
-    """The catalog discloses file names and test policy, never source text."""
-    scopes = available_scopes()
-    result = []
-    if scopes:
-        result.append(
-            {
-                "project": git_project.CODE,
-                "revision": SOURCE["revision"],
-                "scopes": scopes,
-            }
-        )
-    for project, bundle in PROJECT_BUNDLES.items():
-        if available(bundle):
-            key = bundle_key(bundle)
-            scope = git_project.task_scope(
-                {"project": project, "scope": key}, bundle["files"]
-            )
-            result.append(
-                {
-                    "project": project,
-                    "revision": bundle["revision"],
-                    "scopes": [
-                        describe_scope(
-                            project, bundle["revision"], key, scope, bundle["files"]
-                        )
-                    ],
-                }
-            )
-    return result
-
-
 def valid_edit(project, files, scope=""):
     limit = project_bundle.MAX_SOURCE
     if git_project.ranged(scope):
@@ -333,9 +324,8 @@ def valid_edit(project, files, scope=""):
 
 
 def registration_matches(t, bundle, files):
-    if not bundle or not available(bundle):
-        return False
-    if bundle_key(bundle) != (t.get("registration") or t["scope"]):
+    offer = registry().get(t["project"]) if bundle else None
+    if not offer or offer["scopes"][0]["id"] != (t.get("registration") or t["scope"]):
         return False
     if t.get("registration"):
         # Keep access pinned to the original grant. Withdrawing a reference
@@ -448,29 +438,20 @@ def prepare(
     ) <= 240:
         raise ValueError("Choose a project and a short task title.")
     files = PROJECTS.get(project)
-    if bundle is not None:
-        if not available(bundle):
-            raise ValueError("Project checks unavailable.")
-        if scope != bundle_key(bundle) or source_rev != bundle["revision"]:
-            raise ValueError("Project snapshot changed. Refresh the project list.")
-    elif project == git_project.CODE:
-        scope = scope or git_project.DEFAULT_SCOPE
-        if scope not in git_project.SCOPES:
-            raise ValueError("Choose a registered Relay code scope.")
-    elif scope:
-        raise ValueError("Select a scope only when creating a code task.")
     if tracked:
-        snapshot = (
-            bundle["files"] if bundle is not None else pinned_snapshot(project, scope)
-        )
-        if not snapshot or (bundle is None and SOURCE["revision"] != source_rev):
-            raise ValueError("Source snapshot changed. Reload the board.")
-        files = {
-            path: snapshot[path]
-            for path in git_project.writable(project, scope, snapshot)
-        }
-    elif source_rev:
-        raise ValueError("This project has no source snapshot.")
+        grant = choose_project(project, scope, source_rev, repository)
+        scope = grant["scope"]
+        if bundle is not None:
+            snapshot = bundle["files"]
+            extras = bundle.get("references", {})
+        else:
+            extras = {f["path"]: f["text"] for f in SOURCE["files"]}
+            snapshot = {
+                path: extras[path] for path in git_project.pinned_inputs(project)
+            }
+        files = {path: snapshot[path] for path in grant["files"]}
+    elif scope or repository or source_rev:
+        raise ValueError("Select a registered project for source or repository access.")
     request = {
         **(assignment or adapters.DEFAULT),
         "project": project,
@@ -481,17 +462,11 @@ def prepare(
     if investigation:
         info, files, key = investigation
         request.update(key=key, investigation=dump(info))
-    if tracked and not valid_edit(project, files, scope):
-        raise ValueError("These files do not match the selected scope.")
     if repository:
-        if not scope or not tracked or not fits_repository(files, scope):
-            raise ValueError(
-                "Repository access requires a registered scope within its byte limit."
-            )
-        version, extra = repository_candidate(project, source_rev, scope, files)
-        if not extra or version != repository or files.keys() & extra.keys():
-            raise ValueError("Repository changed. Review the read-only files again.")
-        request.update(repository=version, references=dump(extra))
+        request.update(
+            repository=grant["repository"],
+            references=dump({p: extras[p] for p in grant["references"]}),
+        )
     if tracked or project in git_project.REGISTERED:
         request["base"] = git_project.seed(
             DB.parent, project, source_rev, snapshot, scope
@@ -1287,22 +1262,19 @@ def command(data):
             data["expectedScope"] = scope
     elif data["op"] == "add":
         name = data["project"]
-        if bundle := PROJECT_BUNDLES.get(name):
-            data["sourceRev"] = bundle["revision"]
-            data.setdefault("scope", bundle_key(bundle))
-        if name in git_project.PINNED and pinned_snapshot(name, data.get("scope", "")):
-            data["sourceRev"] = SOURCE["revision"]
-        if repository:
-            key = data.get("scope", git_project.DEFAULT_SCOPE)
-            for project in registered_projects():
-                if project["project"] == name:
-                    for item in project["scopes"]:
-                        if item["id"] == key and "repository" in item:
-                            data["repository"] = item["repository"]["version"]
-            if not data.get("repository"):
-                raise ValueError(
-                    "No read-only repository is registered for this scope."
-                )
+        if "scope" in data and not data["scope"]:
+            raise ValueError("Select an available scope when creating a code task.")
+        if name in git_project.PINNED or name in PROJECT_BUNDLES:
+            grant = choose_project(
+                name, data.get("scope", ""), terminal=True, confirm=repository
+            )
+            data["sourceRev"] = grant["sourceRev"]
+            if grant["scope"]:
+                data["scope"] = grant["scope"]
+            if repository:
+                data["repository"] = grant["repository"]
+        elif repository:
+            raise ValueError("No read-only repository is registered for this scope.")
     return data
 
 
@@ -1483,9 +1455,7 @@ def task_view(tid, before):
             t, files, inputs = resolve_project(frame)
             scope = git_project.scope_info(t, files)
             if t.get("repository"):
-                scope["repository"] = repository_info(
-                    t["repository"], check_repository(t, frame["repository"])
-                )
+                scope["repository"] = json.loads(frame["repository"])
             frame = receive(dict(inputs, scope=scope))
         if frame.get("op") != "done" or not isinstance(frame.get("view"), dict):
             raise BoardUnavailable
@@ -1545,7 +1515,7 @@ def read(path, before=2**63 - 1):
         )
         registered = registered_projects()
         pinned = {row["project"]: row["revision"] for row in registered}
-        if pinned_snapshot(git_project.DOCS):
+        if git_project.DOCS in registry():
             pinned[git_project.DOCS] = SOURCE["revision"]
         scopes = next(
             (row["scopes"] for row in registered if row["project"] == git_project.CODE),
@@ -1670,7 +1640,7 @@ def serve_request(
         elif op == "projects":
             result = registered_projects()
         elif op == "scopes":
-            result = available_scopes()
+            result = registry().get(git_project.CODE, {}).get("scopes", [])
         elif op == "inspect":
             output = inspect_task(task_id, json.loads(body))
             result = "".join(ch for ch in output if ch.isprintable() or ch in "\n\t")

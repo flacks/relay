@@ -40,7 +40,7 @@ class Checkout(unittest.TestCase):
             "Workshop",
             "Update the guide and settings",
             source_rev=bundle["revision"],
-            scope=host.bundle_key(bundle),
+            scope=host.registered_projects()[0]["scopes"][0]["id"],
         )
         self.task["edit"] = True
         self.repo = project.task_repository(self.state, self.task)

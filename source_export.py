@@ -39,6 +39,7 @@ BASE_FILES = [
     "library.blood",
     "test_rebase.py",
     "test_personal.py",
+    "test_mcp.py",
     "test_refresh.py",
     "test_integration.py",
     "test_rebase_git.py",

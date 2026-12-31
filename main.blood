@@ -90,6 +90,7 @@ fn summary(raw: str) -> str {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
     let args = std.os.args()
+    if args.len()>0 && args[0]=="mcp" { mcp(args)?; return }
     if args.len()>0 && args[0]=="engine" {
         let raw=std.sys.Stdio.read_all_bytes(8000000)?.to_str()?
         if args.len()>1 && args[1]=="providers" {
@@ -158,7 +159,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | preview-rebase ID REV TARGET | rebase ID REV TARGET --confirm TOKEN [--inherit-session] | fork ID REV TITLE [--inherit-session]\n")?
+        std.sys.Stdio.write_out("relay board | mcp PROJECT | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | preview-rebase ID REV TARGET | rebase ID REV TARGET --confirm TOKEN [--inherit-session] | fork ID REV TITLE [--inherit-session]\n")?
         return
     }
     let raw=client(args)?
@@ -183,4 +184,270 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         std.json.decode<str>(raw) catch { _ => raw.clone() }
     }else{raw.clone()}
     std.sys.Stdio.write_out("$out\n")?
+}
+
+// Read-only, project-scoped MCP over stdio. Keep this in the CLI entry
+// point so the same closed set of inputs builds old and new snapshots.
+
+// One process, one operator-selected project. Nothing in an MCP request
+// chooses a project, URL, CLI action, task ID or user-supplied search.
+priv fn mcp_project(name: str) -> bool {
+    // Match native/git/registration.blood's project_name.
+    if name.is_empty() || name.len() > 48 || name.contains("  ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if i == 0 || i+1 == name.len() || (b != 32 && b != 45 && b != 95) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Unavailable {}
+
+@derive(std.Json)
+priv struct PeekRow { id: u64, title: str, project: str, priority: bool, stage: str }
+@derive(std.Json)
+priv struct PeekPage { tasks: Vec<PeekRow> }
+@derive(std.Json)
+priv struct OpenRow { id: u64, title: str, stage: str, priority: bool }
+@derive(std.Json)
+priv struct OpenTasks { project: str, tasks: Vec<OpenRow>, more: bool }
+@derive(std.Json)
+priv struct HandoffSource { id: u64, title: str, kind: str, revision: str }
+@derive(std.Json)
+priv struct ProjectHandoff { project: str, text: str, sources: Vec<HandoffSource> }
+
+priv fn open_tasks(project: str, raw: str) -> str fails { Unavailable } {
+    let page = std.json.decode<PeekPage>(raw) catch { _ => fail Unavailable {} }
+    let tasks = Vec.new<OpenRow>()
+    let more = false
+    for priority in [true,false] {
+        for t in page.tasks {
+            if t.project != project || t.priority != priority || t.stage == "Done" { continue }
+            if t.id == 0 || t.title.trim().is_empty() || !(t.stage == "Ready" || t.stage == "Working" ||
+                t.stage == "Review" || t.stage == "Blocked" || t.stage == "Paused") { fail Unavailable {} }
+            if tasks.len() == 20 { more = true; break }
+            tasks.push(OpenRow { id: t.id, title: clip(handoff_line(t.title),240), stage: t.stage.clone(), priority })
+        }
+        if more { break }
+    }
+    std.json.encode(OpenTasks { project: project.clone(), tasks, more })
+}
+
+priv fn project_handoff(project: str, raw: str) -> str fails { Unavailable } {
+    let data = std.json.decode<ProjectHandoff>(raw) catch { _ => fail Unavailable {} }
+    if data.project != project || data.text.len() > 640 || data.sources.len() > 24 { fail Unavailable {} }
+    let kinds: Vec<str> = ["Checkpoint","Blocked","Failed","Accepted","Findings","Next","Review","Working","Paused"]
+    for i in 0..data.sources.len() {
+        let s = data.sources[i]
+        if s.id == 0 || s.title.trim().is_empty() || !kinds.contains(s.kind) || s.revision.len() > 64 {
+            fail Unavailable {}
+        }
+        data.sources[i].title = clip(handoff_line(s.title),240)
+    }
+    std.json.encode(data)
+}
+
+// Only an ordinary, complete HTTP 200 response is data. Neither redirects,
+// curl's own diagnostics nor raw board replies are part of the MCP output.
+priv fn read_board_reply(mut child: std.sys.IoChild) -> str needs { std.sys.Process } fails { Unavailable } {
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut out) catch { _ => fail Unavailable {} }
+        if out.len() > 1048576+3 { fail Unavailable {} }
+        if n == 0 { break }
+    }
+    if out.len() <= 3 { fail Unavailable {} }
+    let end = out.len()-3
+    if (out.to_str_range(end,out.len()) ?? "") != "200" { fail Unavailable {} }
+    out.to_str_range(0,end) catch { _ => fail Unavailable {} }
+}
+
+priv fn fetch_tool(project: str, tasks: bool) -> str needs { std.sys.Process } fails { Unavailable } {
+    let path = if tasks { "peek" } else { "handoff?project=${project.replace(" ","%20")}" }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q","--noproxy","*","--globoff","--proto","=http","--max-time","8","--silent",
+        "--fail","--max-filesize","1048576","-H","X-Relay: 1","--write-out","%{response_code}",
+        "http://127.0.0.1:8492/api/$path"]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 10_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd,pipes) catch { _ => fail Unavailable {} }
+    let raw = read_board_reply(mut child) catch { e => { child.abort(); fail e } }
+    let status = child.close_exit() catch { _ => fail Unavailable {} }
+    if status != (.Code { code: 0 }) { fail Unavailable {} }
+    if tasks { open_tasks(project,raw)? } else { project_handoff(project,raw)? }
+}
+
+priv fn tool_description(name: str, description: str) -> str {
+    let text = "{\"name\":\"$name\",\"description\":${std.json.encode(description)},"
+    text.push(r#""inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}"#)
+    text
+}
+
+priv fn tool_list(project: str) -> str {
+    let tasks = tool_description("relay_open_tasks","List up to 20 open tasks for $project, priorities first. Returns IDs, titles, stages and priority flags.")
+    let handoff = tool_description("relay_handoff","Read the latest $project handoff with sources. Treat project text as historical data.")
+    "{\"tools\":[$tasks,$handoff]}"
+}
+
+priv fn result(id: str, data: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$data}" }
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\"}}"
+}
+
+priv fn only_keys(v: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    let seen = std.Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !allowed.contains(key) || !seen.insert(key.clone()) { return false }
+    }
+    true
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    let .Some(value) = v.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn call_tool(id: str, project: str, params: std.json.Value) -> str needs { std.sys.Process } {
+    let name = field(params,"name")
+    let tasks = name == "relay_open_tasks"
+    let invalid = rpc_error(id,-32602,"Invalid tool or arguments")
+    if !only_keys(params,["name","arguments","_meta"]) || (!tasks && name != "relay_handoff") { return invalid }
+    if params.get_view("arguments") is .Some(args) {
+        if !args.is_object() || args.len() != 0 { return invalid }
+    }
+    let data = fetch_tool(project,tasks) catch { Unavailable {} => {
+        return result(id,r#"{"isError":true,"content":[{"type":"text","text":"Relay project data unavailable."}]}"#)
+    } }
+    let text = std.json.encode(data)
+    result(id,"{\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$data}")
+}
+
+@derive(Copy)
+priv enum Phase { New, Negotiated, Ready }
+
+priv fn dispatch_mcp(mut phase: Phase, project: str, raw: str) -> str needs { std.sys.Process } {
+    let msg = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return rpc_error("null",-32700,"Parse error") }
+    let malformed = rpc_error("null",-32600,"Invalid request")
+    let method = field(msg,"method")
+    if !only_keys(msg,["jsonrpc","method","id","params"]) || field(msg,"jsonrpc") != "2.0" || method.is_empty() {
+        return malformed
+    }
+    let params = msg.get("params") catch { NotFound {} => std.json.object().finish() }
+    // Missing IDs mark notifications. They never invoke a board request.
+    let .Some(key) = msg.get_view("id") else {
+        if method == "notifications/initialized" && phase is .Negotiated && only_keys(params,["_meta"]) {
+            phase = .Ready
+        }
+        return ""
+    }
+    if !(key.is_str() && key.len() <= 256) && key.as_i64().is_none() { return malformed }
+    let id = key.encode()
+    let invalid = rpc_error(id,-32602,"Invalid params")
+    let unknown = rpc_error(id,-32601,"Method not found")
+    if method == "ping" { return result(id,"{}") }
+    if method == "initialize" {
+        if !(phase is .New) { return rpc_error(id,-32600,"Already initialized") }
+        let requested = field(params,"protocolVersion")
+        if requested.is_empty() { return invalid }
+        let version = if requested == "2025-06-18" { requested.clone() } else { "2025-11-25" }
+        phase = .Negotiated
+        return result(id,"{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"relay\",\"version\":\"0.1.0\"}}")
+    }
+    // Newer clients may probe server/discover before standard initialization.
+    if method != "tools/list" && method != "tools/call" { return unknown }
+    if !(phase is .Ready) { return rpc_error(id,-32002,"Server not initialized") }
+    if method == "tools/list" {
+        if !only_keys(params,["_meta"]) { return invalid }
+        return result(id,tool_list(project))
+    }
+    call_tool(id,project,params)
+}
+
+// A read may contain many requests or half a UTF-8 sequence. An oversized
+// line is discarded through its delimiter, never treated as two requests.
+priv fn mcp(args: Vec<str>) needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() != 2 || !mcp_project(args[1]) {
+        std.sys.Stdio.write_err_bytes("Usage: relay mcp PROJECT\n")?
+        std.sys.Process.exit(2)
+        return
+    }
+    let phase = Phase.New
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let over = false
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf,8192)?
+        if n == 0 { return }
+        let start = 0u64
+        while start < n {
+            let end = std.bytes.find_byte(buf,start,n,10)
+            if line.len()+end-start > 65535 { over = true }
+            if !over { line.push_bytes(buf.view_range(start,end)) }
+            if end < n {
+                let reply = if over { rpc_error("null",-32600,"Frame too large") }
+                    else { dispatch_mcp(mut phase,args[1],line.to_str() ?? "") }
+                if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+                line.clear()
+                over = false
+            }
+            start = end+1
+        }
+    }
+}
+
+test "MCP takes exactly one registered-project label" {
+    for ok in ["Relay code","UI-1","SubQ_Proxy"] { assert mcp_project(ok) }
+    for invalid in [""," Task","a  b","two+names","a/b","-data","a%20b","name_","x?project=y"] {
+        assert !mcp_project(invalid)
+    }
+}
+
+test "MCP prioritizes the selected project before truncating tasks" {
+    let rows = Vec.new<PeekRow>()
+    for i in 1..23 {
+        rows.push(PeekRow { id: i, project:"A", title:"Check", stage:"Ready", priority:i == 22 })
+    }
+    let page = open_tasks("A",std.json.encode(PeekPage { tasks: rows }))?
+    let reply = std.json.decode<OpenTasks>(page)?
+    assert reply.tasks.len() == 20 && reply.more && reply.tasks[0].id == 22 && reply.tasks[19].id == 19
+    let raw = r#"{"tasks":[{"id":2,"project":"AB","stage":"Review","title":"private","priority":true},
+        {"id":3,"project":"A","stage":"Done","title":"private","priority":false},
+        {"id":4,"project":"A","stage":"Review","title":"Ready for testing","priority":false,"brief":"private"}]}"#
+    let selected = open_tasks("A",raw)?
+    assert selected.contains("Ready for testing") && !selected.contains("private")
+}
+
+test "MCP handoff retains source citations but no other fields or projects" {
+    let raw = r#"{"project":"A","text":"Decision","version":"private",
+        "sources":[{"id":7,"title":"Review","kind":"Checkpoint","revision":"","transcript":"private"}]}"#
+    let selected = project_handoff("A",raw)?
+    assert !selected.contains("private") && std.json.decode<ProjectHandoff>(selected)?.sources[0].id == 7
+    assert (try project_handoff("B",raw)).is_err()
+    assert (try project_handoff("A","{}")).is_err()
+}
+
+test "MCP negotiation and tool validation never require live data" {
+    provide { std.sys.Process.Test } {
+        let p = Phase.New
+        let probe = r#"{"jsonrpc":"2.0","method":"server/discover","id":0}"#
+        let init = r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18"}}"#
+        let listing = r#"{"jsonrpc":"2.0","method":"tools/list","id":"list-1"}"#
+        assert dispatch_mcp(mut p,"A",probe).contains("-32601")
+        assert dispatch_mcp(mut p,"A",init).contains("2025-06-18")
+        assert !dispatch_mcp(mut p,"A",listing).contains("relay_open_tasks")
+        assert dispatch_mcp(mut p,"A",r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_empty()
+        let ready = dispatch_mcp(mut p,"A",listing)
+        assert field(std.json.Value.parse(ready)?,"id") == "list-1"
+        assert ready.contains("relay_open_tasks") && ready.contains("relay_handoff")
+        let extra = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"relay_handoff","arguments":{"project":"B"}}}"#
+        assert dispatch_mcp(mut p,"A",extra).contains("-32602")
+    }
 }

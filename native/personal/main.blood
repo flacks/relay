@@ -53,7 +53,7 @@ priv fn parse(raw: str) -> Request fails { Failure } {
     let turn = field(data,"turn")
     let ok = match op {
         "list" => data.len() == 1,
-        "turns" => data.len() == 2 && valid_id(id),
+        "turns" | "tip" => data.len() == 2 && valid_id(id),
         "fork" => data.len() == 3 && valid_id(id) && valid_id(turn),
         _ => false,
     }

@@ -135,7 +135,7 @@ class Personal(unittest.TestCase):
         )
         self.calls = [json.loads(line) for line in trace.read_text().splitlines()]
         allowed = {"launch", "initialize", "initialized", "thread/list", "thread/read"}
-        if op in ("turns", "fork") or send:
+        if op in ("turns", "fork", "tip") or send:
             allowed.add("thread/turns/list")
         if op == "fork":
             allowed.add("thread/fork")
@@ -330,6 +330,43 @@ class Personal(unittest.TestCase):
         }
         self.fixture["turn/start"] = {"turn": {"id": NEW, "status": "inProgress"}}
         return {"id": CHILD, "parent": PARENT, "cutoff": CUT, "text": PROMPT}
+
+    def test_tip_reads_only_the_current_child_metadata(self):
+        self.child_session()
+        self.fixture["tips"][0]["id"] = NEW
+        self.assertEqual(
+            self.ask("tip", id=CHILD),
+            {"id": CHILD, "parent": PARENT, "cutoff": NEW},
+        )
+        (listing,) = self.sent("thread/list")
+        self.assertEqual(listing["includedThreadIds"], [CHILD])
+        self.assertEqual(
+            self.sent("thread/read"), [{"threadId": CHILD, "includeTurns": False}]
+        )
+        self.assertEqual(
+            self.sent("thread/turns/list"),
+            [
+                {
+                    "threadId": CHILD,
+                    "itemsView": "notLoaded",
+                    "limit": 1,
+                    "sortDirection": "desc",
+                }
+            ],
+        )
+
+    def test_tip_requires_a_saved_fork_and_a_completed_latest_turn(self):
+        self.child_session()
+        for fields in ({"id": "invalid"}, {"id": CHILD, "turn": CUT}):
+            self.assertIn("error", self.ask("tip", **fields))
+            self.assertFalse(self.calls)
+        for key in (UNKNOWN, PARENT):
+            self.assertIn("error", self.ask("tip", id=key))
+            self.assertFalse(self.sent("thread/turns/list"))
+        for fields in ({"status": "inProgress"}, {"error": {"message": PRIVATE}}):
+            self.fixture["tips"][0] = {"id": NEW, "status": "completed"} | fields
+            self.assertIn("error", self.ask("tip", id=CHILD))
+            self.assertEqual(len(self.sent("thread/turns/list")), 1)
 
     def test_send_only_on_explicit_channel_after_verifying_child_and_tip_twice(self):
         fields = self.child_session()

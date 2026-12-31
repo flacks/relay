@@ -2905,6 +2905,13 @@ article h2 {
   color: var(--ink);
   font-size: 14px;
 }
+.codex-heading + .codex-compose,
+#codex [data-do="codex-write"] {
+  margin-top: 10px;
+}
+#codex [data-do="codex-verified"] {
+  margin-bottom: 12px;
+}
 .codex-heading span {
   max-height: 4.5em;
   overflow: auto;
@@ -2960,6 +2967,7 @@ article h2 {
   margin: 0;
 }
 #codex-resume,
+#codex-recovery,
 #codex-message {
   width: 100%;
 }
@@ -2972,6 +2980,7 @@ article h2 {
     monospace;
   user-select: all;
 }
+#codex-recovery,
 #codex-message {
   margin: 7px 0;
   font-size: 14px;

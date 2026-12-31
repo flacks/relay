@@ -127,6 +127,7 @@ fn rebase_call(request: RebaseIntent) -> Call fails { BadView } {
 enum CodexIntent {
     List {},
     Turns { id: str },
+    Prepare { id: str },
     Fork { id: str, turn: str, token: str },
     Send { id: str, text: str, token: str },
 }
@@ -144,6 +145,7 @@ priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadVi
             let valid = match req {
                 .List {} => true,
                 .Turns { id } => codex_id(id),
+                .Prepare { id } => codex_id(id),
                 .Fork { id, turn, token } => codex_id(id) && codex_id(turn) && route_hex(token,64),
                 .Send { id, text, token } => codex_id(id) && route_hex(token,64) &&
                     !text.trim().is_empty() && text.len() <= 4096 && !text.contains("\u{0}"),

@@ -142,6 +142,14 @@ fn latest(mut child: std.sys.IoChild, mut w: Wire, id: str) -> str
     turn
 }
 
+priv fn fork_tip(mut child: std.sys.IoChild, mut w: Wire, id: str, parent: str, expected: str) -> str
+    needs { std.sys.Clock } fails { Failure } {
+    if parent.is_empty() { fail Failure {} }
+    let cutoff = latest(mut child,mut w,id)?
+    if !expected.is_empty() && cutoff != expected { fail Failure {} }
+    "{\"id\":\"$id\",\"parent\":\"$parent\",\"cutoff\":\"$cutoff\"}"
+}
+
 fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) -> str
     needs { std.sys.Clock } fails { Failure } {
     let (rows,has_more) = sessions(mut child,mut w,p,job.id)?
@@ -151,6 +159,8 @@ fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) ->
     }
     if rows.len() != 1 || rows[0].id != job.id { fail Failure {} }
     let id = job.id
+    // A follow-up only needs the current completed turn, never its contents.
+    if job.op == "tip" { return fork_tip(mut child,mut w,id,rows[0].parent,"")? }
     let params = "{\"threadId\":\"$id\",\"limit\":12,\"itemsView\":\"summary\",\"sortDirection\":\"desc\"}"
     let page = rpc(mut child,mut w,"thread/turns/list",params)?
     let .List { items } = member(page,"data") else { fail Failure {} }
@@ -178,9 +188,7 @@ fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) ->
     let args = "{\"threadId\":\"$id\",\"lastTurnId\":\"${job.turn}\",\"cwd\":${std.json.encode(cwd)},"
     args.push(r#""sandbox":"read-only","approvalPolicy":"never","ephemeral":false,"excludeTurns":true,"deferGoalContinuation":true,"useSearchMcp":false}"#)
     let fork = fork_result(rpc(mut child,mut w,"thread/fork",args)?,id,cwd)?
-    let cutoff = latest(mut child,mut w,fork)?
-    if cutoff != job.turn { fail Failure {} }
-    "{\"id\":\"$fork\",\"parent\":\"$id\",\"cutoff\":\"$cutoff\"}"
+    fork_tip(mut child,mut w,fork,id,job.turn)?
 }
 
 test "turn summaries expose message text only" {

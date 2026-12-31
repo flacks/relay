@@ -50,14 +50,27 @@ class NativeHost(unittest.TestCase):
             sockets.append(s)
         calls = []
 
+        identity = {"id": child, "parent": source, "cutoff": turn}
+        fork_row = dict(session, id=child, parent=source)
+        child_page = dict(page, id=child, turns=[done])
+
         def reply():
             for index, response in [
-                (0, {"threads": [dict(session, path="private")]}),
+                (0, {"threads": [dict(session, path="private", canSend=True)]}),
                 (0, page),
                 (0, page),
                 (0, page),
-                (0, {"id": child, "parent": source, "cutoff": turn}),
+                (0, identity),
+                (0, identity),
+                (0, {"threads": [fork_row]}),
+                (0, child_page),
+                (0, dict(child_page, turns=[dict(done, id=newer)])),
+                (0, dict(identity, parent=newer)),
+                (0, dict(identity, cutoff=newer)),
+                (0, identity),
+                (0, identity),
                 (1, {"id": child, "turn": newer}),
+                (0, {"threads": [fork_row]}),
             ]:
                 with sockets[index].accept()[0] as conn, conn.makefile("rb") as f:
                     calls.append(json.loads(f.readline()))
@@ -75,18 +88,23 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(self.http("/api/codex", {"op": "list"}, Origin="null")[0], 403)
         for bad in [
             {"op": "resume"},
+            {"op": "tip", "id": child},
+            {"op": "prepare", "id": child, "text": "keep local"},
+            {"op": "prepare", "id": source},
             {"op": "list", "cwd": "/"},
             {"op": "turns", "id": "x"},
             b'{"op":"list","op":"list"}',
         ]:
             self.api("codex", bad, 409)
         listing = self.api("codex", {"op": "list"})
-        self.assertEqual(listing, {"threads": [session], "more": False})
+        self.assertEqual(
+            listing, {"threads": [dict(session, canSend=False)], "more": False}
+        )
 
         def preview():
             data = self.api("codex", {"op": "turns", "id": source})
             token = data.pop("token")
-            self.assertEqual(data, dict(page, more=False))
+            self.assertEqual(data, dict(page, more=False, canSend=False))
             self.assertRegex(token, r"^[a-f0-9]{64}$")
             return token
 
@@ -103,14 +121,36 @@ class NativeHost(unittest.TestCase):
         fork["token"] = preview()
         result = self.api("codex", fork)
         self.api("codex", fork, 409)
-        token = result.pop("token")
-        self.assertEqual(result, {"id": child, "parent": source})
-        self.assertNotEqual(token, fork["token"])
+        self.assertEqual(result, {"id": child, "parent": source, "canSend": True})
+        marker = self.base / f"codex-first-{child}.json"
+        self.assertEqual(json.loads(marker.read_bytes()), identity)
+        prepare = {"op": "prepare", "id": child}
+        token = self.api("codex", prepare)["token"]
+        self.stop()
+        self.start()
         msg = {"op": "send", "id": child, "token": token, "text": "One message"}
+        self.api("codex", msg, 409)
+        self.assertEqual(
+            self.api("codex", {"op": "list"})["threads"], [dict(fork_row, canSend=True)]
+        )
+        request = {"op": "turns", "id": child}
+        opened = self.api("codex", request)
+        self.assertTrue(opened["canSend"])
+        self.api("codex", dict(msg, token=opened["token"]), 409)
+        self.assertFalse(self.api("codex", request)["canSend"])
+        self.api("codex", prepare, 409)
+        self.api("codex", prepare, 409)
+        msg["token"] = self.api("codex", prepare)["token"]
+        other = self.api("codex", prepare)["token"]
+        self.assertNotEqual(msg["token"], other)
         self.api("codex", dict(msg, text=" "), 409)
         self.api("codex", dict(msg, text="x" * 4097), 409)
         self.assertEqual(self.api("codex", msg), {"id": child, "turn": newer})
         self.api("codex", msg, 409)
+        self.api("codex", dict(msg, token=other), 409)
+        self.api("codex", prepare, 409)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.api("codex", {"op": "list"})["threads"][0]["canSend"])
         worker.join(timeout=2)
         self.assertEqual(
             calls,
@@ -118,6 +158,11 @@ class NativeHost(unittest.TestCase):
                 {"op": "list"},
                 *[{"op": "turns", "id": source}] * 3,
                 {"op": "fork", "id": source, "turn": turn},
+                {"op": "tip", "id": child},
+                {"op": "list"},
+                request,
+                request,
+                *[{"op": "tip", "id": child}] * 4,
                 {
                     "op": "send",
                     "id": child,
@@ -125,10 +170,62 @@ class NativeHost(unittest.TestCase):
                     "cutoff": turn,
                     "text": "One message",
                 },
+                {"op": "list"},
             ],
         )
         self.assertFalse(select.select(sockets, [], [], 0)[0])
         self.assertEqual(self.api("board"), board)
+
+    def test_codex_lost_reply_consumes_once_across_windows_and_restart(self):
+        child, source, turn = [f"01234567-89ab-7000-8000-{n:012d}" for n in range(3)]
+        pending = {"id": child, "parent": source, "cutoff": turn}
+        marker = self.base / f"codex-first-{child}.json"
+        marker.write_text(json.dumps(pending))
+        history, sender = [
+            self.enterContext(socket.socket(socket.AF_UNIX)) for _ in range(2)
+        ]
+        for key, s in zip(
+            ("RELAY_PERSONAL_SOCKET", "RELAY_PERSONAL_SEND_SOCKET"), (history, sender)
+        ):
+            self.env[key] = str(self.base / key)
+            s.bind(self.env[key])
+            s.listen()
+            s.settimeout(5)
+        self.start()
+
+        def serve():
+            for _ in range(2):
+                with history.accept()[0] as peer, peer.makefile("rb") as reader:
+                    self.assertEqual(
+                        json.loads(reader.readline()), {"op": "tip", "id": child}
+                    )
+                    peer.sendall(json.dumps(pending).encode() + b"\n")
+            with sender.accept()[0] as peer, peer.makefile("rb") as reader:
+                self.assertEqual(
+                    json.loads(reader.readline()), dict(pending, op="send", text="One")
+                )
+                self.assertFalse(marker.exists())
+                # Lose the acknowledgement after receiving the request.
+
+        prepare = {"op": "prepare", "id": child}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            serving = pool.submit(serve)
+            messages = [
+                {
+                    "op": "send",
+                    "id": child,
+                    "text": "One",
+                    "token": self.api("codex", prepare)["token"],
+                }
+                for _ in range(2)
+            ]
+            results = [pool.submit(self.http, "/api/codex", m) for m in messages]
+            self.assertEqual(sorted(f.result()[0] for f in results), [409, 503])
+            serving.result()
+        self.stop()
+        self.start()
+        self.api("codex", prepare, 409)
+        self.assertFalse(select.select([history, sender], [], [], 0)[0])
 
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

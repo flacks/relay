@@ -31,6 +31,8 @@ When a registered branch advances, select the project and choose **Check for upd
 
 With [personal Codex handoff](native/README.md#personal-codex-handoff) enabled, open **Codex sessions** to find a saved thread, fork a completed turn or copy a resume command. The fork shares the checkout. Sending a question to the new child requires separate confirmation.
 
+Run `relay mcp "Example"` from a [project-scoped MCP client](native/README.md#read-only-mcp-tools) to read open tasks and the latest handoff for Example. The client cannot change the board through these tools.
+
 ## CLI
 
 In another terminal, check models and task revisions.

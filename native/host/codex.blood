@@ -5,7 +5,7 @@ namespace web
 struct CodexTicket { token: str, expires: u64, thread: str, turns: Vec<str>, parent: str = "" }
 
 @derive(std.Json)
-priv struct SessionRow { id: str, project: str, title: str, parent: str, updated: u64 }
+priv struct SessionRow { id: str, project: str, title: str, parent: str, updated: u64, canSend: bool = false }
 @derive(std.Json)
 priv struct Sessions { threads: Vec<SessionRow>, more: bool = false }
 @derive(std.Json)
@@ -26,17 +26,35 @@ priv fn issue_preview(id: str, turns: Vec<str>, parent: str) -> str
     token
 }
 
-priv fn saved_sessions(raw: str) -> std.json.Value fails { Problem } {
+// Only a verified Relay fork creates a pending handoff. The three IDs
+// survive restart. The draft and the short-lived confirmation do not.
+priv fn pending_path(c: Settings, id: str) -> str { "${c.state}/codex-first-$id.json" }
+
+priv fn pending(c: Settings, id: str) -> Option<ForkResult> needs { std.sys.Fs } {
+    if !codex_id(id) || !setting(c,"RELAY_PERSONAL_SEND_SOCKET").starts_with("/") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(pending_path(c,id),512) catch { _ => return .None }
+    let raw = bytes.to_str() catch { _ => return .None }
+    let f = std.json.decode<ForkResult>(raw) catch { _ => return .None }
+    if f.id != id || f.parent == id || !codex_id(f.parent) || !codex_id(f.cutoff) { return .None }
+    .Some(f)
+}
+
+priv fn saved_sessions(c: Settings, raw: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
     let page = std.json.decode<Sessions>(raw) catch { _ => fail unavailable() }
     if page.threads.len() > 50 { fail unavailable() }
-    for item in page.threads {
+    for i in 0..page.threads.len() {
+        let item = page.threads[i]
         if !codex_id(item.id) || (!item.parent.is_empty() && !codex_id(item.parent)) { fail unavailable() }
+        page.threads[i].canSend = match pending(c,item.id) {
+            .Some(f) => item.parent.is_empty() || f.parent == item.parent,
+            .None => false,
+        }
     }
     parse(std.json.encode(page))?
 }
 
-priv fn preview_turns(raw: str, id: str) -> std.json.Value
-    needs { Dispatch, std.sys.Clock, std.sys.Random } fails { Problem } {
+priv fn preview_turns(c: Settings, raw: str, id: str) -> std.json.Value
+    needs { Dispatch, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Problem } {
     let page = std.json.decode<TurnPage>(raw) catch { _ => fail unavailable() }
     if page.id != id || page.turns.len() > 12 { fail unavailable() }
     let turns = Vec.new<str>()
@@ -45,22 +63,50 @@ priv fn preview_turns(raw: str, id: str) -> std.json.Value
         if turn.completed { turns.push(turn.id.clone()) }
     }
     let token = if turns.is_empty() { "" } else { issue_preview(id,turns,"")? }
-    overlay(parse(std.json.encode(page))?,obj([("token",js(token))]))
+    let ready = match pending(c,id) {
+        .Some(f) => !page.turns.is_empty() && page.turns[0].completed && page.turns[0].id == f.cutoff,
+        .None => false,
+    }
+    overlay(parse(std.json.encode(page))?,obj([("token",js(token)),("canSend",flag(ready))]))
 }
 
-// Only a successful fork grants one send. A history view can never mint
-// this permission, even when the viewed session is itself an older fork.
+priv fn prepare_message(c: Settings, socket: str, id: str) -> std.json.Value
+    needs { Dispatch, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let changed = invalid("Reopen this fork. Check its latest turn before continuing in Codex.")
+    let .Some(f) = pending(c,id) else { fail changed }
+    let request = obj([("op",js("tip")),("id",js(id))])
+    let .Some(raw) = bridge.checkout_request(socket,dump(request)) else { fail unavailable() }
+    let tip = std.json.decode<ForkResult>(raw) catch { _ => fail changed }
+    if tip.id != id || tip.parent != f.parent || tip.cutoff != f.cutoff { fail changed }
+    let token = issue_preview(id,[f.cutoff.clone()],f.parent)?
+    obj([("id",js(id)),("token",js(token))])
+}
+
+// Two windows can preview the same child. Consume its marker durably
+// before dispatch, even if the sender's acknowledgement is lost.
+priv fn consume(c: Settings, id: str, ticket: CodexTicket) needs { std.sys.Fs } fails { Problem } {
+    let guard = lock(c,"codex-first")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let stale = invalid("This first message was already claimed. Check the child in Codex.")
+    let .Some(f) = pending(c,id) else { fail stale }
+    if f.parent != ticket.parent || f.cutoff != ticket.turns[0] { fail stale }
+    let path = pending_path(c,id)
+    std.sys.Fs.write_durable(path,"{}",.Stable) catch { _ => fail unavailable() }
+    std.sys.Fs.remove(path) catch { _ => {} }
+}
+
 priv fn first_message(c: Settings, id: str, intent: std.json.Value) -> std.json.Value
-    needs { Dispatch, std.os.Libc, std.sys.Clock } fails { Problem } {
+    needs { Dispatch, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem } {
     let socket = setting(c,"RELAY_PERSONAL_SEND_SOCKET")
     if !socket.starts_with("/") { fail invalid("Sending is disabled.") }
-    let expired = invalid("This handoff expired. Continue the child in Codex.")
+    let expired = invalid("Message not sent. Preview again to renew confirmation.")
     let .Some(ticket) = Dispatch.take_codex(field(intent,"token")) else { fail expired }
     if ticket.thread != id || ticket.parent.is_empty() || ticket.turns.len() != 1 ||
         std.sys.Clock.now() >= ticket.expires { fail expired }
+    consume(c,id,ticket)?
     let packet = overlay(pick(intent,["op","id","text"]),obj([
         ("parent",js(ticket.parent)),("cutoff",js(ticket.turns[0]))]))
-    let uncertain = invalid("Send not confirmed. Check the child in Codex before sending again.")
+    let uncertain = Problem { status: 503, message: "Send not confirmed. Check the child in Codex before sending again." }
     let .Some(raw) = bridge.checkout_request(socket,dump(packet)) else { fail uncertain }
     let ack = std.json.decode<StartedTurn>(raw) catch { _ => fail uncertain }
     if ack.id != id || !codex_id(ack.turn) || ack.turn == ticket.turns[0] { fail uncertain }
@@ -68,11 +114,12 @@ priv fn first_message(c: Settings, id: str, intent: std.json.Value) -> std.json.
 }
 
 fn codex_session(c: Settings, intent: std.json.Value) -> std.json.Value
-    needs { Dispatch, std.sys.Random, std.os.Libc, std.sys.Clock } fails { Problem } {
+    needs { Dispatch, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem } {
     let socket = setting(c,"RELAY_PERSONAL_SOCKET")
     if !socket.starts_with("/") { fail invalid("Personal Codex sessions are disabled.") }
     let op = field(intent,"op")
     let id = field(intent,"id")
+    if op == "prepare" { return prepare_message(c,socket,id)? }
     if op == "send" { return first_message(c,id,intent)? }
     if op == "fork" {
         let stale = invalid("Reopen the session and choose a completed turn.")
@@ -86,14 +133,17 @@ fn codex_session(c: Settings, intent: std.json.Value) -> std.json.Value
         if op == "fork" { fail uncertain }
         fail unavailable()
     }
-    if op == "list" { return saved_sessions(raw)? }
-    if op == "turns" { return preview_turns(raw,id)? }
+    if op == "list" { return saved_sessions(c,raw)? }
+    if op == "turns" { return preview_turns(c,raw,id)? }
     let child = std.json.decode<ForkResult>(raw) catch { _ => fail uncertain }
     if !codex_id(child.id) || child.id == id || child.parent != id || child.cutoff != field(intent,"turn") {
         fail uncertain
     }
-    let token = if setting(c,"RELAY_PERSONAL_SEND_SOCKET").starts_with("/") {
-        issue_preview(child.id,[child.cutoff.clone()],id)?
-    } else { "" }
-    obj([("id",js(child.id)),("parent",js(id)),("token",js(token))])
+    let enabled = setting(c,"RELAY_PERSONAL_SEND_SOCKET").starts_with("/")
+    if enabled {
+        let guard = lock(c,"codex-first")?
+        defer std.sys.Fs.Lock.release(move guard)
+        std.sys.Fs.write_durable(pending_path(c,child.id),std.json.encode(child),.Stable) catch { _ => fail uncertain }
+    }
+    obj([("id",js(child.id)),("parent",js(id)),("canSend",flag(enabled))])
 }

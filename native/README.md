@@ -451,7 +451,9 @@ Open **Codex sessions**. Filter the latest 50 sessions by title or project. Sele
 
 Choose a completed turn and review the cutoff. **Create private fork** asks Codex to save a child with the history through that turn, including earlier tool output. The parent stays intact. Both sessions point at the same checkout. Use a separate Git worktree for parallel edits.
 
-When sending is enabled, the new fork offers one read-only question for ten minutes. Review the text and select **Send to OpenAI** to use the personal Codex account. Choose **Refresh** to check the result. If you lose the reply, check the saved conversation before trying again. The session picker does not create board tasks, run project workers or add anything to shared memory.
+When sending is enabled, a new fork offers one read-only question. Take as long as you need to write it. **Preview message** checks the saved tip and opens a ten-minute window to **Send to OpenAI** using your personal account. If confirmation expires, preview again. Drafts stay in this browser tab while the picker is open. Closing the picker or reloading the page discards them.
+
+To return later, look for **First message** on the child in **Codex sessions**. Relay rechecks the latest turn when you open it. After sending, choose **Refresh** to check the result. If the reply is lost, check the child in Codex before doing anything else. This flow leaves tasks, project workers and shared memory alone.
 
 This optional integration requires a private, single-user board. Anyone with board access can read the selected projects' titles and message excerpts and create forks. Enabling the second socket also lets that person spend the Codex user's model allowance. Leave both unset on a shared board.
 
@@ -467,6 +469,23 @@ Set `RELAY_PERSONAL_SOCKET` to the first listener's path. This helper needs no n
 The browser calls `POST /api/codex` on demand. The history helper checks exact directories and returns recent metadata or bounded excerpts. The board holds random, single-use confirmations in memory for ten minutes. A fork binds the source and a completed turn. A separate send binds the new child, its parent and its saved tip. The sender checks the tip around resume and checks the provider, model, effort, tier and read-only policy before submitting the message. It acknowledges the started turn and waits for completion for up to 275 seconds. A lost reply never causes an automatic resubmission.
 
 These checks cannot lock out a second, independent Codex process. Leave the new child closed elsewhere during the handoff. The helper uses the Codex 0.179 app-server protocol. A personal fork stays in Codex's session store. Relay's SQLite database and the dedicated worker login stay independent.
+
+The board saves only the child, parent and cutoff IDs in a pending `codex-first-*.json` file in its private state directory. Keep these files private. A restart invalidates preview tokens. Preview checks the tip without requesting messages. The board consumes the pending record under lock before contacting the sender. Even two previews or a lost acknowledgement allow at most one dispatch. A fork created outside Relay has no pending record.
+
+### Read-only MCP tools
+
+The `relay mcp PROJECT` command speaks MCP over standard input and output. Configure it only in a checkout allowed to share the selected project's context with the model. For example, put this in a trusted checkout's local `.codex/config.toml` and start a new Codex session there. Replace the executable path and project label with your own. Keep this file out of shared source control.
+
+~~~toml
+[mcp_servers.relay]
+command = "/absolute/path/to/relay"
+args = ["mcp", "Example"]
+enabled_tools = ["relay_open_tasks", "relay_handoff"]
+~~~
+
+The two tools take no arguments. `relay_open_tasks` returns up to 20 open tasks with priority items first. The response includes IDs, titles, stages, priority flags and a `more` flag. `relay_handoff` returns the compact project handoff and its source references. Treat board text as project data. Calling these tools may share it with the active model.
+
+The server reads from the existing board on loopback port 8492 and needs `curl` on its path. It starts no listener, worker or Codex session. A separate MCP process is required for each project. The project selection limits these tools only. Other commands available to the same local user retain their usual access.
 
 ## Strata, SubQ, local embeddings and memory
 

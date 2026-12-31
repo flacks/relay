@@ -142,7 +142,7 @@ class NativeHost(unittest.TestCase):
         key["project"] = "Relay"
         with closing(sqlite3.connect(self.db)) as db:
             db.execute(
-                "UPDATE tasks SET data=json_set(data,'$.project',?) WHERE id=?",
+                "UPDATE tasks SET data=json_set(data,'$.project',?,'$.scope','session') WHERE id=?",
                 (key["project"], key["id"]),
             )
             db.commit()
@@ -374,6 +374,8 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(card["stage"], "Ready")
         self.assertEqual(card["base"], "")
         self.assertEqual(card["scope"], "session")
+        self.assertEqual(self.api(f"task/{card['id']}")["context"], "")
+        self.assertIn("Plan a change", self.api("handoff?project=Relay")["text"])
         action = dict(id=card["id"], rev=card["rev"])
         self.api("action", dict(action, op="start", expectedScope="session"), 409)
         key = dict(project="Relay", owner="a" * 64, id=card["id"])
@@ -846,6 +848,7 @@ exec {binary} "$@"
             gzip.compress(Path(os.environ["RELAY_TEST_SOURCE"]).read_bytes())
         )
         self.env["CREDENTIALS_DIRECTORY"] = str(self.base)
+        self.env["RELAY_TERMINAL_PROJECT"] = "Relay"
         self.start()
         source = self.api("source")
         self.assertEqual(source["revision"], self.api("settings")["source"])
@@ -866,6 +869,8 @@ exec {binary} "$@"
         task = self.api("action", data)
         self.assertEqual(task["stage"], "Ready")
         self.assertEqual(task["worker"], "strata")
+        claim = dict(project="Relay", owner="a" * 64, id=task["id"], rev=task["rev"])
+        self.api("terminal", dict(claim, op="claim"), 409)
         self.assertEqual(self.api("action", data)["id"], task["id"])
         self.api("action", {**data, "refs": [1, 1]}, 409)
         self.api("source/ask", {**question, "revision": "stale"}, 409)

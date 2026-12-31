@@ -96,6 +96,7 @@ class Documentation(unittest.TestCase):
         server.bind(path)
         server.listen()
         server.settimeout(5)
+        expected_task = result["task"]
         for reply in [b"", b'{"OK":1}\n', b'{"OK":true}', b'{"OK":true}\n']:
             send = threading.Thread(target=host.next_alert)
             send.start()
@@ -106,11 +107,13 @@ class Documentation(unittest.TestCase):
                 self.assertTrue(line.endswith(b"\n"))
                 self.assertEqual(json.loads(line), expected)
                 with board.write() as c:
-                    self.assertEqual(board.task(c, 1), result["task"])
+                    self.assertEqual(board.task(c, 1), expected_task)
                 conn.sendall(reply)
             send.join(5)
             self.assertFalse(send.is_alive())
             host.init()
+            # Restart migrates the card but retries the original alert verbatim.
+            expected_task = dict(result["task"], project="Relay", scope="docs")
             if reply != b'{"OK":true}\n':
                 self.assertEqual(
                     host.read("/api/task/1")["previews"][0]["delivery"], "retrying"
@@ -120,7 +123,7 @@ class Documentation(unittest.TestCase):
                     c.execute("UPDATE matrix_outbox SET due=0")
         latest = host.read("/api/task/1")
         self.assertEqual(latest["previews"][0]["delivery"], "sent")
-        self.assertEqual(latest["task"], result["task"])
+        self.assertEqual(latest["task"], expected_task)
         self.assertEqual(latest["events"], result["events"])
         self.assertIsNone(host.next_alert())
 

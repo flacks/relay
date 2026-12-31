@@ -1,0 +1,65 @@
+namespace web
+
+fn import_archive(move c: Settings, project: str, title: str) -> i64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    // Import may race the running board. It must never recover its active
+    // tasks, seed examples or dispatch a provider request.
+    state_path(mut c)?
+    initialize_projects(mut c)?
+    let _ = worker(c,"initialize",obj([]))?
+    let header = prepare(c,obj([("project",js(project)),("text",js(title))]))?
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("${dump(header)}\n")
+    let limit = buf.len() + 7500000
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut buf,limit+1-buf.len()) catch { _ => fail unavailable() }
+        if buf.len() > limit { fail invalid("Choose a JSONL export under 7.5 MB.") }
+        if n == 0 { break }
+    }
+    let guard = lock(c,"write")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let reply = once("${c.root}/relay-worker",[c.db.clone(),"import"],["LANG=C.UTF-8"],30,buf.view_of())?
+    let tid = int_field(member(checked(reply)?,"task"),"id")
+    if tid <= 0 { fail unavailable() }
+    tid
+}
+
+fn inspect_task(c: Settings, tid: i64, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let row = project_snapshot(c,"inspect",tid)?
+    let task = decode_task(field(row,"data"))?
+    let files = parse(field(row,"files"))?
+    check_files(c,task,files)?
+    let inputs = tool_inputs(c,task,files,references(row)?)?
+    let action = field(data,"action")
+    if action == "history" { return js(commit_summary(c,task)?) }
+    if action != "list" && action != "read" && action != "search" { fail invalid("Unknown tool.") }
+    let request = data.clone()
+    if field(task,"repository").is_empty() && !ranged(field(task,"scope")) {
+        if has(data,"end") { fail invalid("End lines require targeted edits or repository access.") }
+        request = omit(request,["offset"])
+    }
+    let snapshot = overlay(task,obj([("stage",js("Working")),("turn",num(1)),("edit",flag(false))]))
+    let decision = engine(c,"",obj([("op",js("answer")),("task",snapshot),("rev",member(task,"rev")),
+        ("text",js(dump(request))),("snapshots",inputs)]))?
+    if field(decision,"effect") != "read" && field(decision,"effect") != "inspect" {
+        fail invalid(field(decision,"text"))
+    }
+    let output = ""
+    for ch in field(decision,"result").chars() {
+        if ch == 9 || ch == 10 || (ch >= 32 && (ch < 127 || ch >= 160) && ch != 173 &&
+            !(ch >= 8203 && ch <= 8207) && !(ch >= 8232 && ch <= 8238) &&
+            !(ch >= 8288 && ch <= 8303) && ch != 65279) {
+            output.push(std.text.from_scalar(ch))
+        }
+    }
+    js(output)
+}
+fn download(c: Settings, call: Call) -> http.Response needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let row = project_snapshot(c,"patch",call.task_id)?
+    let .Some(diff) = approved_patch(c,row,call.oid)?.as_str() else { fail unavailable() }
+    let short = call.oid[0..9].clone()
+    let name = "relay-${call.task_id}-$short.patch"
+    let res = http.Response.text(200,diff).with_header("Content-Disposition","attachment; filename=\"$name\"")
+    protect(move res,"text/x-patch",false,false)
+}

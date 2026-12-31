@@ -1,0 +1,216 @@
+namespace web
+
+// Count bytes, including selected path names, identically to the Git
+// catalog. A scope never authorizes a sibling file by implication.
+priv fn fits_repository(files: std.json.Value, scope: str) -> bool {
+    let total: u64 = 0
+    for path in file_keys(files) { total += path.len() + field(files,path).len() }
+    if ranged(scope) { total <= 131072 } else { total <= 11000 }
+}
+
+fn valid_edit(c: Settings, task: std.json.Value, files: std.json.Value) -> bool needs { std.sys.Process } fails { Problem } {
+    let scope = field(task,"scope")
+    let names = file_keys(files)
+    names.sort()
+    let allowed = writable(c,task,files)?
+    allowed.sort()
+    if names.is_empty() || names != allowed { return false }
+    let ranges = ranged(scope)
+    let total: u64 = 0
+    for path in names {
+        let .Some(text) = member(files,path).as_str() else { return false }
+        if ranges || selected(scope) { total += path.len() }
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b == 127 || (b < 32 && b != 9 && b != 10) { return false }
+        }
+        total += text.len()
+    }
+    if ranges { total <= 131072 } else { total <= 13000 }
+}
+
+fn check_files(c: Settings, task: std.json.Value, files: std.json.Value) needs { std.sys.Process } fails { Problem } {
+    let project = field(task,"project")
+    if project == "Relay docs" || !scope_id(task).is_empty() {
+        if (!field(task,"repository").is_empty() && !fits_repository(files,field(task,"scope"))) ||
+            !valid_edit(c,task,files)? {
+            fail invalid("Saved task files no longer match the project.")
+        }
+    }
+}
+
+fn snapshots(c: Settings, task: std.json.Value, files: std.json.Value, opened: Vec<str>) -> std.json.Value {
+    let name = field(task,"project")
+    let fixed = member(member(c.manifest,"fixed"),name)
+    let inputs = overlay(files,fixed)
+    let rows = Vec.new<std.json.Value>()
+    for path in file_keys(inputs) {
+        rows.push(obj([
+            ("path",js(path)),("text",member(inputs,path)),("opened",flag(opened.contains(path))),
+            ("writable",flag(name != "Relay" && !has(fixed,path)))
+        ]))
+    }
+    array(rows)
+}
+
+// Only the local inspection tools get the repository's extra files.
+// Model packets are still produced by the worker from the active grants.
+fn tool_inputs(c: Settings, task: std.json.Value, files: std.json.Value, references: std.json.Value) -> std.json.Value fails { Problem } {
+    let .List { items } = snapshots(c,task,files,[]) else { fail unavailable() }
+    for path in file_keys(references) {
+        if has(files,path) { fail invalid("Editable and read-only paths must be distinct.") }
+        items.push(obj([("path",js(path)),("text",member(references,path)),("writable",flag(false))]))
+    }
+    .List { items: move items }
+}
+
+priv fn new_title(data: std.json.Value) -> str fails { Problem } {
+    let raw = if has(data,"text") { field(data,"text") } else { field(data,"title") }
+    let title = raw.trim().clone()
+    let length: u64 = 0
+    for ch in title.chars() { length += 1 }
+    if length == 0 || length > 240 { fail invalid("Choose a project and a short task title.") }
+    title
+}
+
+fn prepare(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let name = field(data,"project")
+    let scope = field(data,"scope")
+    let revision = field(data,"sourceRev")
+    let repository = field(data,"repository")
+    let title = new_title(data)?
+    let files = member(projects(c),name)
+    let extra = obj([])
+    let snapshot = std.json.Value.Null
+    let pinned = tracked(c,name)
+    if pinned {
+        let grant = choose_project(c,name,scope,revision,repository,false,false)?
+        scope = field(grant,"scope")
+        let bundle = member(c.bundles,name)
+        let refs = obj([])
+        if !(bundle is .Null) {
+            snapshot = member(bundle,"files")
+            refs = member(bundle,"references")
+        } else {
+            refs = source_files(c.source)?
+            let inputs = if name == "Relay docs" { "docs" } else { "inputs" }
+            snapshot = pick(refs,path_names(member(c.manifest,inputs))?)
+        }
+        files = pick(snapshot,path_names(member(grant,"files"))?)
+        if !repository.is_empty() {
+            let references = pick(refs,path_names(member(grant,"references"))?)
+            extra = obj([("repository",member(grant,"repository")),("references",js(dump(references)))])
+        }
+    } else if files is .Null {
+        fail invalid("Choose a project and a short task title.")
+    } else if !revision.is_empty() || !scope.is_empty() || !repository.is_empty() {
+        fail invalid("Select a registered project for source or repository access.")
+    }
+    let req = overlay(obj([
+        ("project",js(name)),("title",js(title)),("sourceRev",js(revision)),("scope",js(scope)),
+        ("worker",js("openai")),("model",js("gpt-6.3-astra")),("effort",js("medium")),("speed",js("standard"))
+    ]),extra)
+    if pinned || has(member(c.manifest,"projects"),name) {
+        let base = seed(c,req,snapshot)?
+        req = overlay(req,obj([("base",js(base))]))
+    }
+    if has(data,"planRev") {
+        req = overlay(req,obj([("withPlan",flag(true)),("planRev",member(data,"planRev"))]))
+    }
+    overlay(req,obj([("files",js(dump(files)))]))
+}
+
+// This separate entry point accepts only the server's investigation
+// output and selected assignment. A normal create cannot supply either.
+fn prepare_source(c: Settings, data: std.json.Value, info: std.json.Value, files: std.json.Value, assignment: std.json.Value) -> std.json.Value fails { Problem } {
+    if c.source is .Null { fail invalid("No source snapshot.") }
+    let selected = pick(assignment,["worker","model","effort","speed"])
+    overlay(selected,obj([
+        ("title",js(new_title(data)?)),("project",js("Relay")),("sourceRev",js("")),("scope",js("")),
+        ("key",member(data,"key")),("investigation",js(dump(info))),("files",js(dump(files)))
+    ]))
+}
+
+fn fork_source(c: Settings, task: std.json.Value, row: std.json.Value, data: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let name = field(task,"project")
+    let pinned = tracked(c,name)
+    if !pinned && !has(projects(c),name) && name != "Relay" {
+        fail invalid("Choose a project and a short task title.")
+    }
+    let files = parse(field(row,"files"))?
+    if has(c.bundles,name) && !registration_matches(c,task,files) {
+        fail invalid("Project policy changed. Start a new task.")
+    }
+    let scope = field(task,"scope")
+    if scope.is_empty() { scope = scope_id(task) }
+    if pinned && !valid_edit(c,task,files)? {
+        fail invalid("These files do not match the selected scope.")
+    }
+    let refs = ""
+    if !field(task,"repository").is_empty() {
+        if scope.is_empty() || !pinned || !fits_repository(files,scope) {
+            fail invalid("Repository access requires a registered scope within its byte limit.")
+        }
+        refs = field(row,"repository")
+    }
+    obj([
+        ("parent",member(task,"id")),("title",js(field(data,"text").trim())),("project",js(name)),
+        ("scope",js(scope)),("tracked",flag(pinned)),("files",member(row,"files")),("references",js(refs)),
+        ("inheritSession",flag(toggle(data,"inheritSession")))
+    ])
+}
+
+fn expansion(c: Settings, task: std.json.Value, files: std.json.Value, refs: std.json.Value, request: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let name = field(task,"project")
+    let saved = pick(task,["id","project","sourceRev","base","scope","repository","registration"])
+    let bundle = member(c.bundles,name)
+    let registered = if bundle is .Null { "" } else { registered_scope(c,name) }
+    let revision = if bundle is .Null { "" } else { field(member(c.registry,name),"revision") }
+    let originals = overlay(member(bundle,"files"),member(bundle,"references"))
+    let input = obj([
+        ("task",saved),("files",files.clone()),("references",refs.clone()),("registered",js(registered)),
+        ("revision",js(revision)),("originals",originals),("expandable",member(c.manifest,"expandable")),
+        ("presets",member(c.manifest,"presets"))
+    ])
+    git_review(c,task_repository(c,task)?,"scope",overlay(input,pick(request,["paths","reason","pending"])))?
+}
+
+fn decide_scope(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let expected = ["op","id","rev","version"]
+    let invalid_request = invalid("Reopen the task and check the current scope request.")
+    if file_keys(data).len() != expected.len() { fail invalid_request }
+    for key in expected { if !has(data,key) { fail invalid_request } }
+    let approve = field(data,"op") == "approve-scope"
+    if !approve && field(data,"op") != "deny-scope" { fail invalid_request }
+    let action = if approve { "scope" } else { "decline" }
+    let row = worker(c,"snapshot",overlay(data,obj([("op",js(action))])))?
+    let req = overlay(data,pick(row,["data","files","pending"]))
+    if approve {
+        let task = decode_task(field(row,"data"))?
+        let files = parse(field(row,"files"))?
+        let refs = parse(field(row,"repository"))?
+        let plan = expansion(c,task,files,refs,pick(row,["pending"]))?
+        req = overlay(req,obj([("references",member(row,"repository"))]))
+        let sources = member(plan,"seed")
+        if !file_keys(sources).is_empty() {
+            let advanced = overlay(task,obj([("scope",member(plan,"key"))]))
+            let base = seed(c,advanced,sources)?
+            req = overlay(req,obj([("base",js(base))]))
+        }
+    }
+    member(worker(c,"scope",req)?,"task")
+}
+
+test "scope keys are pinned to the persisted bit layout or full file fingerprint" {
+    assert ranged("expanded-010001") && !ranged("expanded-000000")
+    assert !ranged("expanded-011012") && !ranged("expanded-1")
+    assert selected("ranges-abcdef0123456789") && !selected("ranges-abcdef012345678")
+    assert !selected("files-../not/a/file") && !ranged("files-abcdef0123456789")
+    assert scope_id(obj([("project",js("Relay code"))])) == "markdown"
+}
+
+test "title uses Unicode length and trim, not raw bytes" {
+    assert new_title(obj([("text",js("  café は  "))]))? == "café は"
+    assert (try new_title(obj([("text",js("  "))]))).is_err()
+}

@@ -11,12 +11,11 @@ The queue puts reviews first, then waiting, ready and working tasks. **Waiting**
 groups blocked and paused tasks. Pinned tasks lead each stage.
 
 Peek refreshes every 20 seconds while visible. Offline, the last view stays
-in memory. Task links work without WebAssembly.
+in memory. If the canvas fails, the list stays usable. The page requires WebAssembly.
 
 Blood groups tasks, pairs tools with output and navigates test comparisons.
 In Learning it prioritizes repeated corrections and checks rule limits.
-The module receives metadata. Titles, rules, search text, tool output and
-sample values stay in the browser. Live updates keep your reading position.
+The page modules handle search and review details in the browser. Live updates keep your reading position.
 
 ## Build
 
@@ -30,7 +29,7 @@ BLOOD_SOURCE=/path/to/blood BLOOD_WASM_LD="$(command -v wasm-ld)" bash peek/buil
 
 The script stages the upstream `ui.web` host and adds one read-only data plane
 for the ordered rows and project list. It writes to `build/peek` or the first
-argument. Keep `BLOOD-LICENSE.txt` with the assets. Only the board and Peek
+argument. Keep `BLOOD-LICENSE.txt` with the assets. Only the HTML pages that load WebAssembly
 allow `'wasm-unsafe-eval'`.
 
 ## Test

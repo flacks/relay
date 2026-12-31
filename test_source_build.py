@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import git_project as project
-import isolated_build as build
 import test_runner
+from testsupport import git_project as project
+from testsupport import isolated_build as build
 
 ROOT = Path(__file__).resolve().parent
 SUITES = ("markdown", "navigation", "context", "source")

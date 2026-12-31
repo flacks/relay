@@ -1,0 +1,166 @@
+namespace page
+
+// The page owns the task text and link targets. Only the metadata required
+// to count and sort tasks crosses into the separate ui.web chart surface.
+@derive(std.Json, std.Eq)
+struct Task { id: u64, title: str, project: str, stage: str, priority: bool = false }
+
+@derive(std.Json)
+struct Snapshot { tasks: Vec<Task> }
+
+@derive(std.Json)
+struct Metric { project: str, stage: str, priority: bool }
+
+@derive(std.Json)
+struct Filter { op: str, value: str = "", tasks: Vec<Metric> = [] }
+
+@derive(std.Json)
+struct Project { name: str, count: u64 }
+
+@derive(std.Json)
+struct Projection {
+    stage: str = ""
+    project: str = ""
+    projects: Vec<Project> = []
+    rows: Vec<u64> = []
+}
+
+struct Model {
+    tasks: Vec<Task> = []
+    loading: bool = false
+    ready: bool = false
+    surface: bool = true
+}
+
+fn show_list(tasks: Vec<Task>, indices: Vec<u64>, stage: str, mut out: Vec<Command>) {
+    let title = if stage.is_empty() { "Open tasks" } else { stage.clone() }
+    text(mut out,"#title","$title · ${indices.len()}")
+    flag(mut out,"#empty","hidden",!indices.is_empty())
+    text(mut out,"#empty",if stage.is_empty() { "All caught up." } else { "No tasks in this stage." })
+    let links = ""
+    for i in indices {
+        if i >= tasks.len() { continue }
+        let id = tasks[i].id
+        let star = if tasks[i].priority { "★ " } else { "" }
+        let status = esc(tasks[i].stage)
+        links.push("<li><a id=\"task-$id\" href=\"/#task/$id/activity\" data-stage=\"$status\">")
+        links.push("<span>$status</span><strong>${esc(tasks[i].title)}</strong>")
+        links.push("<small>$star${esc(tasks[i].project)} · #$id</small></a></li>")
+    }
+    // Stable IDs let the shared browser adapter preserve keyboard focus.
+    emit(mut out,"patch","ul",links)
+}
+
+fn fallback(mut s: Model, mut out: Vec<Command>) {
+    s.surface = false
+    flag(mut out,"#toolbar,#summary","hidden",true)
+    flag(mut out,"#notice","hidden",false)
+    let all = Vec.new<u64>()
+    for i in 0..s.tasks.len() { all.push(i) }
+    show_list(s.tasks,all,"",mut out)
+}
+
+fn render(s: Model, view: Projection, mut out: Vec<Command>) {
+    flag(mut out,"#toolbar,#summary","hidden",false)
+    attr(mut out,"[role=group] button","aria-pressed","false")
+    for stage in ["Review","Waiting","Ready","Working"] {
+        if view.stage == stage { attr(mut out,"button[data-stage=\"$stage\"]","aria-pressed","true") }
+    }
+    let options = "<option value=\"\">All projects · ${s.tasks.len()}</option>"
+    for p in view.projects {
+        let label = esc(p.name)
+        options.push("<option value=\"$label\">$label · ${p.count}</option>")
+    }
+    markup(mut out,"#project",move options)
+    emit(mut out,"value","#project",view.project)
+    flag(mut out,"#reset","disabled",view.stage.is_empty() && view.project.is_empty())
+    show_list(s.tasks,view.rows,view.stage,mut out)
+}
+
+fn sync(mut s: Model, mut out: Vec<Command>) {
+    if !s.surface { fallback(mut s,mut out); return }
+    let action = Filter { op: "snapshot" }
+    for task in s.tasks {
+        action.tasks.push(Metric { project: task.project.clone(), stage: task.stage.clone(), priority: task.priority })
+    }
+    emit(mut out,"surface","",std.json.encode(action))
+}
+
+fn refresh(mut s: Model, e: Signal, mut out: Vec<Command>) {
+    emit(mut out,"timer","","0","update")
+    if e.hidden || s.loading { return }
+    s.loading = true
+    emit(mut out,"fetch","/api/peek","","snapshot")
+}
+
+fn receive(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
+    s.loading = false
+    if !e.hidden { emit(mut out,"timer","","20000","update") }
+    let valid = e.status >= 200 && e.status < 300
+    let snapshot: Option<Snapshot> = if valid { (try std.json.decode_bytes<Snapshot>(data)).ok() } else { .None }
+    let .Some(response) = snapshot else {
+        text(mut out,"[role=status]",if s.ready { "Offline · Last known tasks" } else { "Offline · Retrying…" })
+        toggle(mut out,"[role=status]","stale",true)
+        return
+    }
+    if !s.ready || s.tasks != response.tasks {
+        if s.ready && e.selecting { return }
+        s.tasks = move response.tasks
+        s.ready = true
+        sync(mut s,mut out)
+    }
+    toggle(mut out,"[role=status]","stale",false)
+    emit(mut out,"clock","[role=status]","Updated ")
+}
+
+fn update(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
+    if e.op == "init" || e.op == "visibility" || (e.op == "timer" && e.id == "update") {
+        refresh(mut s,e,mut out)
+    } else if e.op == "response" && e.id == "snapshot" {
+        receive(mut s,e,data,mut out)
+    } else if e.op == "surface-error" { fallback(mut s,mut out) }
+    else if s.ready && s.surface {
+        if e.op == "projection" {
+            let view = std.json.decode_bytes<Projection>(data) catch { _ => { fallback(mut s,mut out); return } }
+            for index in view.rows { if index >= s.tasks.len() { fallback(mut s,mut out); return } }
+            render(s,view,mut out)
+        } else if e.op == "click" && e.id == "reset" {
+            emit(mut out,"surface","",std.json.encode(Filter { op: "reset" }))
+            emit(mut out,"focus","#project")
+        } else if e.op == "change" && e.id == "project" {
+            emit(mut out,"surface","",std.json.encode(Filter { op: "project", value: e.value.clone() }))
+        } else if e.op == "click" && e.meta.contains("stage") {
+            emit(mut out,"surface","",std.json.encode(Filter { op: "stage", value: field(e.meta,"stage") }))
+        }
+    }
+}
+
+test "selection holds the last known text and offline refresh preserves task links" {
+    let s = Model { surface: false }
+    let out = Vec.new<Command>()
+    let response = Signal { op: "response", id: "snapshot", status: 200 }
+    let raw = r#"{"tasks":[{"id":9,"title":"<demo>","stage":"Waiting","project":"A"}]}"#
+    update(mut s,response,raw,mut out)
+    assert s.tasks.len() == 1 && s.ready
+    let encoded = std.json.encode(out)
+    assert encoded.contains("&lt;demo&gt;") && encoded.contains("/#task/9/activity")
+    response.selecting = true
+    update(mut s,response,r#"{"tasks":[]}"#,mut out)
+    assert s.tasks.len() == 1
+    response.status = 503
+    update(mut s,response,[],mut out)
+    assert s.tasks.len() == 1 && std.json.encode(out).contains("Offline")
+}
+
+test "only ordering metadata goes to the canvas and hidden pages wait for visibility" {
+    let s = Model {}
+    let out = Vec.new<Command>()
+    update(mut s,Signal { op: "timer",id: "update", hidden: true },[],mut out)
+    assert !s.loading && !std.json.encode(out).contains("fetch")
+    update(mut s,Signal { op: "visibility" },[],mut out)
+    assert s.loading
+    let response = Signal { op: "response", id: "snapshot", status: 200 }
+    update(mut s,response,r#"{"tasks":[{"id":5,"title":"Private","stage":"Review","project":"A"}]}"#,mut out)
+    let encoded = std.json.encode(out)
+    assert encoded.contains("surface") && encoded.contains("Review") && !encoded.contains("Private")
+}

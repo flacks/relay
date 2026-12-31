@@ -8,8 +8,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-import clients
-import git_project
+from testsupport import clients, git_project
 
 STRATA = "qwen4-35b-a3b"
 MODELS = {
@@ -56,7 +55,7 @@ def _policy(raw):
     # part of the key, never the prompt, endpoint or account details.
     try:
         return subprocess.run(
-            [Path(__file__).resolve().with_name("relay"), "engine", "providers"],
+            [Path(__file__).resolve().parents[1] / "relay", "engine", "providers"],
             input=raw,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

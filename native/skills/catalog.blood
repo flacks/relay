@@ -1,0 +1,155 @@
+namespace relay
+
+// The immutable wire representation is shared by the Git helper, offline
+// export and the board. Revalidate it even when it comes from a local file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SkillFile { path: str, text: str }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SkillSnapshot { revision: str, files: Vec<SkillFile> }
+@derive(std.Json)
+struct SkillInfo { id: str, category: str, name: str, description: str, references: Vec<str> }
+@derive(std.Json)
+struct SkillCatalog { revision: str, skills: Vec<SkillInfo> }
+@derive(std.Json)
+struct LibraryError { message: str }
+struct SkillPath { id: str, path: str }
+
+const SNAPSHOT_BYTES: u64 = 16777216
+const DOCUMENT_BYTES: u64 = 262144
+const SNAPSHOT_COUNT: u64 = 4096
+
+fn skill_oid(id: str) -> bool {
+    if id.len()!=40 {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if !(c>=48 && c<=57 || c>=97 && c<=102) {return false}
+    }
+    true
+}
+
+fn skill_controls(s: str) -> bool {
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c<9 || (c>10 && c<32) || c==127 || (c==194 && i+1<s.len() && s.byte(i+1)<=159) {return true}
+    }
+    false
+}
+
+priv fn skill_name(s: str) -> bool {
+    if s.len()<1 || s.len()>128 {return false}
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 {continue}
+        if i==0 || (c!=45 && c!=46 && c!=95) {return false}
+    }
+    true
+}
+
+fn skill_path(path: str) -> Option<SkillPath> {
+    let parts=path.split("/")
+    let n=parts.len()
+    if n<3 || !skill_name(parts[0]) || !skill_name(parts[1]) {return .None}
+    if n==3 {
+        if parts[2]!="SKILL.md" {return .None}
+    } else {
+        let file=parts[n-1]
+        if parts[2]!="references" || !file.ends_with(".md") || !skill_name(file[0..file.len()-3]) {return .None}
+        for i in 3..n-1 {if !skill_name(parts[i]) {return .None}}
+    }
+    let id="${parts[0]}/${parts[1]}"
+    .Some(SkillPath{id:id.clone(),path:path[id.len()+1..path.len()].clone()})
+}
+
+fn skill_slice(s: str, start: u64, count: u64) -> str {
+    let at:u64=0
+    let index:u64=0
+    while index<start && at<s.len() {
+        at+=std.text.decode_char(s,at).len
+        index+=1
+    }
+    let end=at
+    while index<start+count && end<s.len() {
+        end+=std.text.decode_char(s,end).len
+        index+=1
+    }
+    s[at..end].clone()
+}
+
+fn skill_description(body: str) -> str {
+    let lines=body.replace("\u{2028}","\n").replace("\u{2029}","\n").split("\n")
+    if lines.is_empty() || guide_trim(lines[0])!="---" {return ""}
+    let parts=Vec.new<str>()
+    for i in 1..lines.len() {
+        let line=lines[i]
+        if guide_trim(line)=="---" {break}
+        if line.starts_with("description:") {
+            parts=[guide_trim(line[12..line.len()])]
+        } else if !parts.is_empty() {
+            if !(line.starts_with(" ") || line.starts_with("\t")) {break}
+            parts.push(guide_trim(line))
+        }
+    }
+    if parts.is_empty() {return ""}
+    if parts[0]=="|" || parts[0]==">" || parts[0]=="|-" || parts[0]==">-" {parts[0]=""}
+    let value=guide_trim(std.text.join(parts," "))
+    if value.len()>=2 && value.byte(0)==value.byte(value.len()-1) {
+        if value.byte(0)==39 {value=value[1..value.len()-1].clone().replace("''","'")}
+        else if value.byte(0)==34 {value=value[1..value.len()-1].clone()}
+    }
+    skill_slice(value,0,512)
+}
+
+fn skill_catalog(packet: SkillSnapshot) -> SkillCatalog fails { LibraryError } {
+    if !skill_oid(packet.revision) || packet.files.is_empty() || packet.files.len()>SNAPSHOT_COUNT {
+        fail LibraryError{message:"Invalid skill revision or count."}
+    }
+    let bytes:u64=0
+    let paths=Vec.new<SkillPath>()
+    let descriptions=std.Map.new<str,str>()
+    for row in packet.files {
+        let .Some(entry)=skill_path(row.path) else {fail LibraryError{message:"Invalid Markdown entry."}}
+        if row.path.len()>512 || skill_controls(row.text) {fail LibraryError{message:"Invalid Markdown entry."}}
+        bytes+=row.text.len()
+        if row.text.len()>DOCUMENT_BYTES || bytes>SNAPSHOT_BYTES {fail LibraryError{message:"Duplicate or oversized skill document."}}
+        if entry.path=="SKILL.md" {descriptions.insert(entry.id.clone(),skill_description(row.text))}
+        paths.push(entry)
+    }
+    paths.sort_by {a,b=> if a.id==b.id {a.path.cmp(b.path)} else {a.id.cmp(b.id)} }
+    let skills=Vec.new<SkillInfo>()
+    for i in 0..paths.len() {
+        let entry=paths[i]
+        if i==0 || entry.id!=paths[i-1].id {
+            if entry.path!="SKILL.md" {fail LibraryError{message:"Orphaned skill reference."}}
+            let parts=entry.id.split("/")
+            let description=descriptions.get(entry.id) ?? ""
+            skills.push(SkillInfo{id:entry.id.clone(),category:parts[0].clone(),name:parts[1].clone(),description,references:[]})
+        } else {
+            if entry.path==paths[i-1].path {fail LibraryError{message:"Duplicate or oversized skill document."}}
+            let n=skills.len()
+            skills[n-1].references.push(entry.path.clone())
+        }
+    }
+    SkillCatalog{revision:packet.revision.clone(),skills}
+}
+
+fn skill_index(packet:SkillSnapshot,id:str,path:str) -> Option<u64> {
+    let full="$id/$path"
+    let .Some(entry)=skill_path(full) else {return .None}
+    if entry.path!=path {return .None}
+    for i in 0..packet.files.len() {if packet.files[i].path==full {return .Some(i)}}
+    .None
+}
+
+test "Skill paths allow only guides and nested Markdown references" {
+    assert skill_path("home/nix/SKILL.md") is .Some(_)
+    assert skill_path("home/nix/references/deep/set.md") is .Some(_)
+    assert skill_path("home/nix/references/../other.md") is .None
+    assert skill_path("home/nix/references/.file.md") is .None
+    assert skill_path("home/nix/scripts/run.md") is .None
+}
+test "Descriptions keep folded and single-quoted front matter" {
+    assert skill_description("---\ndescription: >-\n  Get the\n  right file\n---\n")=="Get the right file"
+    assert skill_description("---\ndescription: 'its ''label'''\n---\n")=="its 'label'"
+}

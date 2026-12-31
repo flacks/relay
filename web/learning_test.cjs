@@ -26,6 +26,10 @@ function settings() {
   return {
     peek: true,
     projects: [],
+    guideFeedback: [
+      { task: 13, id: "trial/time", rating: "helpful", line: 2, end: 4,
+        accepted: true, title: "<b>feedback</b>", project: "Clock" },
+    ],
     skills: [
       { ...lesson(1, "Clock", "Suggested", 2), corrections: 2 },
       lesson(2, "Cards"),
@@ -55,7 +59,9 @@ async function exercise(browser, mode) {
     viewport: { width: 1200, height: 810 },
   });
   const data = settings(),
-    errors = [];
+    errors = [],
+    searches = [],
+    actions = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(4500);
   await page.context().route("**/*", (route) => {
@@ -64,19 +70,21 @@ async function exercise(browser, mode) {
     if (origin === site && req.method() === "GET") {
       if (pathname === "/api/board") return route.fulfill({ json: [] });
       if (pathname === "/api/settings") return route.fulfill({ json: data });
-      if (pathname === "/peek/surface.wasm")
+      if (pathname === "/peek/board.wasm")
         return mode === "missing"
           ? route.abort()
+          : mode === "malformed"
+          ? route.fulfill({ body: "invalid module", contentType:"application/wasm" })
           : route.fulfill({
-              path: path.join(peek, "surface.wasm"),
+              path: path.join(peek, "board.wasm"),
               contentType: "application/wasm",
             });
-      if (/^\/peek\/(abi|trap|render|window)\.js$/.test(pathname))
+      if (/^\/peek\/browser\.js$/.test(pathname))
         return route.fulfill({
           path: path.join(peek, path.basename(pathname)),
         });
       if (
-        /^\/(mark\.svg|style\.css|theme\.js|app\.js|providers\.js)?$/.test(
+        /^\/(mark\.svg|style\.css|theme\.js|app\.js)?$/.test(
           pathname,
         )
       )
@@ -88,10 +96,36 @@ async function exercise(browser, mode) {
       origin === site &&
       req.method() === "POST" &&
       pathname === "/api/lesson-guides"
-    )
+    ) {
+      const search = req.postDataJSON();
+      searches.push(search);
       return route.fulfill({
-        json: { revision: data.library.revision, rows: [] },
+        json: {
+          revision: data.library.revision,
+          rows: [
+            { id: "testing/clock", reasons: [search.query || "project"], included: false },
+            { id: "testing/watch", reasons: ["review"], included: true },
+          ],
+        },
       });
+    }
+    if (origin === site && req.method() === "POST" && pathname === "/api/action") {
+      const action = req.postDataJSON();
+      actions.push(action);
+      if (action.op === "related") {
+        data.related.pairs = [];
+        return route.fulfill({ json: { id: 1 } });
+      }
+      if (action.action === "memory")
+        return route.fulfill({ json: { saved: false, preview: "Preview only" } });
+      const rule = data.skills.find((s) => s.id === action.id);
+      if (rule && action.action === "save") {
+        rule.rev++;
+        rule.state = "Suggested";
+        rule.text = action.text;
+      }
+      return route.fulfill({ json: {} });
+    }
     errors.push(req.method() + " " + req.url());
     return route.abort();
   });
@@ -101,36 +135,14 @@ async function exercise(browser, mode) {
   const open = (id) => el('[data-do=skillview][data-id="' + id + '"]').click();
   const rule = el("#rule"),
     picker = el("#lesson-guides");
-  const engine = mode === "blood" ? "blood" : "browser";
   await page.goto(site);
-  await el(
-    '#queue[data-engine="' + (mode === "missing" ? "browser" : "blood") + '"]',
-  ).waitFor();
-  if (mode !== "missing")
-    await page.evaluate((malformed) => {
-      // Exercise the actual module. Inject invalid replies only on learning edits.
-      const real = surface;
-      let op;
-      window.requests = [];
-      surface = {
-        edit(...args) {
-          const input = JSON.parse(args.at(-1));
-          op = input.op;
-          if (op === "learning" || op === "rule") requests.push(input);
-          return real.edit(...args);
-        },
-        projection() {
-          const bytes = real.projection();
-          if (!malformed || !["learning", "rule"].includes(op)) return bytes;
-          const view = JSON.parse(new TextDecoder().decode(bytes));
-          if (op === "learning") view.rows.push(null);
-          else view.enable = "yes";
-          return new TextEncoder().encode(JSON.stringify(view));
-        },
-        close: () => real.close(),
-      };
-    }, mode === "malformed");
-
+  if (mode !== "blood") {
+    await el("#detail").filter({hasText:"Board unavailable"}).waitFor();
+    assert.equal(await el("#list .row").count(), 0);
+    await page.close();
+    return;
+  }
+  const engine = "blood";
   const learning = el('#nav [data-id="Learning"]');
   await learning.click();
   await el("#comparison").waitFor();
@@ -140,6 +152,18 @@ async function exercise(browser, mode) {
   assert.equal(await el("#list .recurring").count(), 3);
   await open(1);
   await el("#lesson-guides[open]").waitFor();
+  const draftLink = el("#lesson-results a");
+  await draftLink.waitFor();
+  assert.equal(await draftLink.getAttribute("href"),
+    "/library/#lesson/1/1/2/" + data.library.revision + "/testing/clock");
+  assert.match(await el("#lesson-results").innerText(), /Already included/);
+  assert.deepEqual(searches, [{ lesson: 1, rev: 1, accepted: 2, query: "" }]);
+  const query = picker.locator("input");
+  await query.fill("midnight <em>rollover</em>");
+  await query.press("Enter");
+  await el("#lesson-results").filter({ hasText: "<em>rollover</em>" }).waitFor();
+  assert.equal(await el("#lesson-results em").count(), 0);
+  assert.equal(searches.at(-1).query, "midnight <em>rollover</em>");
   assert.match(await el(".learning .meta").innerText(), /0\/3 active/);
   assert.ok(await button("enable").isEnabled());
   const trace = [];
@@ -189,12 +213,31 @@ async function exercise(browser, mode) {
   await rule.fill("Private edit");
   assert.ok(await button("memory").isDisabled());
   assert.ok(await button("disable").isDisabled());
-  if (mode !== "missing") {
-    const inputs = await page.evaluate(() => requests);
-    assert.ok(inputs.some((x) => x.op === "learning"));
-    assert.ok(inputs.some((x) => x.op === "rule" && x.bytes === 362));
-    assert.doesNotMatch(JSON.stringify(inputs), /Private|Clock|Cards/);
-  }
+
+  await rule.fill("Private rule 4");
+  await button("memory").click();
+  await el("#memory").filter({ hasText: "Preview only" }).waitFor();
+  assert.deepEqual(actions.at(-1), {
+    op: "skill", action: "memory", id: 4, rev: 1, text: "Private rule 4",
+  });
+  await rule.fill("Review the timestamp.");
+  assert.equal(await el("#memory").innerText(), "");
+  await button("save").click();
+  await el(".learning .meta").filter({ hasText: "Suggested · rev 2" }).waitFor();
+  assert.deepEqual(actions.at(-1), {
+    op: "skill", action: "save", id: 4, rev: 1, text: "Review the timestamp.",
+  });
+  await el("#guide-feedback summary").click();
+  await el("#guide-feedback .feedback-item").waitFor();
+  assert.match(await el("#guide-feedback").innerText(), /Lines 2–4/);
+  assert.equal(await el("#guide-feedback b").count(), 0);
+  await button("compare").click();
+  await el('#comparison [value="right"]').check();
+  await button("suggest").click();
+  await el("#lesson-guides[open]").waitFor();
+  assert.deepEqual(actions.at(-1), {
+    op: "related", left: 8, right: 9, choice: "right",
+  });
   assert.deepEqual(errors, []);
   await page.close();
   return trace;
@@ -206,10 +249,10 @@ async function exercise(browser, mode) {
     args: ["--disable-background-networking", "--disable-sync"],
   });
   try {
-    const actual = await exercise(browser, "blood");
+    await exercise(browser, "blood");
     for (const mode of ["missing", "malformed"])
-      assert.deepEqual(await exercise(browser, mode), actual);
-    console.log("Learning metadata, editor limits and fallback agree.");
+      await exercise(browser, mode);
+    console.log("Learning metadata, editor limits and module failure states passed.");
   } finally {
     await browser.close();
   }

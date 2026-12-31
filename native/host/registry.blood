@@ -1,0 +1,192 @@
+namespace web
+
+fn file_keys(files: std.json.Value) -> Vec<str> {
+    let names = Vec.new<str>()
+    if files is .Object { keys, .. } {
+        for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    }
+    names
+}
+
+fn path_array(names: Vec<str>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for name in names { out.push(js(name)) }
+    array(out)
+}
+
+fn path_names(list: std.json.Value) -> Vec<str> fails { Problem } {
+    let .List { items } = list else { fail unavailable() }
+    let names = Vec.new<str>()
+    for i in 0..items.len() {
+        let .Some(path) = items.get(i).as_str() else { fail unavailable() }
+        names.push(path)
+    }
+    names
+}
+
+fn tracked(c: Settings, name: str) -> bool {
+    name == "Relay code" || name == "Relay docs" || has(c.bundles,name)
+}
+
+fn projects(c: Settings) -> std.json.Value {
+    let examples = obj([
+        ("Sundial",obj([("theme.css",js("/* Clock labels must stay visible in narrow panels. */\n.clock { min-width: 480px; color: #131514; }\n"))])),
+        ("Fieldnotes",obj([("guide.md",js("# Fieldnotes\n\nChanges are reviewed before publishing.\n\n## Install\n\nDownload the archive and run the launcher.\n"))])),
+        ("Canopy",obj([("layout.css",js("/* Mobile layout */\n.card { max-width: 100%; padding: 12px; }\n"))]))
+    ])
+    let fixtures = member(c.manifest,"projects")
+    if setting(c,"RELAY_BUILD_TOOLS").is_empty() { fixtures = pick(fixtures,["Cadence"]) }
+    overlay(examples,fixtures)
+}
+
+// Read only operator-installed files. Credentials may be named without a
+// suffix, so detect gzip by its bytes and enforce both size limits.
+priv fn project_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    let real = std.sys.Fs.resolve(path) catch { _ => fail invalid("Expected a regular project bundle.") }
+    std.sys.Fs.read_regular_bounded_nofollow(real,limit) catch { _ => fail invalid("Invalid or oversized project snapshot.") }
+}
+
+priv fn load_source(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let limit: u64 = 4*1024*1024
+    let bytes = project_bytes(path,limit)?
+    let invalid_snapshot = invalid("Unexpected snapshot format.")
+    if bytes.len() >= 2 && bytes.view_of()[0] == 31 && bytes.view_of()[1] == 139 {
+        let data = std.compress.gzip.decompress(bytes.view_of(),limit) catch { _ => fail invalid_snapshot }
+        bytes = std.bytes.Bytes.from_vec(move data)
+    }
+    let text = bytes.to_str() catch { _ => fail invalid_snapshot }
+    let source = parse(text)?
+    let schema = ["name","files","revision","routes","history"]
+    if file_keys(source).len() != schema.len() || field(source,"name") != "Relay" { fail invalid_snapshot }
+    for key in schema { if !has(source,key) { fail invalid_snapshot } }
+    let .List { items } = member(source,"files") else { fail invalid_snapshot }
+    if items.len() == 0 { fail invalid_snapshot }
+    source
+}
+
+priv fn load_projects(c: Settings, directory: str) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let out = std.json.object()
+    if directory.is_empty() { return out.finish() }
+    let reserved: Vec<str> = ["relay","relay docs","relay code","folio","parcel"]
+    for name in file_keys(projects(c)) { reserved.push(std.text.lower(name)) }
+    let entries = std.sys.Fs.list(directory) catch { _ => fail invalid("Project directory unavailable.") }
+    for entry in entries {
+        if !entry.name.starts_with("relay-project-") { continue }
+        let data = project_bytes("$directory/${entry.name}",786432)?
+        let text = data.to_str() catch { _ => fail invalid("Expected UTF-8 project JSON.") }
+        let request = obj([("text",js(text)),("reserved",path_array(reserved))])
+        let bundle = git_review(c,c.root,"register",request)?
+        let name = field(bundle,"project")
+        reserved.push(std.text.lower(name))
+        out.push(name,bundle)
+    }
+    out.finish()
+}
+
+fn source_files(source: std.json.Value) -> std.json.Value fails { Problem } {
+    let .List { items } = member(source,"files") else { fail unavailable() }
+    let out = std.json.object()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        out.push(field(row,"path"),member(row,"text"))
+    }
+    out.finish()
+}
+
+priv fn catalog(c: Settings, project: str, revision: str, profile: str,
+    files: std.json.Value, references: std.json.Value, inputs: std.json.Value, presets: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let request = obj([
+        ("project",js(project)),("revision",js(revision)),("profile",js(profile)),
+        ("build",flag(!setting(c,"RELAY_BUILD_TOOLS").is_empty())),("files",files.clone()),
+        ("references",references.clone()),("inputs",inputs.clone()),("presets",presets.clone())
+    ])
+    git_review(c,c.root,"catalog",request)?
+}
+
+priv fn catalog_rows(files: std.json.Value) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    for name in file_keys(files) {
+        rows.push(obj([("path",js(name)),("text",member(files,name))]))
+    }
+    array(rows)
+}
+
+// Construct the immutable installation once. File bodies never appear in
+// catalog replies. Each call is a bounded request for exactly one bundle.
+fn initialize_projects(mut c: Settings) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    c.manifest = checked(once("${c.root}/relay-verify",["manifest"],[],8,"")?)?
+    let credentials = setting(c,"CREDENTIALS_DIRECTORY")
+    let path = "$credentials/relay-source"
+    c.source = .Null
+    if !credentials.is_empty() && (std.sys.Fs.exists(path) catch { _ => fail unavailable() }) {
+        c.source = load_source(path)?
+    }
+    let directory = setting(c,"RELAY_PROJECTS_DIR")
+    if directory.is_empty() { directory = credentials }
+    c.bundles = load_projects(c,directory)?
+    let entries = Vec.new<std.json.Value>()
+    if !(c.source is .Null) {
+        let rev = field(c.source,"revision")
+        let rows = member(c.source,"files")
+        entries.push(catalog(c,"Relay code",rev,"",rows,obj([]),member(c.manifest,"inputs"),member(c.manifest,"presets"))?)
+        let docs = member(c.manifest,"docs")
+        let preset = obj([("id",js("")),("label",js("Relay docs")),("files",docs.clone()),("checks",js("Markdown checks"))])
+        let doc_rows = catalog_rows(pick(source_files(c.source)?,path_names(docs)?))
+        entries.push(catalog(c,"Relay docs",rev,"",doc_rows,obj([]),docs,array([preset]))?)
+    }
+    for name in file_keys(c.bundles) {
+        let bundle = member(c.bundles,name)
+        let profile = field(bundle,"profile")
+        let fixed = member(member(c.manifest,"external"),profile)
+        let presets = if fixed is .Null { array([]) } else { array([omit(fixed,["inputs"])]) }
+        let inputs = if fixed is .Null { array([]) } else { member(fixed,"inputs") }
+        let refs = if has(bundle,"references") { member(bundle,"references") } else { obj([]) }
+        entries.push(catalog(c,name,field(bundle,"revision"),profile,catalog_rows(member(bundle,"files")),refs,inputs,presets)?)
+    }
+    let registry = std.json.object()
+    for entry in entries {
+        let .List { items } = member(entry,"scopes") else { fail unavailable() }
+        if items.len() > 0 { registry.push(field(entry,"project"),entry) }
+    }
+    c.registry = registry.finish()
+}
+
+fn registered_projects(c: Settings) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for name in file_keys(c.registry) {
+        if name != "Relay docs" { out.push(member(c.registry,name)) }
+    }
+    array(out)
+}
+
+fn choose_project(c: Settings, name: str, scope: str, revision: str, repository: str, terminal: bool,
+    confirm: bool) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let offer = member(c.registry,name)
+    if offer is .Null { fail invalid("Project checks or source snapshot unavailable.") }
+    git_review(c,c.root,"choose",obj([
+        ("offer",offer),("scope",js(scope)),("sourceRev",js(revision)),("repository",js(repository)),
+        ("terminal",flag(terminal)),("confirmRepository",flag(confirm))
+    ]))?
+}
+
+fn registered_scope(c: Settings, name: str) -> str {
+    if member(member(c.registry,name),"scopes") is .List { items } {
+        if items.len() > 0 { return field(items.get(0),"id") }
+    }
+    ""
+}
+
+fn registration_matches(c: Settings, task: std.json.Value, files: std.json.Value) -> bool {
+    let name = field(task,"project")
+    let bundle = member(c.bundles,name)
+    let registered = registered_scope(c,name)
+    if bundle is .Null || registered.is_empty() { return false }
+    let original = field(task,"registration")
+    if original.is_empty() { return registered == field(task,"scope") }
+    if original != registered { return false }
+    for path in file_keys(files) {
+        if !has(member(bundle,"files"),path) && !has(member(bundle,"references"),path) { return false }
+    }
+    true
+}

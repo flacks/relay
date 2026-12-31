@@ -5,9 +5,9 @@ import socket
 import time
 from pathlib import Path
 
-import worker_pipe
+from testsupport import worker_pipe
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def native(name):

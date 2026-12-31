@@ -672,6 +672,7 @@ const assert = require("node:assert/strict");
       const chosen = settings.providers.models.find(
         (row) => row.model === card.task.model && row.worker === "openai",
       );
+      await p.clock.install();
       await p.reload();
       await button("Delivery").click();
       const panel = p.locator("article");
@@ -719,11 +720,13 @@ const assert = require("node:assert/strict");
       settings.matrixProjects = [card.task.project];
       const alert = card.previews.find((row) => row.channel === "Matrix");
       alert.delivery = "retrying";
-      await p.evaluate(() => refresh(current().id, { soft: true }));
+      await p.clock.fastForward(4100);
+      await panel.filter({ hasText: "Retry pending" }).waitFor();
       assert.match(await panel.innerText(), /Retry pending/);
       assert.match(await panel.innerText(), /Only the project and reason/);
       alert.delivery = "sent";
-      await p.evaluate(() => refresh(current().id, { soft: true }));
+      await p.clock.fastForward(4100);
+      await panel.filter({ hasText: "Sent to Matrix" }).waitFor();
       assert.match(await panel.innerText(), /Sent to Matrix/);
       assert.doesNotMatch(await panel.innerText(), /Retry pending/);
       assert.deepEqual(requests, []);

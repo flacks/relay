@@ -5,8 +5,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-import host
-import web_server
+from testsupport import host, web_server
 
 
 class CommandDispatch(unittest.TestCase):

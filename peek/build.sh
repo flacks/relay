@@ -46,3 +46,5 @@ grep -q 'projection()' "$stage/window.js"
 cp -f "$stage/window.js" "$out/"
 cp -f "$src/LICENSE" "$out/BLOOD-LICENSE.txt"
 cp -f "$here"/{index.html,peek.js,peek.css} "$out/"
+
+bash "$here/../browser/build.sh" "$out"

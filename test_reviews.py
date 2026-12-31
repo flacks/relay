@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-import host
+from testsupport import host
 
 PROJECT = "Relay code"
 BASE = "a" * 40

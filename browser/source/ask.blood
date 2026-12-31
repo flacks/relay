@@ -1,0 +1,300 @@
+namespace page
+
+@derive(std.Json)
+struct Question {
+    revision: str = ""
+    question: str = ""
+    worker: str = ""
+    model: str = ""
+    effort: str = ""
+    speed: str = ""
+    expectedLive: bool = false
+    @std.Json(omit_empty) path: str = ""
+    @std.Json(omit_empty) line: Option<u64> = .None
+}
+@derive(std.Json)
+struct Citation { path: str, first: u64, last: u64 }
+@derive(std.Json)
+struct Point { text: str, refs: Vec<u64> }
+@derive(std.Json)
+struct Answer { revision: str, points: Vec<Point>, sources: Vec<Citation>, simulated: bool = false }
+@derive(std.Json)
+struct CreateTask { op: str = "from-source", text: str, query: Question, refs: Vec<u64>, key: str }
+@derive(std.Json)
+struct TaskResult { id: u64 = 0, error: str = "" }
+
+// Keep the draft and the answer's provenance separate. Editing the draft,
+// changing providers or following a citation must never retarget a task.
+struct Inquiry {
+    catalog: Catalog = Catalog {}
+    loading: bool = false
+    selected: Selection = Selection {}
+    draft: str = ""
+    focus: bool = false
+    asking: bool = false
+    answered: bool = false
+    saved: Question = Question {}
+    refs: Vec<u64> = []
+    title: str = ""
+    key: str = ""
+    sending: bool = false
+    task: u64 = 0
+}
+
+fn begin_ask(mut s: Inquiry, mut out: Vec<Command>) {
+    if !s.answered && !s.asking { emit(mut out,"focus","#question") }
+    if !s.catalog.models.is_empty() || s.loading { return }
+    s.loading = true
+    text(mut out,"#ask-provider","Loading models…")
+    emit(mut out,"fetch","/api/providers","","providers")
+}
+
+priv fn picker(s: Inquiry, mut out: Vec<Command>) {
+    markup(mut out,"#ask-provider",provider_picker(s.catalog,s.selected,true))
+    let name = provider_name(s.selected.worker)
+    text(mut out,"#ask-send",if name.is_empty() { "Ask" } else { "Ask $name" })
+    flag(mut out,"#ask-send","disabled",!provider_valid(s.catalog,s.selected))
+}
+
+priv fn clear_answer(mut s: Inquiry, mut out: Vec<Command>) {
+    s.answered = false
+    s.refs = []
+    s.saved = Question {}
+    s.key = ""
+    s.title = ""
+    s.task = 0
+    text(mut out,"#ask-result,#ask-status,#task-provider,#task-question,#task-revision,#task-refs,#task-error","")
+    emit(mut out,"value","#task-title","")
+}
+
+priv fn submit_question(mut s: Inquiry, rev: str, path: str, line: u64, mut out: Vec<Command>) {
+    if s.asking || !provider_valid(s.catalog,s.selected) { return }
+    let question = s.draft.trim()
+    if question.is_empty() { return }
+    if question.len() > 1000 {
+        text(mut out,"#ask-status","Shorten the question to 1,000 bytes.")
+        return
+    }
+    clear_answer(mut s,mut out)
+    s.asking = true
+    let t = s.selected
+    s.saved = Question {
+        revision: rev.clone(), question: question.clone(), worker: t.worker.clone(),
+        model: t.model.clone(), effort: t.effort.clone(), speed: t.speed.clone(),
+        expectedLive: provider_live(s.catalog,t)
+    }
+    if s.focus && line > 0 { s.saved.path = path.clone(); s.saved.line = .Some(line) }
+    flag(mut out,"#question-form :is(input,select,button,textarea)","disabled",true)
+    text(mut out,"#ask-status","Checking this revision with ${provider_name(t.worker)}…")
+    emit(mut out,"fetch","/api/source/ask",std.json.encode(s.saved),"answer")
+}
+
+// Textarea maxlength counts UTF-16 units. Avoid cutting through a scalar
+// when suggesting a title based on the question.
+priv fn title_line(value: str) -> str {
+    let title = ""
+    let used = 0u64
+    let gap = false
+    for c in value.chars() {
+        if std.text.is_whitespace(c) { gap = !title.is_empty(); continue }
+        if gap { used += 1 }
+        used += if c > 65535 { 2u64 } else { 1u64 }
+        if used > 240 { break }
+        if gap { title.push(" "); gap = false }
+        title.push_char(c)
+    }
+    title
+}
+
+priv fn inline_statement(value: str) -> str {
+    let parts = value.split("`")
+    if parts.len() % 2 == 0 { return esc(value) }
+    let html = ""
+    for i in 0..parts.len() {
+        if i % 2 == 0 { html.push(esc(parts[i])) }
+        else { html.push("<code>${esc(parts[i])}</code>") }
+    }
+    html
+}
+
+priv fn offer_task(mut s: Inquiry, summary: str, ranges: Vec<str>, mut out: Vec<Command>) {
+    s.title = title_line(s.saved.question)
+    emit(mut out,"value","#task-title",s.title)
+    text(mut out,"#task-provider","Ready · $summary · Read only")
+    text(mut out,"#task-revision",short_id(s.saved.revision))
+    text(mut out,"#task-question",s.saved.question)
+    let html = ""
+    if !s.saved.path.is_empty() {
+        html.push("<code>Selected · ${esc(s.saved.path)}:${s.saved.line ?? 0u64}</code>")
+    }
+    for range in ranges { html.push("<code>${esc(range)}</code>") }
+    markup(mut out,"#task-refs",move html)
+}
+
+priv fn display_answer(mut s: Inquiry, result: Answer, mut out: Vec<Command>) -> bool {
+    if result.revision != s.saved.revision { return false }
+    if result.points.is_empty() {
+        let why = if result.sources.is_empty() { "No matching code." } else { "The excerpts didn’t answer this." }
+        text(mut out,"#ask-status","$why Try a function name or include a line.")
+        return true
+    }
+    let html = "<strong hidden>${esc(s.saved.question)}</strong>"
+    let ids = Vec.new<u64>()
+    let ranges = Vec.new<str>()
+    for point in result.points {
+        html.push("<section><p>${inline_statement(point.text)}</p>")
+        for id in point.refs {
+            if id == 0 || id > result.sources.len() { return false }
+            let citation = result.sources[id-1]
+            if citation.first == 0 || citation.last < citation.first || citation.last-citation.first >= 20 { return false }
+            let end = if citation.last == citation.first { "" } else { "–${citation.last}" }
+            let label = "${citation.path}:${citation.first}$end"
+            let href = "${file_link(result.revision,citation.path,citation.first)}-${citation.last}"
+            html.push("<a class=\"citation\" title=\"Inspect the cited source\" href=\"$href\">${esc(label)}</a>")
+            if !ids.contains(id) { ids.push(id) }
+            if !ranges.contains(label) { ranges.push(move label) }
+        }
+        html.push("</section>")
+    }
+    s.answered = true
+    let summary = provider_summary(s.catalog,s.selected)
+    let prefix = if result.simulated { "Simulation · " } else { "" }
+    text(mut out,"#ask-status","$prefix$summary · ${short_id(result.revision)}")
+    html.push("<small>Check the cited lines before relying on the answer.</small>")
+    if !ids.is_empty() {
+        s.refs = ids
+        html.push("<button type=\"button\" id=\"create-task\" aria-haspopup=\"dialog\">Create task…</button>")
+        offer_task(mut s,summary,ranges,mut out)
+    }
+    markup(mut out,"#ask-result",move html)
+    true
+}
+
+priv fn answer_response(mut s: Inquiry, status: u32, data: [u8], mut out: Vec<Command>) {
+    s.asking = false
+    flag(mut out,"#question-form :is(input,select,button,textarea)","disabled",false)
+    defer { emit(mut out,"reveal","#ask-status","#inquiry","60") }
+    if status >= 400 {
+        let result = std.json.decode_bytes<TaskResult>(data) catch { _ => TaskResult {} }
+        text(mut out,"#ask-status",if result.error.is_empty() { "No answer received." } else { result.error.clone() })
+        return
+    }
+    let error = "Couldn’t load this answer. Check the connection and retry."
+    let answer = std.json.decode_bytes<Answer>(data) catch { _ => { text(mut out,"#ask-status",error); return } }
+    if !display_answer(mut s,answer,mut out) { text(mut out,"#ask-status",error) }
+}
+
+priv fn submit_task(mut s: Inquiry, random: Vec<u8>, mut out: Vec<Command>) {
+    if s.sending || s.refs.is_empty() || s.task != 0 { return }
+    let title = title_line(s.title)
+    if title.is_empty() {
+        text(mut out,"#task-error","Enter a task title.")
+        emit(mut out,"focus","#task-title")
+        return
+    }
+    if s.key.is_empty() && random.len() == 16 {
+        // HTTP tailnet origins have getRandomValues, but not randomUUID.
+        // Format once and reuse the key if the first response gets lost.
+        let id = std.Uuid {
+            hi: (std.bytes.load_u64_be(random,0) & 0xffffffffffff0fff) | 0x4000,
+            lo: (std.bytes.load_u64_be(random,8) & std.uuid.LOW_BITS) | std.uuid.VARIANT
+        }
+        s.key = id.text()
+    }
+    if s.key.is_empty() { text(mut out,"#task-error","Couldn’t create a task key."); return }
+    let payload = CreateTask { text: title, query: s.saved.clone(), refs: s.refs.clone(), key: s.key.clone() }
+    s.sending = true
+    text(mut out,"#task-error","")
+    flag(mut out,"#task-create,#task-cancel,#task-title","disabled",true)
+    emit(mut out,"fetch","/api/action",std.json.encode(payload),"task")
+}
+
+priv fn task_response(mut s: Inquiry, status: u32, data: [u8], mut out: Vec<Command>) {
+    s.sending = false
+    flag(mut out,"#task-create,#task-cancel,#task-title","disabled",false)
+    let result = std.json.decode_bytes<TaskResult>(data) catch { _ => TaskResult {} }
+    if status < 200 || status >= 300 || result.id == 0 || result.id > 9007199254740991 {
+        let message = if status >= 400 && !result.error.is_empty() { result.error.clone() }
+            else { "Couldn’t confirm task creation. Retry to check." }
+        text(mut out,"#task-error",message)
+        return
+    }
+    s.task = result.id
+    emit(mut out,"close","#task-dialog")
+    text(mut out,"#create-task","Open task")
+    emit(mut out,"navigate","","/#task/${s.task}/activity")
+}
+
+fn ask_event(mut s: Inquiry, rev: str, path: str, line: u64, e: Signal, data: [u8], mut out: Vec<Command>) {
+    if e.op == "response" {
+        if e.id == "providers" {
+            s.loading = false
+            if e.status == 200 { s.catalog = std.json.decode_bytes<Catalog>(data) catch { _ => Catalog {} } }
+            if s.catalog.models.is_empty() {
+                text(mut out,"#ask-provider","Couldn’t load models. Open Ask to retry.")
+                return
+            }
+            s.selected = configure_provider(s.catalog,s.catalog.default)
+            picker(s,mut out)
+        }
+        if e.id == "answer" && s.asking { answer_response(mut s,e.status,data,mut out) }
+        if e.id == "task" && s.sending { task_response(mut s,e.status,data,mut out) }
+        return
+    }
+    if e.op == "cancel" && e.id == "task-dialog" && s.sending { emit(mut out,"prevent") }
+    if s.asking || s.sending { return }
+    if e.op == "input" {
+        if e.id == "question" {
+            s.draft = e.value.clone()
+            if s.answered { flag(mut out,"#ask-result strong","hidden",s.draft.trim() == s.saved.question) }
+        }
+        if e.id == "task-title" { s.title = e.value.clone() }
+    }
+    if e.op == "change" {
+        if e.id == "focus-line" { s.focus = e.checked }
+        if e.name == "model" || e.name == "effort" || e.name == "speed" {
+            change_provider(s.catalog,mut s.selected,e.name,e.value)
+            picker(s,mut out)
+            emit(mut out,"focus","#ask-provider [name=${e.name}]")
+        }
+    }
+    if e.op == "click" {
+        if e.id == "clear-ask" {
+            s.draft = ""
+            s.focus = false
+            clear_answer(mut s,mut out)
+            emit(mut out,"value","#question","")
+            emit(mut out,"checked","#focus-line","false")
+            emit(mut out,"focus","#question")
+        }
+        if e.id == "create-task" && !s.refs.is_empty() {
+            if s.task == 0 { emit(mut out,"open","#task-dialog") }
+            else { emit(mut out,"navigate","","/#task/${s.task}/activity") }
+        }
+        if e.id == "task-cancel" { emit(mut out,"close","#task-dialog") }
+    }
+    if e.op == "submit" {
+        if e.id == "question-form" && e.key == "ask-send" { submit_question(mut s,rev,path,line,mut out) }
+        if e.id == "task-form" { submit_task(mut s,e.random,mut out) }
+    }
+}
+
+test "answers use escaped markup and references to the frozen question only" {
+    let s = Inquiry { draft: "changed", saved: Question { revision: "abc", question: "one\ntwo" } }
+    let out = Vec.new<Command>()
+    let answer = Answer {
+        revision: "abc", points: [Point { text: "`<x>` <b>", refs: [1,1] }],
+        sources: [Citation { path: "a&b", first: 1, last: 2 }]
+    }
+    assert display_answer(mut s,answer,mut out)
+    assert s.refs.len() == 1 && s.title == "one two"
+    assert out[out.len()-1].value.contains("<code>&lt;x&gt;</code> &lt;b&gt;")
+    submit_task(mut s,Vec.filled<u8>(16,0),mut out)
+    assert s.key == "00000000-0000-4000-8000-000000000000"
+    assert out[out.len()-1].value.contains("one\\ntwo")
+    assert !out[out.len()-1].value.contains("changed")
+    assert !out[out.len()-1].value.contains("\"line\"")
+    s.sending = false
+    submit_task(mut s,Vec.filled<u8>(16,9),mut out)
+    assert s.key == "00000000-0000-4000-8000-000000000000"
+}

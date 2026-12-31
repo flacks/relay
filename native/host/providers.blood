@@ -1,0 +1,130 @@
+namespace web
+
+// A caller cannot supply an endpoint, socket, credential directory or live
+// mode. The engine selects the transport from the installed configuration.
+fn live(c: Settings, provider: str) -> bool {
+    match provider {
+        "openai" => !setting(c,"RELAY_CODEX_SOCKET").is_empty(),
+        "subq" => !setting(c,"RELAY_SUBQ_URL").is_empty(),
+        "strata" => setting(c,"RELAY_STRATA") == "live",
+        _ => false
+    }
+}
+
+fn local_choice() -> std.json.Value {
+    obj([("worker",js("strata")),("model",js("qwen4-35b-a3b")),("speed",js("standard")),("effort",js(""))])
+}
+
+fn http_request(c: Settings, provider: str, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let (endpoint,seconds) = match provider {
+        "embed" => ("RELAY_EMBED_URL",15u64),
+        "memory" => ("RELAY_MEMORY_URL",25u64),
+        "strata" => ("RELAY_STRATA_URL",155u64),
+        "subq" => ("RELAY_SUBQ_URL",155u64),
+        _ => fail unavailable()
+    }
+    let url = setting(c,endpoint)
+    if url.is_empty() { fail invalid("Provider configuration unavailable.") }
+    let path = setting(c,"PATH")
+    let env: Vec<str> = ["PATH=$path"]
+    if provider == "strata" || provider == "subq" {
+        let dir = setting(c,"CREDENTIALS_DIRECTORY")
+        env.push("CREDENTIALS_DIRECTORY=$dir")
+    }
+    let req = obj([("worker",js(provider)),("url",js(url)),("payload",payload.clone())])
+    let raw = once("${c.root}/relay-http",[],env,seconds,"${dump(req)}\n")?
+    result_frame(checked(raw)?)?
+}
+fn models(c: Settings) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let req = obj([("path",js(setting(c,"RELAY_CODEX_SOCKET"))),("mode",js("models")),("timeoutMs",num(8000))])
+    let raw = once("${c.root}/relay-bridge",["codex"],["LANG=C.UTF-8"],8,"${dump(req)}\n")?
+    result_frame(checked(raw)?)?
+}
+fn astra(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let guard = lock(c,"catalog")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let now = std.sys.Clock.now()
+    let cache = Dispatch.models(now)
+    if !cache.is_null() { return cache }
+    let result = models(c) catch { _ => array([]) }
+    let active = if result is .List { items } { items.len() != 0 } else { false }
+    Dispatch.cache(now + (if active { 120_000_000_000u64 } else { 10_000_000_000u64 }),result)
+    result
+}
+
+fn route(c: Settings, op: str, data: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let params = obj([("op",js(op)),("strata",flag(live(c,"strata"))),("openai",flag(live(c,"openai"))),("subq",flag(live(c,"subq")))])
+    if live(c,"openai") && (op == "catalog" || (op == "select" && field(data,"worker") == "openai")) {
+        params = overlay(params,obj([("models",astra(c)?)]))
+    }
+    let request = overlay(params,data)
+    if dump(request).len() > 8192 { fail invalid("Invalid provider request.") }
+    engine(c,"providers",request)?
+}
+fn check_route(c: Settings, name: str, data: std.json.Value)
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let expected = if has(data,"expectedLive") { member(data,"expectedLive") } else { flag(false) }
+    let _ = route(c,"check",obj([("worker",js(name)),("expectedLive",expected)]))?
+}
+fn decision(c: Settings, name: str, data: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let model = field(data,"model")
+    let known = match name {
+        "strata" => model == "qwen4-35b-a3b",
+        "subq" => model == "subq-savant-1.5",
+        "openai" => model == "gpt-6.3-astra" || model == "gpt-6.2-astra",
+        _ => false
+    }
+    if !known { fail invalid("Invalid provider model.") }
+    for k in ["effort","speed"] {
+        if has(data,k) && !(member(data,k) is .Str { .. }) {
+            fail invalid("Model or mode unavailable. Refresh and choose another.")
+        }
+    }
+    route(c,"select",overlay(pick(data,["model","effort","speed"]),obj([("worker",js(name))])))?
+}
+fn selection(c: Settings, data: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    member(decision(c,field(data,"worker"),data)?,"selected")
+}
+
+// The open handshake deliberately carries no prompt. A saved fork or
+// resumed session must pass a fresh worker checkpoint before sending text.
+fn open_codex(c: Settings, choice: std.json.Value, head: std.json.Value) -> (std.sys.IoChild,str)
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let path = setting(c,"RELAY_CODEX_SOCKET")
+    if path.is_empty() { fail unavailable() }
+    let saved = !head.is_null()
+    let mode = if saved { "saved" } else { "temporary" }
+    let request = overlay(pick(choice,["model","effort","speed"]),obj([
+        ("path",js(path)),("mode",js(mode)),("timeoutMs",num(180000))
+    ]))
+    if saved {
+        request = overlay(request,obj([("threadId",js(field(head,"thread"))),("lastTurn",js(field(head,"turn"))),
+            ("fork",flag(field(head,"mode") == "fork"))]))
+    }
+    let bridge = launch("${c.root}/relay-bridge",["codex"],["LANG=C.UTF-8"],180)?
+    let opened = talk_within(mut bridge,request,180) catch { e => { bridge.abort(); fail e } }
+    let target = field(opened,"thread")
+    if field(opened,"op") != "opened" || target.is_empty() { bridge.abort(); fail unavailable() }
+    (move bridge,target)
+}
+fn submit_codex(move child: std.sys.IoChild, target: str, prompt: str) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let reply = talk_within(mut child,obj([("text",js(prompt))]),180) catch { e => { child.abort(); fail e } }
+    finish(move child)?
+    let result = result_frame(reply)?
+    if field(result,"thread") != target || !has(result,"text") { fail unavailable() }
+    result
+}
+fn simple_completion(c: Settings, provider: str, request: std.json.Value, transport: str) -> str
+    needs { std.sys.Process } fails { Problem } {
+    if transport == "simulate" {
+        return r#"{"action":"finish","summary":"Simulated response. No inference or external traffic."}"#
+    }
+    if transport != "http" { fail invalid("Provider policy unavailable.") }
+    let .Some(text) = http_request(c,provider,request)?.as_str() else { fail unavailable() }
+    text
+}

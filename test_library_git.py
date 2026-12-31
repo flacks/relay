@@ -6,9 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import host
-import library_git
-from git_project import git
+from testsupport import host, library_git
+from testsupport.git_project import git
 
 SKILL = "testing/time"
 GUIDE = "SKILL.md"

@@ -1,0 +1,192 @@
+namespace relay
+
+const CHECKOUT_ERROR: str = "Check the skills checkout, main branch and Git identity."
+const STALE_EDIT: str = "Skills changed. Reload the library before editing."
+
+// Do not inherit the operator's Git environment. Only the configured local
+// identity and the trusted executable path are required by a checkout.
+fn skill_process(repo: str, args: Vec<str>, index: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    if repo.is_empty() {fail LibraryError{message:CHECKOUT_ERROR}}
+    let cmd=std.sys.command("git")
+    cmd.args=["--no-pager","--no-replace-objects","--no-lazy-fetch","--literal-pathspecs",
+        "-C",repo.clone(),"-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.autocrlf=false"]
+    for arg in args {cmd.args.push(arg.clone())}
+    let path=std.os.env("PATH") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    let identity=std.os.env("RELAY_GIT_CONFIG") ?? "/dev/null"
+    let env:Vec<str>=["PATH=$path","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=$identity",
+        "GIT_TERMINAL_PROMPT=0","GIT_ALLOW_PROTOCOL=","LANG=C.UTF-8"]
+    if !index.is_empty() {env.push("GIT_INDEX_FILE=$index")}
+    cmd.env=.Some(env)
+    cmd.timeout_ns=10000000000
+    let pipes=std.sys.SpawnOptions.piped()
+    pipes.stderr=.Null
+    std.sys.spawn_io(cmd,pipes) catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+}
+
+fn skill_command(repo: str, args: Vec<str>, input: str, index: str) -> str
+    needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    let child=skill_process(repo,args,index)?
+    if !input.is_empty() {
+        child.write_all(input) catch {_=>{child.abort();fail LibraryError{message:CHECKOUT_ERROR}}}
+    }
+    child.close_stdin()
+    let out=std.bytes.Bytes.new()
+    loop {
+        let n=child.read_stdout_some(mut out) catch {_=>{child.abort();fail LibraryError{message:CHECKOUT_ERROR}}}
+        if out.len()>SNAPSHOT_BYTES+1048576 {child.abort();fail LibraryError{message:CHECKOUT_ERROR}}
+        if n==0 {break}
+    }
+    let status=child.close_exit() catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    if status!=(.Code{code:0}) && !(args[0]=="diff" && status==(.Code{code:1})) {
+        fail LibraryError{message:CHECKOUT_ERROR}
+    }
+    out.to_str() catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+}
+
+fn skill_git(repo: str, args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    skill_command(repo,args,"","")?
+}
+
+fn skill_base(repo: str) -> str needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    if skill_git(repo,["symbolic-ref","-q","HEAD"])?.trim()!="refs/heads/main" {
+        fail LibraryError{message:"Check out the skills main branch before editing."}
+    }
+    let rev=skill_git(repo,["rev-parse","--verify","refs/heads/main"])?.trim()
+    if !skill_oid(rev) {fail LibraryError{message:CHECKOUT_ERROR}}
+    rev
+}
+
+struct SkillBlob { path: str, oid: str, size: u64 }
+
+priv fn markdown_blob(head: str, path: str) -> SkillBlob fails { LibraryError } {
+    let fields=Vec.new<str>()
+    for part in head.split(" ") {if !part.is_empty(){fields.push(part.clone())}}
+    if fields.len()!=4 || fields[0]!="100644" || fields[1]!="blob" || !skill_oid(fields[2]) {
+        fail LibraryError{message:"Expected regular non-executable Markdown."}
+    }
+    let size=std.num.parse_u64(fields[3]) catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    if size>DOCUMENT_BYTES {fail LibraryError{message:"Skill snapshot too large."}}
+    SkillBlob{path:path.clone(),oid:fields[2].clone(),size}
+}
+
+fn skill_export(repo: str, rev: str) -> SkillSnapshot needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    if !skill_oid(rev) {fail LibraryError{message:"Provide a full Git commit ID."}}
+    if skill_git(repo,["cat-file","-t",rev.clone()])? !="commit\n" {fail LibraryError{message:"Choose a commit."}}
+    let tree=skill_git(repo,["ls-tree","-r","-l","-z",rev.clone()])?
+    let blobs=Vec.new<SkillBlob>()
+    let total:u64=0
+    for row in tree.split("\u{0}") {
+        if row.is_empty() {continue}
+        let at=row.find("\t") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+        let path=row[at+1..row.len()]
+        if skill_path(path) is .None {continue}
+        let blob=markdown_blob(row[0..at].clone(),path.clone())?
+        total+=blob.size
+        if total>SNAPSHOT_BYTES || blobs.len()>=SNAPSHOT_COUNT {fail LibraryError{message:"Skill snapshot too large."}}
+        blobs.push(blob)
+    }
+    let files=Vec.new<SkillFile>()
+    // Each batch of SHA-1 lines fits in a 4 KiB pipe. Never wait for a
+    // blocked writer while git is waiting for us to drain its stdout.
+    let first:u64=0
+    while first<blobs.len() {
+        let end=if first+64<blobs.len() {first+64} else {blobs.len()}
+        let input=""
+        for i in first..end {input.push("${blobs[i].oid}\n")}
+        let raw=skill_command(repo,["cat-file","--batch"],input,"")?
+        let offset:u64=0
+        for i in first..end {
+            let blob=blobs[i]
+            let header="${blob.oid} blob ${blob.size}\n"
+            let start=offset+header.len()
+            let stop=start+blob.size
+            if stop>=raw.len() || !raw.is_char_boundary(start) || raw[offset..start]!=header || raw.byte(stop)!=10 {
+                fail LibraryError{message:"Unexpected Git object."}
+            }
+            files.push(SkillFile{path:blob.path.clone(),text:raw[start..stop].clone()})
+            offset=stop+1
+        }
+        if offset!=raw.len() {fail LibraryError{message:"Unexpected Git object."}}
+        first=end
+    }
+    let packet=SkillSnapshot{revision:rev.clone(),files}
+    let _=skill_catalog(packet)?
+    packet
+}
+
+fn write_skill_file(path: str, contents: str) needs { std.os.Libc } fails { LibraryError } {
+    let fd=std.os.open(path,std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC,384u32) catch {_=>fail LibraryError{message:"Unable to create the new file."}}
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd,std.bytes.of_str(contents)) catch {_=>fail LibraryError{message:"Unable to write the file."}}
+}
+priv fn skill_history(repo: str, rev: str, path: str, commit: Option<str>) -> str
+    needs { std.sys.Process, std.sys.Env } fails { LibraryError } {
+    let log=skill_git(repo,["log","--first-parent","-20","--format=%H %cs","--diff-filter=AM",rev.clone(),"--",path.clone()])?
+    let versions=Vec.new<FileVersion>()
+    for line in log.lines() {
+        if line.len()<42 || line.byte(40)!=32 || !skill_oid(line[0..40]) {fail LibraryError{message:CHECKOUT_ERROR}}
+        versions.push(FileVersion{commit:line[0..40].clone(),date:line[41..line.len()].clone()})
+    }
+    let .Some(oid)=commit else {return "{\"revision\":\"$rev\",\"versions\":${std.json.encode(versions)}}"}
+    let found=false
+    for entry in versions {if entry.commit==oid {found=true}}
+    if !found {fail LibraryError{message:"Choose a version from the file history."}}
+    let row=skill_git(repo,["ls-tree","-l",oid.clone(),"--",path.clone()])?
+    let at=row.find("\t") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    let blob=markdown_blob(row[0..at].clone(),path) catch {_=>fail LibraryError{message:"Unavailable Markdown version."}}
+    let text=skill_git(repo,["cat-file","blob",blob.oid.clone()])?
+    if text.len()!=blob.size || skill_controls(text) {fail LibraryError{message:"Unavailable Markdown version."}}
+    "{\"revision\":\"$rev\",\"text\":${std.json.encode(text)}}"
+}
+
+fn skill_checkout(repo: str, raw: str) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } fails { LibraryError } {
+    let req=std.json.decode<std.json.Value>(raw) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let .List {items}=req else {fail LibraryError{message:BAD_SKILL_REQUEST}}
+    if items.len()!=2 {fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let .Str {value: action}=items.get(0) else {fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let .Object {keys,values}=items.get(1) else {fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let fields:Vec<str>=match action {
+        "head" | "snapshot"=>[],
+        "version"=>["revision","id","path","commit"],
+        "history"=>["revision","id","path"],
+        "preview"=>["revision","id","path","text"],
+        "commit"=>["revision","id","path","text","token"],
+        _=>fail LibraryError{message:BAD_SKILL_REQUEST}
+    }
+    if fields.len()!=keys.len() {fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let data=std.Map.new<str,str>()
+    for i in 0..keys.len() {
+        let .Str {value}=values[i] else {fail LibraryError{message:BAD_SKILL_REQUEST}}
+        data.insert(keys[i].clone(),value.clone())
+    }
+    for key in fields {if !data.contains(key) {fail LibraryError{message:BAD_SKILL_REQUEST}}}
+    let rev=skill_base(repo)?
+    if action=="head" {return "{\"revision\":\"$rev\"}"}
+    if action=="snapshot" {return std.json.encode(skill_export(repo,rev)?)}
+    if (data.get("revision") ?? "")!=rev {fail LibraryError{message:STALE_EDIT}}
+    let id=data.get("id") ?? ""
+    let file=data.get("path") ?? ""
+    let path="$id/$file"
+    let .Some(entry)=skill_path(path) else {fail LibraryError{message:"Choose an existing Markdown document."}}
+    if path.len()>512 || entry.path!=file {fail LibraryError{message:"Choose an existing Markdown document."}}
+    let packet=skill_export(repo,rev)?
+    let .Some(pos)=skill_index(packet,id,file) else {fail LibraryError{message:"Choose a document from the library."}}
+    if action=="history" || action=="version" {return skill_history(repo,rev,path,if action=="version" {.Some(data.get("commit") ?? "")} else {.None})?}
+
+    let old=packet.files[pos].text.clone()
+    let text=data.get("text") ?? ""
+    skill_check_edit(file,old,text)?
+    packet.files[pos].text=text.clone()
+    if std.json.encode(packet).len()>SNAPSHOT_BYTES {fail LibraryError{message:"Edit exceeds the library size limit."}}
+    let token=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$rev\u{0}$path\u{0}$text")))
+    if action=="preview" {
+        let diff=skill_diff(repo,path,old,text)?
+        return "{\"revision\":\"$rev\",\"diff\":${std.json.encode(diff)},\"token\":\"$token\"}"
+    }
+    if (data.get("token") ?? "")!=token {fail LibraryError{message:"Review this exact change before committing."}}
+    packet.revision=skill_commit(repo,rev,path,old,text)?
+    std.json.encode(packet)
+}

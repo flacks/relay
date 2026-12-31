@@ -1,0 +1,149 @@
+namespace web
+
+fn cli_command(c: Settings, input: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let op = field(input,"op")
+    let repository = toggle(input,"confirmRepository")
+    let data = omit(input,["confirmRepository"])
+    if op == "start" || op == "resume" {
+        let task = decode_task(field(project_snapshot(c,"task",int_field(data,"id"))?,"data"))?
+        let version = field(task,"repository")
+        if version.is_empty() == repository {
+            fail invalid("Use --repository only to confirm an attached read-only repository.")
+        }
+        if !version.is_empty() { data = overlay(data,obj([("expectedRepository",js(version))])) }
+        data = overlay(data,obj([("expectedLive",flag(live(c,field(task,"worker"))))]))
+        let scope = scope_id(task)
+        if !scope.is_empty() { data = overlay(data,obj([("expectedScope",js(scope))])) }
+    } else if op == "add" {
+        let project = field(data,"project")
+        if has(data,"scope") && field(data,"scope").is_empty() {
+            fail invalid("Select an available scope when creating a code task.")
+        }
+        if tracked(c,project) {
+            let grant = choose_project(c,project,field(data,"scope"),"","",true,repository)?
+            data = overlay(data,pick(grant,["sourceRev"]))
+            if !field(grant,"scope").is_empty() { data = overlay(data,pick(grant,["scope"])) }
+            if repository { data = overlay(data,pick(grant,["repository"])) }
+        } else if repository { fail invalid("No read-only repository is registered for this scope.") }
+    }
+    data
+}
+
+fn same_revision(data: std.json.Value, current: std.json.Value) fails { Problem } {
+    if !has(data,"rev") || member(data,"rev") != member(current,"rev") {
+        fail invalid("Task changed. Refresh and try again.")
+    }
+}
+
+fn review_action(c: Settings, data: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let fork = field(data,"op") == "fork"
+    let tid = int_field(data,"id")
+    let row = project_snapshot(c,if fork { "fork" } else { "review" },tid)?
+    let task = decode_task(field(row,"data"))?
+    same_revision(data,task)?
+    let proof = pick(row,["data","run","report"])
+    let oid = field(task,"commit")
+    let expected = if fork || oid.is_empty() { oid.clone() } else { field(data,"oid") }
+    let request = if fork { fork_source(c,task,row,data)? } else {
+        obj([("op",js("accept")),("id",num(tid)),("rev",member(data,"rev")),("oid",js(expected)),("compare",flag(comparing(c)))])
+    }
+    // Verify Git without occupying the write queue. The worker rechecks the
+    // snapshot and proof atomically, including the exact review report.
+    if !oid.is_empty() { confirm(c,task,proof,expected)? }
+    let action = if fork { "create" } else { "action" }
+    let saved = worker(c,action,overlay(request,obj([("proof",proof)])))?
+    if !fork && comparing(c) { Dispatch.wake(true) }
+    member(saved,"task")
+}
+
+fn hex_id(text: str, size: u64) -> bool {
+    if text.len() != size { return false }
+    for i in 0..size {
+        let b = text.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+fn validate_change(c: Settings, data: std.json.Value) fails { Problem } {
+    let op = field(data,"op")
+    let run = op == "start" || op == "resume"
+    for k in ["op","text","project","worker","model","action","effort","speed"] {
+        if has(data,k) && !(member(data,k) is .Str { .. }) { fail invalid("Expected text.") }
+    }
+    for k in ["confirm","edit","repair","withMemory"] {
+        if has(data,k) && !(member(data,k) is .Bool { .. }) { fail invalid("Expected a boolean.") }
+    }
+    let mode = field(data,"session")
+    if has(data,"session") && (!run || (mode != "save" && mode != "continue" && mode != "temporary")) {
+        fail invalid("Select a session option at launch.")
+    }
+    if has(data,"inheritSession") && (op != "fork" || !(member(data,"inheritSession") is .Bool { .. })) {
+        fail invalid("Only a new fork can inherit a Codex session.")
+    }
+    let budget = int_field(data,"budget")
+    if has(data,"budget") && (!run || (budget != 6 && budget != 12 && budget != 24)) {
+        fail invalid("Choose a budget of 6, 12 or 24 calls.")
+    }
+    for (key,valid) in [("repository",op == "add"),("expectedRepository",run)] {
+        if has(data,key) && (!valid || !hex_id(field(data,key),64)) {
+            fail invalid("Confirm the read-only repository selection.")
+        }
+    }
+    if has(data,"scope") && (op != "add" || field(data,"scope").is_empty()) {
+        fail invalid("Select an available scope when creating a code task.")
+    }
+    if has(data,"planRev") && (op != "add" || member(data,"planRev").as_i64() is .None) {
+        fail invalid("Only new tasks can include a saved plan.")
+    }
+    if op == "plan" || op == "close-milestone" || has(data,"planRev") { require_project(c,field(data,"project"))? }
+}
+
+fn launch_task(c: Settings, data: std.json.Value) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let row = project_snapshot(c,"launch",int_field(data,"id"))?
+    let task = decode_task(field(row,"data"))?
+    if field(data,"expectedRepository") != field(task,"repository") {
+        fail invalid("Reopen the task and confirm the read-only repository.")
+    }
+    let scope = scope_id(task)
+    if !scope.is_empty() {
+        if field(task,"project") != "Relay code" && !registration_matches(c,task,parse(field(row,"files"))?) {
+            fail invalid("This project is no longer registered.")
+        }
+        let expected = if has(data,"expectedScope") { field(data,"expectedScope") } else { "markdown" }
+        if expected != scope { fail invalid("Refresh the task and confirm its edit scope.") }
+    }
+    let _ = selection(c,task)?
+    check_route(c,field(task,"worker"),data)?
+    schedule(c,data,task)?
+}
+
+fn change(c: Settings, data: std.json.Value) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    validate_change(c,data)?
+    let op = field(data,"op")
+    match op {
+        "from-source" => from_source(c,data)?,
+        "add" => {
+            let fields = pick(data,["project","text","sourceRev","scope","repository","planRev"])
+            member(worker(c,"create",prepare(c,fields)?)?,"task")
+        },
+        "approve-scope" | "deny-scope" => decide_scope(c,data)?,
+        "fork" | "accept" => review_action(c,data)?,
+        "plan" | "close-milestone" => worker(c,"plan",data)?,
+        "include-memory" | "remove-memory" => project_memory(c,data)?,
+        "related" => {
+            if !comparing(c) { fail invalid("Choose a pair and which wording to keep.") }
+            worker(c,"related",data)?
+        },
+        "skill" | "learn" => worker(c,"lesson",pick(data,["op","id","rev","action","text"]))?,
+        "include-review" | "remove-review" | "include-guide" | "remove-guide" | "rate-guide" |
+        "include-handoff" | "remove-handoff" => edit_context(c,data)?,
+        "memory" | "note" | "checkpoint" | "priority" | "assign" | "revise" | "stop" | "guide" => {
+            let chosen = if op == "assign" { overlay(data,selection(c,data)?) } else { data.clone() }
+            let fields = pick(chosen,["op","id","rev","text","worker","model","effort","speed"])
+            member(worker(c,"action",fields)?,"task")
+        },
+        "start" | "resume" => launch_task(c,data)?,
+        _ => fail invalid("Unknown action.")
+    }
+}

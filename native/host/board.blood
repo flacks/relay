@@ -1,0 +1,200 @@
+namespace web
+
+fn matrix_names(c: Settings) -> Vec<str> {
+    if setting(c,"RELAY_MATRIX_SOCKET").is_empty() { return [] }
+    let names: Vec<str> = ["Relay docs","Relay code"]
+    for name in file_keys(c.bundles) { names.push(name.clone()) }
+    names
+}
+fn registered(c: Settings) -> Vec<str> {
+    let names = Vec.new<str>()
+    for name in file_keys(c.registry) { if name != "Relay docs" { names.push(name.clone()) } }
+    names
+}
+fn require_project(c: Settings, project: str) fails { Problem } {
+    if !registered(c).contains(project) { fail invalid("Choose a registered code project.") }
+}
+fn comparing(c: Settings) -> bool { !setting(c,"RELAY_EMBED_URL").is_empty() }
+
+fn initialize(mut c: Settings) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    state_path(mut c)?
+    initialize_projects(mut c)?
+    let state = worker(c,"initialize",obj([]))?
+    if toggle(state,"empty") {
+        let samples = Vec.new<std.json.Value>()
+        for (name,title) in [("Sundial","Fix clock overflow on narrow screens"),
+            ("Fieldnotes","Review the installation guide"),("Canopy","Check card sizing on mobile")] {
+            let request = prepare(c,obj([("project",js(name)),("text",js(title))]))?
+            samples.push(overlay(request,local_choice()))
+        }
+        let _ = worker(c,"seed",array(samples))?
+    }
+    let _ = worker(c,"recover",path_array(matrix_names(c)))?
+}
+
+fn memory_projects(c: Settings) -> std.json.Value {
+    if setting(c,"RELAY_MEMORY_URL").is_empty() { return obj([]) }
+    let installed = parse(setting(c,"RELAY_MEMORY_PROJECTS")) catch { _ => return obj([]) }
+    let map = std.json.object()
+    for project in registered(c) {
+        let key = field(installed,project)
+        let valid = !key.is_empty() && key.len() <= 80
+        for i in 0..key.len() {
+            let b = key.byte(i)
+            if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95 || b == 45 || b == 46) {
+                valid = false
+            }
+        }
+        if valid { map.push(project,js(key)) }
+    }
+    map.finish()
+}
+fn project_memory(c: Settings, request: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let op = field(request,"op")
+    let fields: Vec<str> = ["op","id","rev"]
+    if op != "remove-memory" { fields.push("query") }
+    if op != "find-memories" { fields.push("version") }
+    if file_keys(request).len() != fields.len() || file_keys(pick(request,fields)).len() != fields.len() {
+        fail invalid("Select a project memory.")
+    }
+    let names = if op == "remove-memory" { obj([]) } else { memory_projects(c) }
+    let data = overlay(request,obj([("projects",names)]))
+    let reply = worker(c,"memory",data)?
+    if has(reply,"lookup") {
+        let hits = http_request(c,"memory",member(reply,"lookup")) catch {
+            _ => fail invalid("Local memory search unavailable. Try again later.")
+        }
+        reply = worker(c,"memory",overlay(data,obj([("matches",hits)])))?
+    }
+    member(reply,if op == "find-memories" { "hits" } else { "task" })
+}
+fn fixture_memory(task: std.json.Value) -> std.json.Value {
+    if toggle(task,"recall") {
+        let title = std.text.ascii_lower_str(field(task,"title"))
+        for (name,term,body) in [
+            ("Sundial","clock","Preserve the existing clock label color."),
+            ("Fieldnotes","install","The installation guide targets offline installs."),
+            ("Canopy","card","Check the card at a 320px viewport as well as on desktop.")
+        ] {
+            if field(task,"project") == name && title.contains(term) { return array([js(body)]) }
+        }
+    }
+    array([])
+}
+fn resolve_project(c: Settings, frame: std.json.Value) -> (std.json.Value,std.json.Value,std.json.Value)
+    needs { std.sys.Process } fails { Problem } {
+    let task = decode_task(field(frame,"data"))?
+    let files = parse(field(frame,"files"))?
+    check_files(c,task,files)?
+    let fixed = member(member(c.manifest,"fixed"),field(task,"project"))
+    let inputs = obj([("fixed",if fixed.is_null() { obj([]) } else { fixed }),("memory",fixture_memory(task))])
+    (task,files,inputs)
+}
+
+fn detail(c: Settings, mut child: std.sys.IoChild, tid: i64, before: i64) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let frame = talk(mut child,obj([("id",num(tid)),("before",num(before))]))?
+    if field(frame,"op") == "resolve" {
+        let (task,files,inputs) = resolve_project(c,frame)?
+        let scope = scope_info(c,task,files)?
+        if !field(task,"repository").is_empty() {
+            scope = overlay(scope,obj([("repository",parse(field(frame,"repository"))?)]))
+        }
+        frame = talk(mut child,overlay(inputs,obj([("scope",scope)])))?
+    }
+    if field(frame,"op") != "done" { fail unavailable() }
+    member(frame,"view")
+}
+fn task_view(c: Settings, tid: i64, before: i64) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let child = launch("${c.root}/relay-worker",[c.db.clone(),"detail"],["LANG=C.UTF-8"],20)?
+    let view = detail(c,mut child,tid,before) catch { e => { child.abort(); fail e } }
+    finish(move child)?
+    check_result(view)?
+    if int_field(member(view,"task"),"id") != tid { fail unavailable() }
+    if member(view,"projectMemory").is_null() { omit(view,["projectMemory"]) } else { view }
+}
+
+fn code_scopes(c: Settings) -> std.json.Value {
+    let scopes = member(member(c.registry,"Relay code"),"scopes")
+    if scopes.is_null() { array([]) } else { scopes }
+}
+fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let names = registered(c)
+    let all = file_keys(projects(c))
+    for name in names { all.push(name.clone()) }
+    if has(c.registry,"Relay docs") { all.push("Relay docs") }
+    let plans = worker(c,"plan-view",obj([("op",js("plans")),("projects",path_array(names))]))?
+    let lessons = worker(c,"learning",obj([("op",js("learning")),("compare",flag(comparing(c)))]))?
+    let peek = std.sys.Fs.exists("${c.root}/web/peek/surface.wasm") catch { _ => false }
+    overlay(obj([
+        ("providers",route(c,"catalog",obj([]))?),("peek",flag(peek)),("projects",path_array(all)),
+        ("matrixProjects",path_array(matrix_names(c))),("docs",member(member(c.registry,"Relay docs"),"revision")),
+        ("code",member(member(c.registry,"Relay code"),"revision")),("scopes",code_scopes(c)),
+        ("registered",registered_projects(c)),("plans",plans),("source",member(c.source,"revision")),
+        ("live",flag(live(c,"strata"))),("memoryProjects",path_array(file_keys(memory_projects(c)))),
+        ("library",library_status(c)?)
+    ]),lessons)
+}
+
+fn read_api(c: Settings, path: str) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    match path {
+        "/api/board" | "/api/peek" => {
+            let args: Vec<str> = [c.db.clone()]
+            if path == "/api/board" { args.push("board") }
+            let raw = once("${c.root}/relay-peek",args,["LANG=C.UTF-8"],5,"")?
+            checked(raw)?
+        },
+        "/api/settings" => board_settings(c)?,
+        "/api/providers" => route(c,"catalog",obj([]))?,
+        "/api/source" => {
+            if c.source.is_null() { fail invalid("No source snapshot loaded.") }
+            c.source.clone()
+        },
+        "/api/library" => library_request(c,path,obj([]),false)?,
+        _ => fail invalid("Unknown view.")
+    }
+}
+
+fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let tid = call.task_id
+    let query = obj([("op",js(call.op)),("id",num(tid)),("query",js(call.body))])
+    let result = match call.op {
+        "read" => read_api(c,call.path)?,
+        "ask" => ask_source(c,parse(call.body)?)?,
+        "matrix" => matrix(c,call.path,call.body)?,
+        "action" => change(c,parse(call.body)?)?,
+        "command" => change(c,cli_command(c,parse(call.body)?)?)?,
+        "inspect" => inspect_task(c,tid,parse(call.body)?)?,
+        "task" => task_view(c,tid,call.before)?,
+        "projects" => registered_projects(c),
+        "scopes" => code_scopes(c),
+        "project" | "handoff" => {
+            let key = if call.op == "project" { obj([("project",js(call.project))]) } else { obj([("id",num(tid))]) }
+            worker(c,"context-view",overlay(key,obj([("op",js("handoff")),("projects",path_array(registered(c)))])))?
+        },
+        "plan" | "milestone" | "current-milestone" => {
+            require_project(c,call.project)?
+            let op = if call.op == "plan" { "plan" } else { "milestone" }
+            let data = obj([("op",js(op)),("project",js(call.project))])
+            if call.op == "milestone" { data = overlay(data,obj([("id",num(tid))])) }
+            worker(c,"plan-view",data)?
+        },
+        "skills" => worker(c,"learning",parse(call.body)?)?,
+        "related" => {
+            if comparing(c) { worker(c,"learning",obj([("op",js("related"))]))? }
+            else { obj([("state",js("disabled")),("pairs",array([]))]) }
+        },
+        "feedback" => worker(c,"context-view",obj([("op",js("feedback"))]))?,
+        "history" => member(worker(c,"search",obj([("id",num(tid)),("phrase",js(call.body))]))?,"items"),
+        "reviews" => worker(c,"context-view",query)?,
+        "memories" => project_memory(c,overlay(query,obj([("op",js("find-memories")),("rev",num(call.rev))])))?,
+        "commits" => history(c,decode_task(field(project_snapshot(c,"task",tid)?,"data"))?)?,
+        "guides" => find_guides(c,tid,call.rev,call.body)?,
+        "library-request" | "library-current" => library_request(c,call.path,parse(call.body)?,call.op == "library-current")?,
+        "lesson-guides" => lesson_guides(c,parse(call.body)?,false)?,
+        _ => fail invalid("Unknown view.")
+    }
+    dump(result)
+}

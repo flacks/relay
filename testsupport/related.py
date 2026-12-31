@@ -4,7 +4,7 @@ import os
 import subprocess
 import threading
 
-import clients
+from testsupport import clients
 
 WAKE = threading.Event()
 

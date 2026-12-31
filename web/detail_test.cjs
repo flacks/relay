@@ -153,23 +153,18 @@ async function exercise(browser, engine, width) {
       if (pathname === "/api/settings")
         return route.fulfill({ json: settings });
       if (pathname === "/api/board") return route.fulfill({ json: [task] });
-      if (pathname === "/peek/surface.wasm") {
+      if (pathname === "/peek/board.wasm") {
         loads++;
-        if (engine === "browser") return route.abort();
         return route.fulfill({
-          path: path.join(peek, "surface.wasm"),
+          path: path.join(peek, "board.wasm"),
           contentType: "application/wasm",
         });
       }
-      if (/^\/peek\/(abi|trap|render|window)\.js$/.test(pathname))
+      if (/^\/peek\/browser\.js$/.test(pathname))
         return route.fulfill({
           path: path.join(peek, path.basename(pathname)),
         });
-      if (
-        /^\/(mark\.svg|style\.css|theme\.js|app\.js|providers\.js)?$/.test(
-          pathname,
-        )
-      )
+      if (/^\/(mark\.svg|style\.css|theme\.js|app\.js)?$/.test(pathname))
         return route.fulfill({
           path: path.join(__dirname, pathname.slice(1) || "index.html"),
           headers: {
@@ -207,7 +202,7 @@ async function exercise(browser, engine, width) {
 
   await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await page.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
-  const request = page.waitForRequest(site + "/peek/surface.wasm");
+  const request = page.waitForRequest(site + "/peek/board.wasm");
   await page.goto(site);
   await request;
   await page
@@ -230,7 +225,6 @@ async function exercise(browser, engine, width) {
   // Changing tabs can create a second paging control before the first
   // request returns. Complete the two requests in reverse order.
   const earlier = button("Load earlier events");
-  const first = await earlier.elementHandle();
   const requestPage = page.waitForRequest(site + "/api/task/1?before=4");
   await earlier.click();
   await requestPage;
@@ -238,23 +232,11 @@ async function exercise(browser, engine, width) {
   await button("Activity").click();
   await earlier.click();
   await row(1).first().waitFor();
+  // The original paging button was detached when we switched tabs.
+  // Wait for the late response itself, independent of DOM bookkeeping.
+  const late = page.waitForResponse(site + "/api/task/1?before=4");
   resumeFirst();
-  await first.evaluate(
-    (button) =>
-      button.disabled &&
-      new Promise((resolve) => {
-        const observer = new MutationObserver(() => {
-          if (!button.disabled) {
-            observer.disconnect();
-            resolve();
-          }
-        });
-        observer.observe(button, {
-          attributes: true,
-          attributeFilter: ["disabled"],
-        });
-      }),
-  );
+  await (await late).finished();
   assert.equal(await row(1).count(), 1, "Apply the older page only once");
   assert.equal(await row(4).count(), 0);
   assert.equal(await fold(3).getAttribute("data-seq"), "4");
@@ -340,17 +322,14 @@ async function exercise(browser, engine, width) {
   // The poll can display an already saved note before the submission
   // returns. Clear only that draft, even after the form was replaced.
   const saving = page.waitForRequest(site + "/api/action");
-  await page.evaluate(() => {
-    const form = document.querySelector("#note");
-    window.submission = form.onsubmit(new Event("submit"));
-  });
+  await el("#note").evaluate((form) => form.requestSubmit());
   await saving;
   await page.clock.fastForward(4100);
   await row(69).waitFor();
   const disabled = await el("#note button").isDisabled();
   if (width === 320) await note.fill("Next draft");
   confirmNote();
-  await page.evaluate(() => window.submission);
+  await el("#note button:enabled").waitFor();
   assert.equal(await note.inputValue(), width === 320 ? "Next draft" : "");
   assert.ok(disabled);
   assert.ok(await el("#note button").isEnabled());
@@ -364,11 +343,9 @@ async function exercise(browser, engine, width) {
     args: ["--disable-background-networking", "--disable-sync"],
   });
   try {
-    for (const width of [1280, 320])
-      for (const engine of ["blood", "browser"])
-        await exercise(browser, engine, width);
+    for (const width of [1280, 320]) await exercise(browser, "blood", width);
     console.log(
-      "Activity, review cases and fallback agree on desktop and mobile.",
+      "Activity, review cases and drafts pass on desktop and mobile.",
     );
   } finally {
     await browser.close();

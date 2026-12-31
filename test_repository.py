@@ -7,8 +7,8 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-import git_project as project
-from git_project import git
+from testsupport import git_project as project
+from testsupport.git_project import git
 
 
 class Repository(unittest.TestCase):

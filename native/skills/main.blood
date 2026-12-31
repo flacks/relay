@@ -1,0 +1,87 @@
+namespace relay
+
+@derive(Copy)
+struct Unavailable {}
+const BAD_SKILL_REQUEST: str = "Invalid skill request."
+const EDIT_FRAME: u64 = 530432
+
+fn skill_frame(limit: u64) -> str needs { std.sys.Stdio } fails { LibraryError } {
+    let bytes=std.bytes.Bytes.new()
+    while bytes.len()<limit {
+        let n=std.sys.Stdio.read_in_max(mut bytes,limit-bytes.len()) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+        if n==0 {fail LibraryError{message:BAD_SKILL_REQUEST}}
+        if bytes.view_of()[bytes.len()-1]==10 {
+            let raw=bytes.to_str_range(0,bytes.len()-1) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+            if raw.contains("\n") {fail LibraryError{message:BAD_SKILL_REQUEST}}
+            if raw.contains("\\u") {
+                let _=std.json.Doc.parse_with(raw,std.json.ParseOptions{surrogates:.Reject}) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+            }
+            return raw
+        }
+    }
+    fail LibraryError{message:BAD_SKILL_REQUEST}
+}
+
+fn skill_client(path: str, raw: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let wire=dial(path,35000)?
+    defer close_wire(move wire)
+    send(mut wire,raw)?
+    let reply=receive_limited(mut wire,SNAPSHOT_BYTES+1)?
+    if !reply.starts_with("{") || !reply.ends_with("}") {fail Unavailable{}}
+    reply
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SkillView {snapshot: SkillSnapshot, action: str, data: std.json.Value}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SkillRead {revision: str, id: str, path: str = "SKILL.md"}
+
+fn skill_view(raw: str) -> str fails { LibraryError } {
+    let req=std.json.decode<SkillView>(raw) catch {_=>fail LibraryError{message:"Invalid skill snapshot."}}
+    let catalog=skill_catalog(req.snapshot)?
+    let data=std.json.encode(req.data)
+    if req.action=="catalog" {return std.json.encode(catalog)}
+    if req.action=="find" {return skill_find(req.snapshot,catalog,data)?}
+    if req.action=="destinations" {return skill_destinations(req.snapshot,catalog,data)?}
+    if req.action=="search" {return std.json.encode(skill_search(req.snapshot,data)?)}
+    if req.action=="read" {
+        let item=std.json.decode<SkillRead>(data) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+        if item.revision!=catalog.revision {fail LibraryError{message:"Library changed. Reload the skill list."}}
+        let .Some(i)=skill_index(req.snapshot,item.id,item.path) else {fail LibraryError{message:"Choose a document from this library."}}
+        return std.json.encode(LibraryPage{revision:item.revision,id:item.id,path:item.path,text:req.snapshot.files[i].text.clone()})
+    }
+    fail LibraryError{message:BAD_SKILL_REQUEST}
+}
+
+fn run_skills(args: Vec<str>) -> str
+    needs {std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process} fails {LibraryError} {
+    if args.len()==1 && args[0].starts_with("/") {return skill_checkout(args[0],skill_frame(EDIT_FRAME)?)?}
+    if args.len()==1 && args[0]=="view" {return skill_view(skill_frame(SNAPSHOT_BYTES+4194304)?)?}
+    if args.len()==2 && args[0]=="client" {
+        return skill_client(args[1],skill_frame(EDIT_FRAME)?) catch {_=>fail LibraryError{message:"Skill service unavailable. Reload to check the revision."}}
+    }
+    if (args.len()==3 || args.len()==4) && args[0]=="export" {
+        let packet=skill_export(args[1],args[2])?
+        let raw=std.json.encode(packet)
+        if raw.len()>SNAPSHOT_BYTES {fail LibraryError{message:"Export exceeds the library size limit."}}
+        if args.len()==3 {return raw}
+        write_skill_file(args[3],raw)?
+        return "{\"revision\":\"${packet.revision}\",\"files\":${packet.files.len()}}"
+    }
+    fail LibraryError{message:BAD_SKILL_REQUEST}
+}
+
+pub fn main() -> u8 {
+    provide {std.os.Libc, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess} {
+        let args=std.os.args()
+        let result=run_skills(args) catch {LibraryError{message}=>{
+            std.sys.Stdio.write_out("{\"error\":${std.json.encode(message)}}\n") catch {_=>return 1}
+            if !args.is_empty() && args[0]=="export" {return 1}
+            return 0
+        }}
+        std.sys.Stdio.write_out("$result\n") catch {_=>return 1}
+        0
+    }
+}

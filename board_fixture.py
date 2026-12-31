@@ -5,8 +5,7 @@ import json
 import sqlite3
 from contextlib import closing, contextmanager
 
-import host
-import web_server
+from testsupport import host, web_server
 
 
 def _cli_frame(args):

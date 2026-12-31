@@ -1,0 +1,113 @@
+namespace verify
+
+@derive(std.Json)
+struct Task { project: str, base: str, scope: str = "", edit: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Request { repo: str, task: Task, files: std.Map<str,str> }
+
+@derive(std.Json)
+struct Checkout {
+    parent: str
+    base: str
+    edit: bool
+    suite: str
+    checker: str = "host"
+    names: Vec<str> = []
+    inputs: Vec<str> = []
+    files: std.Map<str,str>
+}
+
+@derive(std.Json)
+priv struct Selection { id: str, files: Vec<str> }
+
+@derive(std.Json)
+priv struct Planning {
+    project: str
+    scope: str
+    expandable: Vec<str>
+    presets: Vec<Preset>
+}
+
+@derive(std.Json)
+struct Plan {
+    runner: str
+    suite: str
+    files: Vec<str> = []
+    suites: Vec<str> = []
+}
+
+struct Job { runner: str, suites: Vec<str>, checkout: Checkout }
+
+// The saved files/ranges grant authenticates the exact path set. A stale
+// selection may never substitute a different file in the same project.
+priv fn selected(app: str, req: Request) -> Selection
+    needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    let raw = "{\"files\":${std.json.encode(req.files.keys())}}"
+    let answer = result(once("$app/relay-git",[req.repo.clone(),"select"],git_env()?,30,raw)?)?
+    let choice = std.json.decode<Selection>(std.json.encode(answer)) catch { _ => fail failed() }
+    if req.task.scope != "files-${choice.id}" && req.task.scope != "ranges-${choice.id}" {
+        fail Failure { message: "Selected paths differ from the saved project scope." }
+    }
+    choice
+}
+
+fn job(app: str, parent: str, config: Manifest, req: Request) -> Job
+    needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    let project = req.task.project.clone()
+    let scope = req.task.scope.clone()
+    let names = Vec.new<str>()
+    if project == "Relay code" {
+        if scope.is_empty() { scope = "markdown" }
+    } else if project == "Relay docs" || config.projects.contains(project) {
+        if !scope.is_empty() { fail Failure { message: "Unexpected fixture scope." } }
+    } else if scope.starts_with("files-") || scope.starts_with("ranges-") {
+        names = selected(app,req)?.files
+        scope = if scope.starts_with("files-") { "files" } else { "ranges" }
+        project = ""
+    } else if config.external.contains(scope) {
+        project = ""
+    } else { fail Failure { message: "No registered checks for this scope." } }
+    let planning = Planning { project: project.clone(), scope: scope.clone(),
+        expandable: config.expandable.clone(), presets: config.presets.clone() }
+    let answer = result(once("$app/relay-git",[req.repo.clone(),"plan"],git_env()?,30,std.json.encode(planning))?)?
+    let plan = std.json.decode<Plan>(std.json.encode(answer)) catch { _ => fail failed() }
+    let checkout = Checkout { parent: parent.clone(), base: req.task.base.clone(), edit: req.task.edit,
+        suite: plan.suite.clone(), files: req.files.clone() }
+    match plan.runner {
+        "timer" | "fixture" => {
+            let .Some(sources) = config.projects.get_view(project) else { fail failed() }
+            checkout.names = sources.keys()
+            if plan.runner == "timer" { checkout.checker = "timer" }
+        },
+        "docs" => checkout.names = config.docs.clone(),
+        "static" => {
+            checkout.checker = "static"
+            checkout.names = names.clone()
+            checkout.inputs = names
+        },
+        "scope" => {
+            if project == "Relay code" {
+                checkout.inputs = config.inputs.clone()
+                checkout.names = plan.files.clone()
+                for preset in config.presets {
+                    if preset.id == scope {
+                        checkout.names = preset.files.clone()
+                        plan.suites = [scope.clone()]
+                    }
+                }
+            } else {
+                let .Some(profile) = config.external.get_view(scope) else { fail failed() }
+                checkout.names = profile.files.clone()
+                checkout.inputs = profile.inputs.clone()
+                plan.suites = ["policy"]
+            }
+            if plan.suites.is_empty() { fail failed() }
+        },
+        _ => fail failed()
+    }
+    checkout.names.sort()
+    checkout.inputs.sort()
+    Job { runner: plan.runner, suites: plan.suites, checkout }
+}

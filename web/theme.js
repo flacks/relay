@@ -1,8 +1,7 @@
-// Apply the saved theme before loading styles, including on slow links.
+// Restore the color preference before CSS loads, including on slow links.
 try {
-  if (localStorage.getItem("relay.theme") === "light") {
-    document.documentElement.dataset.theme = "light";
-  }
+  const saved = localStorage.getItem("relay.theme");
+  if (saved) document.documentElement.dataset.theme = saved;
 } catch {
-  // Storage can be disabled. The in-page switch still works.
+  // The switch also works in documents without persistent storage.
 }

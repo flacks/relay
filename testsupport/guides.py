@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from itertools import batched
 
-import library
+from testsupport import library
 
 ALIASES = {
     "gtk4": "gtk",

@@ -24,6 +24,26 @@ struct Reply {
     zipped: bool
 }
 
+service Backend {
+    fn handle(call: Call, req: http.Request) -> http.Response;
+}
+
+// Two full skill documents plus metadata, matching library.EDIT_LIMIT.
+const EDIT_LIMIT: u64 = 2 * 256 * 1024 + 4096
+
+layer Board(move authority: str): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let routes = post_routes()
+        for i in 0..routes.len() {
+            let (path, _) = routes[i]
+            b.add(.Post, path, i.to_u32())?
+        }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch(req, authority)
+    }
+}
+
 struct Disconnected {}
 
 // Read exact lengths, including for binary WASM and compressed assets.
@@ -61,6 +81,10 @@ fn exchange(call: Call, req: http.Request) -> http.Response needs { std.sys.Stdi
     let info = std.json.decode<Reply>(raw) catch { _ => fail Disconnected {} }
     if info.length > 67108864 { fail Disconnected {} }
     let body = receive(info.length)?
+    render_response(call,req,info,move body)
+}
+
+fn render_response(call: Call, req: http.Request, info: Reply, move body: std.bytes.Bytes) -> http.Response {
     let asset = info.status == 200 && !info.etag.is_empty() && !call.mime.is_empty()
     let matched = asset && req.header("If-None-Match") == .Some(info.etag.clone())
     let res = if matched {
@@ -78,6 +102,8 @@ fn exchange(call: Call, req: http.Request) -> http.Response needs { std.sys.Stdi
     // Revalidation must keep the cached document's policy. Match only the
     // exact page paths, independent of any query used to open the board.
     let wasm = asset && info.mime == "text/html" && info.filename.is_empty() &&
-        (call.op == "web" || call.op == "peek") && call.path == "index.html"
+        (((call.op == "web" || call.op == "peek") && call.path == "index.html") ||
+            (call.op == "source" && call.path == "source.html") ||
+            (call.op == "library" && call.path == "library.html"))
     protect(move res, info.mime, asset, wasm)
 }

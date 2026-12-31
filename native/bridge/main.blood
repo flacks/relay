@@ -128,11 +128,3 @@ priv fn dispatch() -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std
     }
     fail Unavailable {}
 }
-
-pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemEnv } {
-        let result = dispatch() catch { Unavailable {} => return 1 }
-        std.sys.Stdio.write_out("{\"op\":\"done\",\"result\":$result}\n") catch { std.sys.IoError { .. } => return 1 }
-        0
-    }
-}

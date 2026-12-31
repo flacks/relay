@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import worker_pipe
+from testsupport import worker_pipe
 
 
 class Pipe(unittest.TestCase):

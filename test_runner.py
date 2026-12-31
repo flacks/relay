@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import isolated_build as build
-import parcel
+from testsupport import isolated_build as build
+from testsupport import parcel
 
 
 # Low-level probes are confined to the suite. Board checks only request

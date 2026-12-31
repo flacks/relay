@@ -1,0 +1,5 @@
+Package {
+    name: "page"
+    src: "."
+    ffi: Ffi { symbols: ["open_page", "step_page", "read_page"] }
+}

@@ -1,0 +1,18 @@
+namespace web
+
+// Asset names and types come only from the router's fixed table.
+fn static_response(c: Settings, call: Call, req: http.Request) -> http.Response needs { std.sys.Fs } fails { Problem } {
+    if (call.op == "library" && !library_installed(c)) || (call.op == "source" && c.source.is_null()) {
+        fail invalid("Unknown view.")
+    }
+    if call.path.is_empty() || call.path.contains("/") || call.path.contains("..") { fail invalid("Unknown view.") }
+    let path = if call.op == "peek" { "${c.root}/web/peek/${call.path}" } else { "${c.root}/web/${call.path}" }
+    let data = std.sys.Fs.read(path) catch { _ => return reject(404) }
+    let tag = std.enc.hex_str(std.crypto.sha256(data))
+    let zipped = if call.gzip { std.compress.gzip.compress(data) } else { Vec.new<u8>() }
+    let use_zip = !zipped.is_empty() && zipped.len() < data.len()
+    let body = if use_zip { std.bytes.Bytes.from_vec(move zipped) } else { std.bytes.Bytes.from_vec(move data) }
+    let etag = if use_zip { "\"$tag-gz\"" } else { "\"$tag\"" }
+    let info = Reply { status: 200, length: body.len(), mime: call.mime.clone(), filename: "", etag, zipped: use_zip }
+    render_response(call,req,info,move body)
+}

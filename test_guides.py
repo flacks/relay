@@ -6,11 +6,9 @@ from threading import Barrier
 from unittest.mock import patch
 
 import board_fixture as board
-import guides
-import host
-import library
 import test_retrieval as fixtures
 from test_retrieval import action, link, view
+from testsupport import guides, host, library
 
 TITLE = "Check clock boundary dates"
 RULE = "Use a fixed timer."

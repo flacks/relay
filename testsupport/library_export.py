@@ -1,14 +1,12 @@
 """Offline export of reviewed Markdown blobs from one committed Git revision."""
 
-import argparse
 import json
 import os
 import re
 import subprocess
-from pathlib import Path
 
-import library
-from git_project import GIT_ENV
+from testsupport import library
+from testsupport.git_project import GIT_ENV
 
 
 def export(repo, revision):
@@ -72,20 +70,3 @@ def write(data, path):
         os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
     ) as out:
         out.write(raw)
-
-
-if __name__ == "__main__":
-    args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--repo", type=Path, required=True)
-    args.add_argument("--revision", required=True)
-    dest = args.add_mutually_exclusive_group(required=True)
-    dest.add_argument("--dry-run", action="store_true")
-    dest.add_argument("--output", type=Path)
-    options = args.parse_args()
-    packet = export(options.repo, options.revision)
-    if options.output:
-        write(packet, options.output)
-    guides = sum(row["path"].endswith("/SKILL.md") for row in packet["files"])
-    print(
-        f"{options.revision} · {guides} skills · {len(packet['files']) - guides} references"
-    )

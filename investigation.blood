@@ -96,7 +96,7 @@ fn locate(q:Inquiry) -> Vec<Reference> {
         }
         let testfile=file.path.contains("test")
         let weight:u64=if testfile && !terms.contains("test"){1}
-            else if file.path.ends_with(".md")||file.path.starts_with("web/"){2}else{4}
+            else if file.path.ends_with(".md")||file.path.starts_with("web/")||file.path.starts_with("browser/"){2}else{4}
         for i in 0..lines.len(){
             if lines[i].len()>1200 {continue}
             let score=relevance(lines[i],terms)
@@ -150,6 +150,15 @@ test "inquiry favors the selected line, skips unrelated files and limits matches
     assert focused[0].last==1
     assert locate(Inquiry{question:"absent",..q.clone()}).is_empty()
 }
+test "browser labels do not outrank worker code with the same matches" {
+    let files:Vec<SourceFile>=[
+        SourceFile{path:"browser/board/labels.blood",text:"skills"},
+        SourceFile{path:"native/worker/prompts.blood",text:"skills"}
+    ]
+    let src=SourceBundle{name:"demo",revision:"test",files,history:[],routes:[]}
+    assert locate(Inquiry{question:"skills",source:src})[0].path=="native/worker/prompts.blood"
+}
+
 test "direct local helpers provide evidence for the units of a limit" {
     let text="fn shorten(text: str) {\n    text.floor_char_boundary(12)\n}\n"
     for i in 0..35 {text.push("// $i\n")}

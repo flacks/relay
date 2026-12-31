@@ -1,0 +1,325 @@
+namespace web
+
+// Keep private library bytes inside the board/helper boundary. A single
+// action takes a fresh immutable snapshot, never a live path from a client.
+priv fn library_editor(c: Settings) -> bool { !setting(c,"RELAY_LIBRARY_SOCKET").is_empty() }
+priv fn library_installed(c: Settings) -> bool { library_editor(c) || !setting(c,"RELAY_LIBRARY").is_empty() }
+
+priv fn library_fields(data: std.json.Value, names: Vec<str>) -> bool {
+    let .Object {keys,..}=data else {return false}
+    if keys.len()!=names.len() {return false}
+    for name in names {if !has(data,name) {return false}}
+    true
+}
+
+priv fn library_remote(c: Settings, action: str, data: std.json.Value) -> std.json.Value
+    needs {std.sys.Process} fails {Problem} {
+    library_remote_within(c,action,data,38)?
+}
+
+priv fn library_remote_within(c: Settings, action: str, data: std.json.Value, seconds: u64) -> std.json.Value
+    needs {std.sys.Process} fails {Problem} {
+    let socket=setting(c,"RELAY_LIBRARY_SOCKET")
+    if socket.is_empty() {fail invalid("No skill editor available.")}
+    let wire=array([js(action),data.clone()])
+    let raw=once("${c.root}/relay-skills",["client",socket],["LANG=C.UTF-8"],seconds,"${dump(wire)}\n")?
+    checked(raw)?
+}
+
+priv fn refresh_library(c: Settings) -> std.json.Value needs {std.sys.Fs,std.sys.Process} fails {Problem} {
+    if library_editor(c) {return library_remote(c,"snapshot",obj([]))?}
+    let path=setting(c,"RELAY_LIBRARY")
+    if path.is_empty() {fail invalid("No skill library installed.")}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16_777_216) catch {_=>fail invalid("Invalid skill snapshot.")}
+    let raw=bytes.to_str() catch {_=>fail invalid("Invalid skill snapshot.")}
+    if raw.contains("\\u") {
+        let _=std.json.Doc.parse_with(raw,std.json.ParseOptions{surrogates:.Reject}) catch {_=>fail invalid("Invalid skill snapshot.")}
+    }
+    parse(raw)?
+}
+
+priv fn library_view(c: Settings, packet: std.json.Value, action: str, data: std.json.Value) -> std.json.Value
+    needs {std.sys.Process} fails {Problem} {
+    let raw="{\"action\":\"$action\",\"snapshot\":${dump(packet)},\"data\":${dump(data)}}\n"
+    checked(once("${c.root}/relay-skills",["view"],["LANG=C.UTF-8"],15,raw)?)?
+}
+
+priv fn library_catalog(c: Settings, packet: std.json.Value) -> std.json.Value
+    needs {std.sys.Process} fails {Problem} {
+    let result=library_view(c,packet,"catalog",obj([]))?
+    if library_editor(c) {return overlay(result,obj([("editable",flag(true))]))}
+    result
+}
+
+fn lesson_reference(ref: std.json.Value) -> std.json.Value fails {Problem} {
+    if !library_fields(ref,["lesson","rev","accepted"]) {
+        fail invalid("Choose a lesson backed by an accepted review.")
+    }
+    // Canonical field order lets the proof bind the same JSON values even
+    // when a second client sends the properties in a different order.
+    overlay(obj([("op",js("verify"))]),pick(ref,["lesson","rev","accepted"]))
+}
+
+fn verified_lesson(c: Settings, ref: std.json.Value) -> std.json.Value needs {std.sys.Fs,std.sys.Process} fails {Problem} {
+    worker(c,"learning",lesson_reference(ref)?)?
+}
+
+fn find_guides(c: Settings, tid: i64, rev: i64, query: str) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Process} fails {Problem} {
+    let guard=lock(c,"library")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let request=obj([("op",js("guides")),("id",num(tid)),("rev",num(rev)),("query",js(query))])
+    let view=worker(c,"context-view",request)?
+    if toggle(view,"full") {return array([])}
+    if !library_installed(c) {fail invalid("Choose a Ready task with a skill library.")}
+    library_view(c,refresh_library(c)?,"find",overlay(view,obj([("query",js(query))])))?
+}
+
+priv fn context_fields(op: str) -> Vec<str> {
+    match op {
+        "include-review" | "remove-review"=>["op","id","rev","source","sourceRev"],
+        "include-guide" | "remove-guide"=>["op","id","rev","skill","version","line"],
+        "rate-guide"=>["op","id","rev","skill","version","previous","rating"],
+        "include-handoff" | "remove-handoff"=>["op","id","rev","version"],
+        _=>[]
+    }
+}
+
+fn edit_context(c: Settings, data: std.json.Value) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Process} fails {Problem} {
+    let op=field(data,"op")
+    let names=context_fields(op)
+    if names.is_empty() || !library_fields(data,names) {fail invalid("Choose an item from the preview.")}
+    if op!="include-guide" {return member(worker(c,"context-edit",data)?,"task")}
+    // Same order as a reviewed edit. The client supplies an identity and
+    // line, never the excerpt bytes or library revision.
+    let guard=lock(c,"library")?
+    defer std.sys.Fs.Lock.release(move guard)
+    if !library_installed(c) || field(data,"skill").is_empty() {fail invalid("Choose a skill from the library.")}
+    let packet=refresh_library(c)?
+    let revision=member(packet,"revision")
+    let page=library_view(c,packet,"read",obj([("revision",revision.clone()),("id",member(data,"skill"))]))?
+    let request=overlay(data,obj([("revision",revision),("body",member(page,"text"))]))
+    member(worker(c,"context-edit",request)?,"task")
+}
+
+priv fn skill_markdown_ok(text: str) -> bool {
+    if text.len()>262144 {return false}
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if c<9 || (c>10 && c<32) || c==127 || (c==194 && i+1<text.len() && text.byte(i+1)<=159) {return false}
+    }
+    true
+}
+
+fn lesson_guides(c: Settings, data: std.json.Value, draft: bool) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Process} fails {Problem} {
+    if !library_editor(c) {fail invalid("No skill editor available.")}
+    let names:Vec<str>=if draft {["lesson","rev","accepted","revision","id"]} else {["lesson","rev","accepted","query"]}
+    if !library_fields(data,names) {fail invalid("Choose a reviewed lesson and a skill.")}
+    let guard=lock(c,"library")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let preview=verified_lesson(c,pick(data,["lesson","rev","accepted"]))?
+    let lesson=member(preview,"skill")
+    let packet=refresh_library(c)?
+    if !draft {
+        if field(data,"query").is_empty() {lesson=overlay(lesson,pick(preview,["usage"]))}
+        return library_view(c,packet,"destinations",obj([("lesson",lesson),("query",member(data,"query"))]))?
+    }
+    let page=library_view(c,packet,"read",pick(data,["revision","id"]))?
+    let proposal=engine(c,"lesson-draft",obj([("rule",member(lesson,"text")),("body",member(page,"text"))]))?
+    if toggle(proposal,"included") {fail invalid("This guide already contains that rule.")}
+    if !skill_markdown_ok(field(proposal,"text")) {
+        fail invalid("This draft exceeds the guide limit or contains control characters.")
+    }
+    overlay(overlay(page,pick(lesson,["project","accepted"])),pick(proposal,["text","line"]))
+}
+// The dispatcher's shared memory holds only random single-use tickets,
+// helper bindings and the last count for Settings. Neither the draft nor
+// the diff is saved. Every call below runs under the library lock.
+@derive(std.Json)
+priv struct LibraryTicket { proof: str, token: str, lesson: str }
+@derive(std.Json)
+priv struct LibrarySession {
+    revision: str = ""
+    count: i64 = -1
+    reviews: Vec<LibraryTicket> = []
+}
+
+priv fn library_session() -> LibrarySession needs { Dispatch } fails {Problem} {
+    let raw=Dispatch.library_tickets()
+    if raw.is_empty() {return LibrarySession{}}
+    std.json.decode<LibrarySession>(raw) catch {_=>fail unavailable()}
+}
+
+priv fn library_remember(catalog: std.json.Value) needs { Dispatch } fails {Problem} {
+    let session=library_session()?
+    let revision=field(catalog,"revision")
+    let .List{items}=member(catalog,"skills") else {fail unavailable()}
+    if session.revision!=revision {session.reviews.clear()}
+    session.revision=revision.clone()
+    session.count=items.len().to_i64()
+    Dispatch.set_library_tickets(std.json.encode(session))
+}
+
+fn library_status(c: Settings) -> std.json.Value needs {Dispatch,std.sys.Fs,std.sys.Process} fails {Problem} {
+    if !library_installed(c) {return .Null}
+    fetch_library_status(c) catch {_=>{
+        if library_editor(c) {return obj([("count",js("…"))])}
+        .Null
+    }}
+}
+
+priv fn fetch_library_status(c: Settings) -> std.json.Value needs {Dispatch,std.sys.Fs,std.sys.Process} fails {Problem} {
+    // The status badge must not queue behind an edit or block the board
+    // for the full editor timeout. Recheck after taking the ticket lock.
+    let session=library_session()?
+    if session.count<0 {
+        let guard=lock(c,"library")?
+        defer std.sys.Fs.Lock.release(move guard)
+        session=library_session()?
+        if session.count<0 {
+            let packet=if library_editor(c) {library_remote_within(c,"snapshot",obj([]),3)?}
+                else {refresh_library(c)?}
+            library_remember(library_catalog(c,packet)?)?
+            session=library_session()?
+        }
+    }
+    let status=obj([("revision",js(session.revision)),("count",num(session.count))])
+    if library_editor(c) {return overlay(status,obj([("editable",flag(true))]))}
+    status
+}
+
+priv fn library_issue(preview: std.json.Value, ref: std.json.Value) -> std.json.Value
+    needs {Dispatch,std.sys.Random} fails {Problem} {
+    let session=library_session()?
+    let revision=field(preview,"revision")
+    if revision!=session.revision {session=LibrarySession{revision:revision.clone()}}
+    if session.reviews.len()>=32 {session.reviews=session.reviews.slice(1,32)}
+    let entropy=std.sys.Random.bytes(32) catch {_=>fail unavailable()}
+    let proof=std.enc.hex_str(entropy.view_of())
+    let lesson=if ref.is_null() {""} else {dump(lesson_reference(ref)?)}
+    session.reviews.push(LibraryTicket{proof:proof.clone(),token:field(preview,"token"),lesson})
+    Dispatch.set_library_tickets(std.json.encode(session))
+    overlay(preview,obj([("token",js(proof))]))
+}
+
+priv fn library_consume(data: std.json.Value, ref: std.json.Value) -> std.json.Value
+    needs {Dispatch} fails {Problem} {
+    let session=library_session()?
+    let proof=field(data,"token")
+    for i in 0..session.reviews.len() {
+        if session.reviews[i].proof!=proof {continue}
+        let ticket=session.reviews.remove(i) catch {_=>fail unavailable()}
+        Dispatch.set_library_tickets(std.json.encode(session))
+        let lesson=if ref.is_null() {""} else {dump(lesson_reference(ref)?)}
+        if lesson!=ticket.lesson {fail invalid("Review the change with its original lesson.")}
+        return overlay(data,obj([("token",js(ticket.token))]))
+    }
+    fail invalid("Review this change again before committing.")
+}
+
+priv fn guarded_library_edit(c: Settings, mut child: std.sys.IoChild, ref: std.json.Value, data: std.json.Value)
+    -> std.json.Value needs { std.sys.Clock, std.sys.Process} fails {Problem} {
+    let reply=talk(mut child,lesson_reference(ref)?)?
+    check_result(reply)?
+    if !library_fields(reply,["op"]) || field(reply,"op")!="verified" {
+        fail invalid("Review the rule and its evidence again.")
+    }
+    let result=library_remote(c,"commit",data)?
+    if field(talk(mut child,obj([("op",js("release"))]))?,"op")!="done" {fail unavailable()}
+    result
+}
+
+priv fn reviewed_library_commit(c: Settings, ref: std.json.Value, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Fs,std.sys.Process} fails {Problem} {
+    if ref.is_null() {return library_remote(c,"commit",data)?}
+    // The worker keeps accepted evidence locked until the Git operation
+    // returns. A failed exchange closes the pipe and rolls back the guard.
+    let guard=lock(c,"write")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let child=launch("${c.root}/relay-worker",[c.db.clone(),"guard-lesson"],["LANG=C.UTF-8"],45)?
+    let result=guarded_library_edit(c,mut child,ref,data) catch {e=>{child.abort();fail e}}
+    finish(move child)?
+    result
+}
+
+priv fn edit_library(c: Settings, action: str, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock, Dispatch,std.sys.Fs,std.sys.Process,std.sys.Random} fails {Problem} {
+    if !library_editor(c) || !data.is_object() {fail invalid("No skill editor available.")}
+    let ref=member(data,"lesson")
+    if !ref.is_null() && ((action!="preview" && action!="commit") || field(data,"path")!="SKILL.md") {
+        fail invalid("Choose a skill guide for this lesson.")
+    }
+    let request=omit(data,["lesson"])
+    if action=="commit" {
+        let checked=library_consume(request,ref)?
+        let packet=reviewed_library_commit(c,ref,checked)?
+        Dispatch.set_library_tickets("")
+        let catalog=library_catalog(c,packet)?
+        library_remember(catalog)?
+        return catalog
+    }
+    if !ref.is_null() {let _=verified_lesson(c,ref)?}
+    let result=library_remote(c,action,request)?
+    if action=="preview" {return library_issue(result,ref)?}
+    result
+}
+
+fn library_request(c: Settings, path: str, data: std.json.Value, latest: bool) -> std.json.Value
+    needs { std.sys.Clock, Dispatch,std.sys.Fs,std.sys.Process,std.sys.Random} fails {Problem} {
+    if latest && path!="/api/library/search" && path!="/api/library/read" && path!="/api/library/history" {
+        fail invalid("Unknown library view.")
+    }
+    if path=="/api/library/lesson" {return lesson_guides(c,data,true)?}
+    let guard=lock(c,"library")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let request=data.clone()
+    if latest {
+        if !library_installed(c) {fail invalid("No skill library installed.")}
+        let head=if library_editor(c) {library_remote(c,"head",obj([]))?} else {refresh_library(c)?}
+        request=overlay(data,pick(head,["revision"]))
+    }
+    for action in ["history","version","preview","commit"] {
+        if path=="/api/library/$action" {return edit_library(c,action,request)?}
+    }
+    let packet=refresh_library(c)?
+    if path=="/api/library" {
+        let catalog=library_catalog(c,packet)?
+        library_remember(catalog)?
+        return catalog
+    }
+    if path=="/api/library/search" && library_fields(request,["revision","query"]) {
+        return library_view(c,packet,"search",request)?
+    }
+    if path=="/api/library/read" && library_fields(request,["revision","id","path"]) {
+        return library_view(c,packet,"read",request)?
+    }
+    fail invalid("Choose a document or a search from the library.")
+}
+
+test "Only the board can supply guide bytes and the current revision" {
+    let data=parse(r#"{"op":"include-guide","id":1,"rev":2,"skill":"tests/time","line":3,"version":"a"}"#)?
+    let fields=context_fields("include-guide")
+    assert library_fields(data,fields)
+    assert !library_fields(overlay(data,obj([("body",js("untrusted"))])),fields)
+    assert !library_fields(overlay(data,obj([("revision",js("other"))])),fields)
+}
+test "Review tickets are one-time and carry neither Markdown nor diffs" {
+    let q=std.sync.Shared.new_mutex(Pending{jobs:[]})
+    defer q.release_mutex()
+    provide {Dispatcher(q),std.sys.Random.Live} {
+        let ref=obj([("lesson",num(1)),("rev",num(2)),("accepted",num(3))])
+        let preview=obj([("token",js("digest")),("revision",js("saved")),("diff",js("private Markdown"))])
+        let reviewed=library_issue(preview,ref)?
+        assert field(reviewed,"token")!="digest" && !Dispatch.library_tickets().contains("private Markdown")
+        assert (try library_consume(reviewed,.Null)) is .Err(_)
+        assert (try library_consume(reviewed,ref)) is .Err(_)
+        let again=library_issue(preview,ref)?
+        assert field(library_consume(again,ref)?,"token")=="digest"
+        assert (try library_consume(again,ref)) is .Err(_)
+        let stale=library_issue(preview,.Null)?
+        library_remember(obj([("revision",js("other")),("skills",array([]))]))?
+        assert (try library_consume(stale,.Null)) is .Err(_)
+    }
+}

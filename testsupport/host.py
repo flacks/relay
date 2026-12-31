@@ -1,4 +1,4 @@
-"""Single-operator loopback host. Run the Blood engine on each state transition."""
+"""Reference coordinator for isolated worker tests and browser fixtures only."""
 
 import atexit
 import gzip
@@ -8,33 +8,33 @@ import os
 import re
 import secrets
 import subprocess
-import sys
 import threading
-from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 
-import adapters
-import clients
-import git_project
-import guides
-import library
 import project_bundle
-import related
-import source_ask
-import web_server
-import worker_pipe
-from adapters import (
+from testsupport import (
+    adapters,
+    clients,
+    git_project,
+    guides,
+    library,
+    related,
+    source_ask,
+    web_server,
+    worker_pipe,
+)
+from testsupport.adapters import (
     PROJECTS,
     completion,
     memory_search,
 )
-from adapters import (
+from testsupport.adapters import (
     saved_completion as saved_reply,
 )
-from clients import native
+from testsupport.clients import native
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 PEEK_READER = native("relay-peek")
@@ -75,7 +75,7 @@ def load_projects(directory):
 def load_source(path):
     # A systemd credential has a fixed name. Detect gzip by content and
     # bound the expanded input as well as the bytes on disk.
-    limit = 2 * 1024 * 1024
+    limit = 4 * 1024 * 1024
     if path.stat().st_size > limit:
         raise ValueError("Oversized snapshot.")
     with path.open("rb") as stream:
@@ -1639,44 +1639,3 @@ def serve_request(
         return web_server.Reply(
             500, b'{"error":"Operation unavailable. Refresh to check."}'
         )
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    if len(sys.argv) > 1:
-        if len(sys.argv) != 4 or sys.argv[1] != "import":
-            raise SystemExit("Usage: python3 host.py import PROJECT TITLE < demo.jsonl")
-        try:
-            init(recover=False)
-            imported = import_transcript(
-                sys.argv[2], sys.argv[3], sys.stdin.buffer.read(7500001)
-            )
-        except (ValueError, subprocess.SubprocessError) as exc:
-            raise SystemExit(str(exc)) from None
-        print("Ready task #" + str(imported["id"]))
-        raise SystemExit()
-    if os.environ.get("CREDENTIALS_DIRECTORY"):
-        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "relay-source"
-        if path.is_file():
-            SOURCE = load_source(path)
-    directory = os.environ.get("RELAY_PROJECTS_DIR") or os.environ.get(
-        "CREDENTIALS_DIRECTORY"
-    )
-    if directory:
-        PROJECT_BUNDLES = load_projects(Path(directory))
-    library_path = os.environ.get("RELAY_LIBRARY")
-    if os.environ.get("RELAY_LIBRARY_SOCKET"):
-        LIBRARY_EDITOR = library.remote(os.environ["RELAY_LIBRARY_SOCKET"])
-        with suppress(ValueError):
-            refresh_library()
-    elif library_path and Path(library_path).is_file():
-        LIBRARY = library.load(Path(library_path))
-    # Bind before recovery so a second host cannot interrupt active workers.
-    STARTING.set()
-    with serve() as server:
-        init(seed=True)
-        if matrix_projects():
-            threading.Thread(target=deliver_alerts, daemon=True).start()
-        related.start(related_job)
-        STARTING.clear()
-        server.wait()

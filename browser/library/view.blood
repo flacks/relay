@@ -1,0 +1,281 @@
+namespace page
+
+@derive(std.Json)
+struct Skill {id:str, category:str, name:str, description:str, references:Vec<str>}
+@derive(std.Json)
+struct Hit {id:str, path:str, line:u64, snippet:str}
+@derive(std.Json)
+struct Version {commit:str, date:str}
+@derive(std.Json)
+struct Lesson {lesson:u64, rev:u64, accepted:u64}
+@derive(std.Json)
+struct Reply {
+    error:str=""
+    revision:str=""
+    editable:bool=false
+    skills:Vec<Skill>=[]
+    hits:Vec<Hit>=[]
+    total:u64=0
+    text:str=""
+    id:str=""
+    path:str=""
+    token:str=""
+    diff:str=""
+    versions:Vec<Version>=[]
+    project:str=""
+    accepted:u64=0
+    line:u64=0
+}
+struct SkillCatalog {skills:Vec<Skill>=[], revision:str="", editable:bool=false}
+struct SearchResults {hits:Vec<Hit>=[], total:u64=0}
+
+struct Model {
+    catalog:SkillCatalog=SkillCatalog{}
+    query:str=""
+    category:str=""
+    search_ticket:u64=0
+    read_ticket:u64=0
+    opened_at:u64=0
+    reading:bool=false
+    refs_open:bool=false
+    index:u64=0
+    path:str=""
+    first:u64=0
+    last:u64=0
+    ready:bool=false
+    original:str=""
+    lesson:Option<Lesson>=.None
+    edit:Editor=Editor{}
+}
+
+fn skill_index(catalog:SkillCatalog,id:str) -> Option<u64> {
+    for i in 0..catalog.skills.len() {if catalog.skills[i].id==id {return .Some(i)}}
+    .None
+}
+
+fn search(mut s:Model, now:bool, mut out:Vec<Command>) {
+    s.search_ticket+=1
+    emit(mut out,"timer","","0","search")
+    flag(mut out,"#category","disabled",!s.query.is_empty())
+    emit(mut out,"value","#category",if s.query.is_empty() {s.category.clone()} else {""})
+    if s.query.is_empty() {
+        show_results(s,SearchResults{},mut out)
+        return
+    }
+    text(mut out,"#results","")
+    text(mut out,"#status","Searching…")
+    if now {search_request(s,mut out)}
+    else {emit(mut out,"timer","","240","search")}
+}
+
+priv fn search_request(s:Model,mut out:Vec<Command>) {
+    if s.query.is_empty() {return}
+    let body="{\"revision\":${std.json.encode(s.catalog.revision)},\"query\":${std.json.encode(s.query)}}"
+    emit(mut out,"fetch","/api/library/search",body,"search:${s.search_ticket}")
+}
+
+fn catalog_loaded(mut s:Model, reply:Reply,mut out:Vec<Command>) {
+    s.catalog=SkillCatalog{skills:reply.skills.clone(),revision:reply.revision.clone(),editable:reply.editable}
+    text(mut out,".library header small",if reply.editable {"Local · main"} else {"Read only"})
+    text(mut out,"#revision",shorten(reply.revision))
+    attr(mut out,"#revision","title",reply.revision)
+    let groups=std.Set.new<str>()
+    let total:u64=0
+    let options="<option value=\"\">All categories</option>"
+    for skill in reply.skills {
+        total+=skill.references.len()
+        if groups.insert(skill.category.clone()) {options.push("<option>${esc(skill.category)}</option>")}
+    }
+    markup(mut out,"#category",options)
+    text(mut out,"#total","${count(reply.skills.len(),"skill")} · ${count(total,"reference")}")
+    flag(mut out,"#search","disabled",false)
+    search(mut s,false,mut out)
+}
+
+fn close_references(mut s:Model,mut out:Vec<Command>) {
+    s.refs_open=false
+    flag(mut out,"#references","open",false)
+}
+
+fn back(mut s:Model,mut out:Vec<Command>) {
+    s.reading=false
+    close_references(mut s,mut out)
+    toggle(mut out,"body","reading",false)
+    emit(mut out,"focus","#search")
+    emit(mut out,"focus","#results [aria-current]")
+}
+
+fn document_request(s:Model,action:str,mut out:Vec<Command>) {
+    let body=std.json.object()
+    body.push("revision",encode_text(s.catalog.revision))
+    body.push("id",encode_text(s.catalog.skills[s.index].id))
+    if action!="lesson" {body.push("path",encode_text(s.path))}
+    if action=="version" {body.push("commit",encode_text(s.edit.restore))}
+    if action=="preview" || action=="commit" {
+        body.push("text",encode_text(s.edit.draft))
+        if action=="commit" {body.push("token",encode_text(s.edit.token))}
+    }
+    if s.lesson is .Some(src) {
+        if action=="lesson" {
+            body.push("lesson",encode_num(src.lesson))
+            body.push("rev",encode_num(src.rev))
+            body.push("accepted",encode_num(src.accepted))
+        } else if action=="preview" || action=="commit" {
+            let lesson=std.json.object()
+            lesson.push("lesson",encode_num(src.lesson))
+            lesson.push("rev",encode_num(src.rev))
+            lesson.push("accepted",encode_num(src.accepted))
+            body.push("lesson",lesson.finish())
+        }
+    }
+    emit(mut out,"fetch","/api/library/$action",body.finish().encode(),"$action:${s.read_ticket}")
+}
+
+fn open_file(mut s:Model,index:u64,path:str,first:u64,last:u64,lesson:Option<Lesson>,mut out:Vec<Command>) {
+    if index>=s.catalog.skills.len() || !valid_file(s.catalog.skills[index],path) {return}
+    s.read_ticket+=1
+    s.opened_at=s.search_ticket
+    s.index=index
+    s.path=path.clone()
+    s.first=first
+    s.last=last
+    s.ready=false
+    s.reading=true
+    s.original=""
+    s.lesson=lesson.clone()
+    close_references(mut s,mut out)
+    let skill=s.catalog.skills[index]
+    flag(mut out,"#welcome,#file-actions","hidden",true)
+    flag(mut out,"#tools,#page","hidden",false)
+    toggle(mut out,"body","reading",true)
+    flag(mut out,"#guide","disabled",path=="SKILL.md")
+    text(mut out,"#file",if path=="SKILL.md" {skill.id.clone()} else {"${skill.id} / $path"})
+    flag(mut out,"#references","hidden",skill.references.is_empty())
+    text(mut out,"#references summary","References · ${skill.references.len()}")
+    let refs=""
+    for file in skill.references {
+        if file.starts_with("references/") {refs.push(path_button(file,file[11..file.len()].clone()))}
+    }
+    markup(mut out,"#references div",refs)
+    text(mut out,"#content","")
+    emit(mut out,"scroll","#page","0")
+    mark_current(s,mut out)
+    toggle(mut out,"#reader-error","saved",false)
+    text(mut out,"#reader-error","Opening…")
+    document_request(s,"read",mut out)
+}
+
+priv fn number_ok(value:str,zero:bool) -> bool {
+    if value.is_empty() || (!zero && value.starts_with("0")) {return false}
+    for i in 0..value.len() {if value.byte(i)<48 || value.byte(i)>57 {return false}}
+    (std.num.parse_u64(value) ?? 9007199254740992) <= 9007199254740991
+}
+
+priv fn initial_link(mut s:Model,hash:str,mut out:Vec<Command>) {
+    let parts=hash.split("/")
+    if hash.starts_with("#lesson/") {
+        if parts.len()!=7 || !number_ok(parts[1],false) || !number_ok(parts[2],true) || !number_ok(parts[3],false) {
+            text(mut out,"#status","Invalid draft. Choose a skill again in Learning.")
+            return
+        }
+        let index=skill_index(s.catalog,"${parts[5]}/${parts[6]}") ?? s.catalog.skills.len()
+        if !s.catalog.editable || parts[4]!=s.catalog.revision || index==s.catalog.skills.len() {
+            text(mut out,"#status","Library changed. Choose a skill again in Learning.")
+            return
+        }
+        let lesson=Lesson{lesson:integer(parts[1]),rev:integer(parts[2]),accepted:integer(parts[3])}
+        open_file(mut s,index,"SKILL.md",0,0,.Some(lesson),mut out)
+    } else if hash.starts_with("#guide/") && parts.len()==5 {
+        let span=parts[4].split("-")
+        if span.len()!=2 || !number_ok(span[0],true) || !number_ok(span[1],true) {return}
+        let index=skill_index(s.catalog,"${parts[2]}/${parts[3]}") ?? s.catalog.skills.len()
+        if parts[1]!=s.catalog.revision || index==s.catalog.skills.len() {
+            text(mut out,"#status","Library changed. See the saved excerpt in the task.")
+            return
+        }
+        open_file(mut s,index,"SKILL.md",integer(span[0]),integer(span[1]),.None,mut out)
+    }
+}
+
+priv fn show_document(mut s:Model, reply:Reply,mut out:Vec<Command>) {
+    if reply.id!=s.catalog.skills[s.index].id || reply.path!=s.path {
+        text(mut out,"#reader-error","File changed. Reload to retry.")
+        return
+    }
+    s.original=reply.text.clone()
+    if s.lesson.is_some() {
+        document_request(s,"lesson",mut out)
+        return
+    }
+    ready_document(mut s,mut out)
+}
+
+fn ready_document(mut s:Model,mut out:Vec<Command>) {
+    s.ready=true
+    text(mut out,"#reader-error","")
+    flag(mut out,"#file-actions","hidden",!s.catalog.editable)
+    display(s,mut out)
+}
+
+priv fn response_event(mut s:Model,e:Signal,data:[u8],mut out:Vec<Command>) {
+    let tag=e.id.split(":")
+    let op=tag[0]
+    let is_search=op=="search"
+    let editor=op=="preview" || op=="commit" || op=="version" || op=="history"
+    if op!="catalog" {
+        let expected=if is_search {s.search_ticket} else {s.read_ticket}
+        if tag.len()!=2 || integer(tag[1])!=expected {return}
+    }
+    let r=std.json.decode_bytes<Reply>(data) catch {_=>Reply{}}
+    let error=r.error.clone()
+    if error.is_empty() && (e.status<200 || e.status>=300 || r.revision.is_empty()) {
+        error=if op=="commit" {"Commit not confirmed. Copy your draft before reloading to check."}
+            else {"Library unavailable. Reload to retry."}
+    }
+    if error.is_empty() && op!="commit" && op!="catalog" && r.revision!=s.catalog.revision {
+        error="Library changed. Reload to see the new revision."
+    }
+    if editor {editor_response(mut s,op,r,error,mut out);return}
+    if !error.is_empty() {
+        text(mut out,if is_search || op=="catalog" {"#status"} else {"#reader-error"},error)
+        return
+    }
+    match op {
+        "catalog"=>{catalog_loaded(mut s,r,mut out);initial_link(mut s,e.hash,mut out)},
+        "search"=>show_results(s,SearchResults{hits:r.hits,total:r.total},mut out),
+        "read"=>show_document(mut s,r,mut out),
+        "lesson"=>lesson_ready(mut s,r,mut out),
+        _=>()
+    }
+}
+
+fn update(mut s:Model,e:Signal,data:[u8],mut out:Vec<Command>) {
+    if e.op=="init" {emit(mut out,"fetch","/api/library","","catalog");return}
+    if e.op=="response" {response_event(mut s,e,data,mut out);return}
+    if e.op=="timer" && e.id=="search" {search_request(s,mut out);return}
+    if e.op=="toggle" && e.id=="references" {s.refs_open=e.checked;return}
+    if !s.edit.mode.is_empty() {editor_event(mut s,e,mut out);return}
+    if e.op=="input" && e.id=="search" {
+        s.query=e.value.trim().clone()
+        search(mut s,false,mut out)
+    } else if e.op=="change" && e.id=="category" {
+        s.category=e.value.clone()
+        search(mut s,false,mut out)
+    } else if e.op=="keydown" {
+        if e.key=="Enter" && e.id=="search" {search(mut s,true,mut out)}
+        else if e.key=="/" && e.id!="search" {
+            emit(mut out,"prevent")
+            back(mut s,mut out)
+            emit(mut out,"focus","#search")
+        } else if e.key=="Escape" && e.id!="search" {
+            if s.refs_open {close_references(mut s,mut out)} else {back(mut s,mut out)}
+        }
+    } else if e.op=="click" {
+        if e.id=="back" {back(mut s,mut out);return}
+        if e.meta.contains("path") {
+            let index=if e.meta.contains("index") {integer(field(e.meta,"index"))} else {s.index}
+            let line=integer(field(e.meta,"line"))
+            open_file(mut s,index,field(e.meta,"path"),line,line,.None,mut out)
+        } else if s.catalog.editable && s.ready {editor_event(mut s,e,mut out)}
+    }
+}

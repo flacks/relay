@@ -86,7 +86,7 @@ priv fn invalid_request(reason: str) -> http.Response {
     protect(http.Response.text(409, msg), "application/json", false, false)
 }
 
-fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.Stdio } {
+fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend } {
     let host = single(req, "Host") catch { _ => return reject(403) }
     let origin = single(req, "Origin") catch { _ => return reject(403) }
     if host != .Some(authority.clone()) { return reject(403) }
@@ -128,13 +128,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { std.sys.
         get.gzip = !get.mime.is_empty() && accepts_gzip(req.header("Accept-Encoding") ?? "")
         get
     }
-    exchange(call, req) catch {
-        _ => {
-            // A lost response may already have committed a change. Never retry.
-            std.sys.Stdio.write_out("disconnected\n") catch { _ => return reject(503) }
-            return reject(503)
-        }
-    }
+    Backend.handle(call,req)
 }
 
 test "Accept only explicit gzip and JSON media types" {

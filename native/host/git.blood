@@ -1,0 +1,233 @@
+namespace web
+
+fn git_env(c: Settings) -> Vec<str> {
+    let path = setting(c,"PATH")
+    [
+        "PATH=$path","LANG=C.UTF-8","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1",
+        "GIT_AUTHOR_NAME=Relay Lab","GIT_AUTHOR_EMAIL=lab@example.test",
+        "GIT_COMMITTER_NAME=Relay Lab","GIT_COMMITTER_EMAIL=lab@example.test"
+    ]
+}
+
+priv fn git_reply(raw: str) -> std.json.Value fails { Problem } {
+    let reply = checked(raw)?
+    let result = member(reply,"result")
+    if field(reply,"op") != "done" || !(result is .Object { .. }) { fail unavailable() }
+    check_result(result)?
+    result
+}
+
+fn git_review(c: Settings, repo: str, action: str, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let payload = dump(data)
+    if payload.len() >= 8000000 { fail invalid("Project request too large.") }
+    git_reply(once("${c.root}/relay-git",[repo.clone(),action.clone()],git_env(c),30,"$payload\n")?)?
+}
+
+priv fn git_hex(value: str, n: u64) -> bool {
+    if value.len() != n { return false }
+    for i in 0..n {
+        let b = value.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+fn selected(scope: str) -> bool {
+    if scope.starts_with("files-") { return git_hex(scope[6..scope.len()],16) }
+    if scope.starts_with("ranges-") { return git_hex(scope[7..scope.len()],16) }
+    false
+}
+
+fn ranged(scope: str) -> bool {
+    if scope.starts_with("expanded-") && scope.len() == 15 {
+        for i in 9..15 { if scope.byte(i) != 48 && scope.byte(i) != 49 { return false } }
+        return scope.contains("1")
+    }
+    scope == "context" || (scope.starts_with("ranges-") && selected(scope))
+}
+
+fn scope_id(task: std.json.Value) -> str {
+    let scope = field(task,"scope")
+    if field(task,"project") == "Relay code" {
+        return if scope.is_empty() { "markdown" } else { scope }
+    }
+    if selected(scope) || scope == "subq-routing" { scope } else { "" }
+}
+
+fn scope_info(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let key = scope_id(task)
+    if key.is_empty() { return .Null }
+    let names = file_keys(files)
+    names.sort()
+    if field(task,"project") == "Relay code" {
+        if key.starts_with("expanded-") {
+            let plan = git_review(c,c.root,"plan",obj([
+                ("project",js("Relay code")),("scope",js(key)),("expandable",member(c.manifest,"expandable")),
+                ("presets",member(c.manifest,"presets"))
+            ]))?
+            if !(files is .Null) && path_names(member(plan,"files"))? != names {
+                fail invalid("Paths differ from the approved Relay scope.")
+            }
+            return obj([("id",js(key)),("label",js("Approved files")),("files",member(plan,"files")),("checks",member(plan,"checks"))])
+        }
+        let .List { items } = member(c.manifest,"presets") else { fail unavailable() }
+        for i in 0..items.len() {
+            if field(items.get(i),"id") == key { return items.get(i).clone() }
+        }
+        fail invalid("Choose a registered Relay code scope.")
+    }
+    if selected(key) {
+        let choice = git_review(c,c.root,"select",obj([("files",path_array(names))]))?
+        let id = field(choice,"id")
+        if key != "files-$id" && key != "ranges-$id" {
+            fail invalid("Selected paths differ from the saved project scope.")
+        }
+        let label = if ranged(key) { "Selected ranges" } else { "Selected files" }
+        return obj([("id",js(key)),("label",js(label)),("files",member(choice,"files")),
+            ("checks",js("Text checks and JSON/TOML syntax only"))])
+    }
+    let external = member(member(c.manifest,"external"),key)
+    if external is .Null { fail invalid("No registered checks for this scope.") }
+    omit(external,["inputs"])
+}
+
+fn writable(c: Settings, task: std.json.Value, files: std.json.Value) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let name = field(task,"project")
+    if name == "Relay docs" { return path_names(member(c.manifest,"docs"))? }
+    if !scope_id(task).is_empty() { return path_names(member(scope_info(c,task,files)?,"files"))? }
+    file_keys(member(projects(c),name))
+}
+
+// The repository key remains identical to historical board data. Display
+// names never form a path component, including for retired registrations.
+fn task_repository(c: Settings, task: std.json.Value) -> str fails { Problem } {
+    let name = field(task,"project")
+    let scope = field(task,"scope")
+    let rev = field(task,"sourceRev")
+    let external = selected(scope) || has(member(c.manifest,"external"),scope)
+    if name == "Relay docs" || name == "Relay code" || external {
+        if !git_hex(rev,40) { fail invalid("No pinned source revision.") }
+        if external {
+            let key = std.enc.hex_str(std.bytes.of_str(name))
+            return "${c.state}/project-$key-$scope-$rev"
+        }
+        let prefix = if name == "Relay docs" { "docs" } else { "code" }
+        return "${c.state}/$prefix-$rev"
+    }
+    if !has(member(c.manifest,"projects"),name) || !has(projects(c),name) {
+        fail invalid("Project not registered.")
+    }
+    "${c.state}/${std.text.lower(name)}"
+}
+
+// Reserve a new sibling directory with exclusive mkdir. Never reuse or
+// remove another worker's staging directory after an interrupted seed.
+priv fn stage_seed(c: Settings) -> str needs { std.sys.Fs } fails { Problem } {
+    for index in 0..128 {
+        let path = "${c.state}/.seed-$index"
+        if (try std.sys.Fs.create_dir_mode(path,448u32)).is_ok() { return path }
+    }
+    fail invalid("Could not reserve a project staging directory.")
+}
+
+fn seed(c: Settings, task: std.json.Value, files: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let repo = task_repository(c,task)?
+    let name = field(task,"project")
+    let rev = field(task,"sourceRev")
+    let scope = field(task,"scope")
+    let sources = files.clone()
+    let inputs = Vec.new<str>()
+    if name == "Relay code" || name == "Relay docs" {
+        inputs = path_names(member(c.manifest,if name == "Relay code" { "inputs" } else { "docs" }))?
+    } else if selected(scope) {
+        let _ = scope_info(c,task,files)?
+        inputs = file_keys(files)
+    } else if has(member(c.manifest,"external"),scope) {
+        inputs = path_names(member(member(member(c.manifest,"external"),scope),"inputs"))?
+    } else {
+        if !rev.is_empty() { fail invalid("Unexpected source revision.") }
+        sources = overlay(member(projects(c),name),member(member(c.manifest,"fixed"),name))
+    }
+    inputs.sort()
+    let parent = stage_seed(c)?
+    defer { let _ = try std.sys.Fs.remove_tree(parent) }
+    let reply = git_review(c,repo,"seed",obj([
+        ("parent",js(parent)),("project",js(name)),("revision",js(rev)),("inputs",path_array(inputs)),
+        ("sources",sources),("parcel",flag(rev.is_empty() && name == "Parcel"))
+    ]))?
+    field(reply,"base")
+}
+
+priv fn compare_task(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let repo = task_repository(c,task)?
+    let payload = dump(obj([("repo",js(repo)),("task",pick(task,["project","base","edit","scope"])),("files",files.clone())]))
+    let env = git_env(c)
+    let tools = setting(c,"RELAY_BUILD_TOOLS")
+    if !tools.is_empty() { env.push("RELAY_BUILD_TOOLS=$tools") }
+    let reply = git_reply(once("${c.root}/relay-verify",[c.root.clone()],env,400,"$payload\n")?)?
+    obj([("repo",js(repo)),("result",reply)])
+}
+
+fn history(c: Settings, task: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let tip = field(task,"base")
+    if tip.is_empty() { return array([]) }
+    if !field(task,"commit").is_empty() { tip = field(task,"commit") }
+    let scope = field(task,"scope")
+    let paths = Vec.new<str>()
+    if !selected(scope) {
+        paths = writable(c,task,.Null)?
+        for name in file_keys(member(member(c.manifest,"fixed"),field(task,"project"))) {
+            paths.push(name.clone())
+        }
+        paths.sort()
+        scope = ""
+    }
+    let data = obj([("tip",js(tip)),("paths",path_array(paths)),("selection",js(scope))])
+    member(git_review(c,task_repository(c,task)?,"history",data)?,"history")
+}
+
+fn commit_summary(c: Settings, task: std.json.Value) -> str needs { std.sys.Process } fails { Problem } {
+    let .List { items } = history(c,task)? else { fail unavailable() }
+    let rows = Vec.new<str>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let oid = field(row,"oid")
+        if !git_hex(oid,40) { fail unavailable() }
+        let title = field(row,"title")
+        let paths = std.text.join(path_names(member(row,"paths"))?,", ")
+        rows.push("${oid[0..9]} $title  ($paths)")
+    }
+    if rows.is_empty() { "No Git history." } else { std.text.join(rows,"\n") }
+}
+
+priv fn review_object(c: Settings, action: str, task: std.json.Value, row: std.json.Value, expected: str) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let report = field(row,"report")
+    let result = if report.is_empty() { std.json.Value.Null } else { parse(report)? }
+    let data = obj([("task",task.clone()),("run",member(row,"run")),("result",result),("expected",js(expected))])
+    git_review(c,task_repository(c,task)?,action,data)?
+}
+
+fn confirm(c: Settings, task: std.json.Value, row: std.json.Value, expected: str) needs { std.sys.Process } fails { Problem } {
+    let _ = review_object(c,"confirm",task,row,expected)?
+}
+
+fn approved_patch(c: Settings, row: std.json.Value, expected: str) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let task = parse(field(row,"data"))?
+    member(review_object(c,"patch",task,row,expected)?,"diff")
+}
+
+// Compiler invocations share a single, cross-thread build slot. Pure
+// Markdown, timer and static text checks can finish independently.
+fn verify(c: Settings, task: std.json.Value, files: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let scope = scope_id(task)
+    if has(member(c.manifest,"fixed"),field(task,"project")) || (!scope.is_empty() && !selected(scope)) {
+        let guard = lock(c,"build")?
+        defer std.sys.Fs.Lock.release(move guard)
+        return compare_task(c,task,files)?
+    }
+    compare_task(c,task,files)?
+}

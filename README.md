@@ -6,22 +6,17 @@ Relay is a single-user coding workspace. Guide a worker, review diffs and tests,
 
 ## Run locally
 
-Use [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) with its source tree, Clang, Python 3.12+, Git and curl. [Blood](native/README.md) routes HTTP, assembles task views, runs workers and verifies isolated builds. Python coordinates providers and project policy.
+Build with [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26), its matching source tree, Clang and LLVM’s `wasm-ld`. The [native host](native/README.md) uses Git and curl. The browser runs Blood compiled to WebAssembly. A small JavaScript bridge connects the modules to browser events, storage and network APIs.
 
 ```sh
-blood check
-blood test
-blood build --release -o relay
 export BLOOD_SOURCE=/path/to/blood
-bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git build/relay-bridge
-for p in http runner; do
-  (cd native/$p && blood build --release -o ../../build/relay-$p)
-done
-python3 -m unittest -v
-python3 host.py
+export BLOOD_WASM_LD="$(command -v wasm-ld)"
+bash native/release.sh
+export STATE_DIRECTORY="$PWD/.state"
+build/relay-host "$PWD/build" 8492
 ```
 
-Open [the board](http://127.0.0.1:8492/). The service listens on loopback and has **no user authentication**. Other processes on the machine can access the board and start workers. Use a trusted single-user host and an SSH local forward on the same port for remote access. Keep one server per database. Set `STATE_DIRECTORY` to choose a private directory for SQLite and review repositories. The default is `.state` under the checkout.
+Open [the board](http://127.0.0.1:8492/). The service listens on loopback and has **no user authentication**. Other processes on the machine can access the board and start workers. Use a trusted single-user host and an SSH local forward on the same port for remote access. Keep one server per database. Set `STATE_DIRECTORY` to choose a private directory for SQLite and review repositories. The host defaults to `.state` inside the application directory. Set the path explicitly to reuse an existing database when changing builds. Stop the previous host before starting its replacement.
 
 1. Open a Ready task and inspect **Context**. Use **Assign** to change the model. Choosing a model leaves the worker stopped.
 2. Choose **Start worker** and check the destination before confirming. Runs are read-only unless you allow edits in the task copy. A simulated run returns a fixed report.
@@ -69,13 +64,7 @@ Strata and SubQ require `relay-http`. Use HTTPS or `http://127.0.0.1:PORT` with 
 
 ## Peek and the source map
 
-The board and [Peek](peek/README.md) share one Blood WebAssembly module. Pick a project and stage, then press **/** to search and **Enter** to open the first match. The board works without WebAssembly too.
-
-```sh
-BLOOD_WASM_LD=/path/to/wasm-ld bash peek/build.sh
-```
-
-Restart the host and open [Peek](http://127.0.0.1:8492/peek/). Only static assets use compression and cache revalidation. Private responses use `no-store`.
+The board and [Peek](peek/README.md) share Blood code for grouping tasks. Pick a project and stage, then press **/** to search and **Enter** to open the first match. The [Peek view](http://127.0.0.1:8492/peek/) is read-only. Only static assets use compression and cache revalidation. Private responses use `no-store`.
 
 The optional **Source map** opens a committed Relay snapshot with guided walkthroughs, code search and history. Check the file list in `source_export.py` and preview the exact commit before exporting. Use `--previous PATH` with `--dry-run` to compare an older bundle. The exporter refuses to overwrite a file. The final command uses the optional browser test dependencies below.
 
@@ -93,23 +82,7 @@ Load the JSON or a gzip copy as the `relay-source` credential and restart the ho
 
 ## Verify changes
 
-For responsive browser tests, make Node, Playwright and Chromium available and run `python3 browser_test.py`. Set `CHROMIUM` to the browser executable if needed. The test runs a temporary loopback server with simulated providers.
-
-Try **Cadence** with “Fix the 25-minute focus timer”. The host checks the original and edited JSON in a detached Git worktree. Passing edits create local review commits under `refs/relay/reviews/TASK/RUN`. New tasks start from the original fixture. A follow-up can build on the reviewed commit.
-
-**Folio** and **Parcel** add isolated Blood builds on x86-64 NixOS. Put Blood, Bubblewrap, `prlimit` and `nix-store` on PATH. Regenerate the host-specific manifest after toolchain changes. Run the host with the same exported variable.
-
-```sh
-mkdir -p build
-python3 build_tools.py > build/tools.json
-export RELAY_BUILD_TOOLS="$PWD/build/tools.json"
-python3 -m unittest -v
-python3 browser_test.py
-```
-
-Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
-
-A source bundle enables **Relay docs** for both READMEs. With the build manifest, **Relay code** offers three scopes. **Markdown checker** checks links in `docs.blood`. **Task search and reading** tests `navigation.blood` and `tools.blood`. **Worker prompts** reads and edits selected lines in `context.blood` and `contracts.blood` and checks provider requests. The host builds and tests the pinned package in isolation. Enable **Allow read-only repository access** to let the worker request excerpts from the remaining source files.
+Use Cadence for an isolated Git edit or Folio and Parcel to test sandboxed Blood builds. A source snapshot enables **Relay docs** and, with a build manifest, **Relay code**. Read [the verification guide](native/README.md#verify-changes) for fixtures, isolated builds, browser tests and Python development tools. Installed builds run without Python.
 
 See `PROJECTS.md` for budgets, resuming, registration and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
@@ -134,7 +107,7 @@ On a Ready code task, **Context → Find reviews** searches accepted work in the
 To import a disposable Codex JSONL export of up to 7.5 MB, use the same state directory as the server.
 
 ```sh
-python3 host.py import Sundial "Review the clock decision" < example.jsonl
+build/relay-host "$PWD/build" import Sundial "Review the clock decision" < example.jsonl
 ```
 
 The importer creates a Ready task from visible user and assistant messages. It skips tool payloads and native thread state. A fork continues independently inside Relay.

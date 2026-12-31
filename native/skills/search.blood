@@ -1,0 +1,122 @@
+namespace relay
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SkillSearch { revision: str, query: str }
+struct SkillMatch { line: u64, column: u64 }
+struct SkillScore { score: u64, row: LibraryCandidate }
+
+priv fn skill_query_terms(query: str) -> Vec<str> {
+    let terms=Vec.new<str>()
+    let start:u64=0
+    let at:u64=0
+    while at<query.len() {
+        let ch=std.text.decode_char(query,at)
+        if std.text.is_whitespace(ch.c) {
+            if start<at {terms.push(query[start..at].clone())}
+            start=at+ch.len
+        }
+        at+=ch.len
+    }
+    if start<at {terms.push(query[start..at].clone())}
+    terms
+}
+
+priv fn skill_position(s: str, at: u64) -> SkillMatch {
+    let line:u64=1
+    let start:u64=0
+    for i in 0..at {
+        if s.byte(i)==10 {line+=1;start=i+1}
+    }
+    SkillMatch{line,column:at-start}
+}
+
+priv fn skill_match(path: str, label: str, original: str, query: str, key: str, terms: Vec<str>) -> Option<SkillMatch> {
+    // A guide name matches its own title, not every reference underneath.
+    if query==path || label.contains(query) || (!key.is_empty() && label.replace("_","-").contains(key)) {
+        let at=original.find("\n# ") ?? original.len()
+        if at<original.len() && !original.starts_with("# ") {return .Some(skill_position(original,at+1))}
+        return .Some(SkillMatch{line:1,column:0})
+    }
+    let body=skill_fold(original)
+    if (try body.find(query)) is .Ok(at) {return .Some(skill_position(body,at))}
+    let missing=Vec.new<str>()
+    for word in terms {
+        if path.contains(word) {continue}
+        if !body.contains(word) {return .None}
+        missing.push(word.clone())
+    }
+    if missing.is_empty() {return .None}
+    let lines=body.split("\n")
+    for i in 0..lines.len() {
+        let line=lines[i]
+        let at=line.len()
+        for word in missing {
+            let pos=line.find(word) catch {_=>break}
+            if pos<at {at=pos}
+        } else {return .Some(SkillMatch{line:i+1,column:at})}
+    }
+    .None
+}
+
+// Convert a byte offset in the folded text to a scalar index in the
+// original line. Expansions such as ß -> ss still cover one source scalar.
+priv fn skill_snippet(line: str, column: u64) -> str {
+    let col:u64=0
+    if column>0 {
+        let at:u64=0
+        let folded=""
+        while at<line.len() {
+            let ch=std.text.decode_char(line,at)
+            skill_fold_char(mut folded,ch.c)
+            if folded.len()>column {break}
+            col+=1
+            at+=ch.len
+        }
+    }
+    let start=if col>64 {col-64} else {0}
+    let snippet=if start>0 {"…"} else {""}
+    snippet.push(guide_trim(skill_slice(line,start,220)))
+    if line.char_count()>start+220 {snippet.push("…")}
+    snippet
+}
+
+fn skill_search(packet: SkillSnapshot, raw: str) -> LibrarySearch fails {LibraryError} {
+    let params=std.json.decode<SkillSearch>(raw) catch {_=>fail LibraryError{message:"Search with 1–120 characters."}}
+    if params.revision!=packet.revision {fail LibraryError{message:"Library changed. Reload the skill list."}}
+    let query=skill_fold(guide_trim(params.query))
+    if query.is_empty() || params.query.char_count()>120 || skill_controls(params.query) {
+        fail LibraryError{message:"Search with 1–120 characters."}
+    }
+    let terms=skill_query_terms(query)
+    let key=std.text.join(terms,"-").replace("_","-")
+    let score_key=library_key(query)
+    let ranked=Vec.new<SkillScore>()
+    for file in packet.files {
+        let .Some(doc)=skill_path(file.path) else {fail LibraryError{message:"Invalid Markdown entry."}}
+        let full=std.text.ascii_lower_str(file.path)
+        let label=if doc.path=="SKILL.md" {full.clone()} else {std.text.ascii_lower_str(doc.path)}
+        let .Some(pos)=skill_match(full,label,file.text,query,key,terms) else {continue}
+        let lines=file.text.split("\n")
+        let snippet=skill_snippet(lines[pos.line-1],pos.column)
+        let row=LibraryCandidate{id:doc.id,path:doc.path,line:pos.line,snippet}
+        ranked.push(SkillScore{score:library_score(row,query,score_key),row})
+    }
+    ranked.sort_by {a,b=>
+        if a.score!=b.score {b.score.cmp(a.score)}
+        else if a.row.id!=b.row.id {a.row.id.cmp(b.row.id)}
+        else {a.row.path.cmp(b.row.path)}
+    }
+    let hits=Vec.new<LibraryCandidate>()
+    for item in ranked {
+        if hits.len()==40 {break}
+        hits.push(item.row.clone())
+    }
+    LibrarySearch{revision:packet.revision.clone(),total:ranked.len(),hits}
+}
+
+test "Search offsets survive non-ASCII text and expanded folds" {
+    let line="${"ü".repeat(180)}ß abc"
+    let .Some(found)=skill_match("a/b/skill.md","a/b/skill.md",line,"abc","abc",["abc"]) else {assert false;return}
+    assert skill_snippet(line,found.column)=="…${"ü".repeat(62)}ß abc"
+}

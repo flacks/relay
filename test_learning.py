@@ -10,10 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import clients
-import host
 from test_http import http_server
 from test_retrieval import PROJECT, action, view
+from testsupport import clients, host
 
 RULE = "Use a fixed clock."
 VARIANT = "use  a fixed clock"

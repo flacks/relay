@@ -1,0 +1,157 @@
+namespace relay
+
+const SKILL_LOCK_ERROR: str = "Git could not confirm the edit. Check the checkout."
+const SKILL_WRITE_ERROR: str = "Check main and staged changes before retrying."
+const SKILL_DIRTY: str = "Finish local changes in the skills checkout first."
+const SKILL_INVALID: str = "Check the local Markdown file and Git attributes."
+
+priv fn skill_header(text: str) -> str fails { LibraryError } {
+    let lines=text.split("\n")
+    if lines.is_empty() || guide_trim(lines[0])!="---" {return ""}
+    let header="${lines[0]}\n"
+    for i in 1..lines.len() {
+        let line=lines[i]
+        header.push("$line\n")
+        if line.starts_with("---") && guide_trim(line)=="---" {return header}
+    }
+    fail LibraryError{message:"Incomplete skill metadata."}
+}
+
+fn skill_check_edit(path: str, old: str, text: str) fails { LibraryError } {
+    if guide_trim(text).is_empty() || text==old {
+        fail LibraryError{message:"Make a change and keep the document nonempty."}
+    }
+    if text.len()>DOCUMENT_BYTES || skill_controls(text) {
+        fail LibraryError{message:"Use Markdown up to 256 KiB without control characters."}
+    }
+    if path=="SKILL.md" {
+        let header=skill_header(text)?
+        if header!=skill_header(old)? || header.len()>=text.len() || guide_trim(text[header.len()..text.len()]).is_empty() {
+            fail LibraryError{message:"Keep the skill metadata unchanged and include a body."}
+        }
+    }
+    for line in text.split("\n") {
+        if line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") {
+            fail LibraryError{message:"Remove conflict markers before review."}
+        }
+    }
+}
+
+priv fn remove_skill_dir(dir: str) needs { std.os.Libc } {
+    std.os.remove_all(dir) catch {_=>()}
+}
+
+fn skill_diff(repo: str, path: str, old: str, text: str) -> str
+    needs { std.os.Libc, std.sys.Process, std.sys.Env } fails { LibraryError } {
+    let tmp=std.os.temp_dir("/tmp","relay-preview") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    defer remove_skill_dir(tmp)
+    write_skill_file("$tmp/before",old)?
+    write_skill_file("$tmp/after",text)?
+    let raw=skill_git(repo,["diff","--no-index","--no-color","--no-ext-diff","--no-textconv",
+        "--text","--no-indent-heuristic","--unified=3","--","$tmp/before","$tmp/after"])?
+    // Git prints the temporary names, blob IDs and an optional heading
+    // suffix. Return only the unified hunks under the reviewed path.
+    let diff="--- a/$path\n+++ b/$path\n"
+    let hunks=false
+    for line in raw.split("\n") {
+        if line.starts_with("@@ ") {
+            let end=line.find(" @@") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+            diff.push(line[0..end+3])
+            diff.push("\n")
+            hunks=true
+        } else if hunks && !line.is_empty() {
+            diff.push(line)
+            diff.push("\n")
+        }
+    }
+    if !hunks {fail LibraryError{message:CHECKOUT_ERROR}}
+    diff
+}
+
+priv fn require_skill_directory(path: str) needs { std.sys.Fs } fails { LibraryError } {
+    let stat=std.sys.Fs.lstat(path) catch {_=>fail LibraryError{message:SKILL_INVALID}}
+    if stat.kind!=.Dir {fail LibraryError{message:SKILL_INVALID}}
+}
+
+priv fn skill_clean(repo: str, rev: str, path: str, old: str) -> u32
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { LibraryError } {
+    if skill_base(repo)?!=rev {fail LibraryError{message:STALE_EDIT}}
+    require_skill_directory(repo)?
+    require_skill_directory("$repo/.git")?
+    for lock in ["MERGE_HEAD","CHERRY_PICK_HEAD","REVERT_HEAD","rebase-apply","rebase-merge","sequencer","index.lock"] {
+        if (try std.sys.Fs.lstat("$repo/.git/$lock")) is .Ok(_) {fail LibraryError{message:SKILL_DIRTY}}
+    }
+    if !skill_git(repo,["status","--porcelain","--untracked-files=normal"])?.is_empty() {
+        fail LibraryError{message:SKILL_DIRTY}
+    }
+    let parts=path.split("/")
+    let dir=repo.clone()
+    for i in 0..parts.len()-1 {
+        dir.push("/${parts[i]}")
+        require_skill_directory(dir)?
+    }
+    let file="$repo/$path"
+    let stat=std.sys.Fs.lstat(file) catch {_=>fail LibraryError{message:SKILL_INVALID}}
+    if stat.kind!=.File {fail LibraryError{message:SKILL_INVALID}}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(file,DOCUMENT_BYTES) catch {_=>fail LibraryError{message:SKILL_INVALID}}
+    let text=data.to_str() catch {_=>fail LibraryError{message:SKILL_INVALID}}
+    if text!=old || !skill_git(repo,["check-attr","-a","--",path.clone()])?.is_empty() {
+        fail LibraryError{message:SKILL_INVALID}
+    }
+    (stat.mode & 0o7777u16).to_u32()
+}
+
+priv fn preserve_skill_mode(file: str, mode: u32) needs { std.os.Libc } fails { LibraryError } {
+    // O_NOFOLLOW on Linux. Restore the file mode via the opened descriptor.
+    let fd=std.os.open(file,std.os.O_RDONLY | std.os.O_CLOEXEC | 131072,0u32) catch {_=>fail LibraryError{message:SKILL_WRITE_ERROR}}
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(),mode) catch {_=>fail LibraryError{message:SKILL_WRITE_ERROR}}
+}
+
+priv fn skill_transaction_step(mut child: std.sys.IoChild, request: str, reply: str)
+    fails { LibraryError } {
+    child.write_all("$request\n") catch {_=>fail LibraryError{message:SKILL_LOCK_ERROR}}
+    let expected="$reply: ok\n"
+    let out=std.bytes.Bytes.new()
+    while out.len()<expected.len() {
+        let n=child.read_stdout_some(mut out) catch {_=>fail LibraryError{message:SKILL_LOCK_ERROR}}
+        if n==0 {fail LibraryError{message:SKILL_LOCK_ERROR}}
+    }
+    if (out.to_str() ?? "") != expected {fail LibraryError{message:SKILL_LOCK_ERROR}}
+}
+
+priv fn skill_transaction(mut child: std.sys.IoChild, repo: str, rev: str, next: str, path: str, old: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } fails { LibraryError } {
+    skill_transaction_step(mut child,"start","start")?
+    skill_transaction_step(mut child,"update refs/heads/main $next $rev\nprepare","prepare")?
+    let mode=skill_clean(repo,rev,path,old)?
+    let _=skill_git(repo,["read-tree","-u","-m",rev.clone(),next.clone()]) catch {_=>fail LibraryError{message:SKILL_WRITE_ERROR}}
+    preserve_skill_mode("$repo/$path",mode)?
+    skill_transaction_step(mut child,"commit","commit") catch {_=>fail LibraryError{message:SKILL_WRITE_ERROR}}
+}
+
+fn skill_commit(repo: str, rev: str, path: str, old: str, text: str) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env } fails { LibraryError } {
+    let _=skill_clean(repo,rev,path,old)?
+    // Prepare only the single reviewed file in a disposable index.
+    let tmp=std.os.temp_dir("/tmp","relay-index") catch {_=>fail LibraryError{message:CHECKOUT_ERROR}}
+    defer remove_skill_dir(tmp)
+    let index="$tmp/index"
+    let _=skill_command(repo,["read-tree",rev.clone()],"",index)?
+    let blob=skill_command(repo,["hash-object","-w","--stdin"],text,"")?.trim()
+    if !skill_oid(blob) {fail LibraryError{message:CHECKOUT_ERROR}}
+    let _=skill_command(repo,["update-index","--cacheinfo","100644,$blob,$path"],"",index)?
+    let tree=skill_command(repo,["write-tree"],"",index)?.trim()
+    if !skill_oid(tree) {fail LibraryError{message:CHECKOUT_ERROR}}
+    let next=skill_git(repo,["commit-tree",tree.clone(),"-p",rev.clone(),"-m","Update $path"])?.trim()
+    if !skill_oid(next) {fail LibraryError{message:CHECKOUT_ERROR}}
+
+    // EOF aborts the prepared ref transaction if any check or update fails.
+    let child=skill_process(repo,["update-ref","--stdin","-m","Relay skill edit"],"")?
+    let result=try skill_transaction(mut child,repo,rev,next,path,old)
+    child.close_stdin()
+    let status=child.close_exit() catch {_=>fail LibraryError{message:SKILL_WRITE_ERROR}}
+    if result is .Err(err) {fail err}
+    if status!=(.Code{code:0}) {fail LibraryError{message:SKILL_WRITE_ERROR}}
+    next
+}

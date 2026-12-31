@@ -1,0 +1,246 @@
+namespace page
+
+fn mutate_task(s: Model, body: std.Map<str,std.json.Value>, mut out: Vec<Command>) {
+    let id = s.item.task.id
+    if id == 0 || s.mode == "Learning" { return }
+    flag(mut out,"#detail [data-do]","disabled",true)
+    request(mut out,"change:$id","action",std.json.encode(body))
+}
+
+fn note_kind(task: Task) -> str {
+    if stage(task) == "Working" || stage(task) == "Paused" { "guide" } else { "note" }
+}
+
+fn note_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    if e.op == "response" && e.id.starts_with("note:") {
+        let parts = e.id.split(":")
+        if parts.len() != 3 { return true }
+        let id = integer(parts[1])
+        let draft = s.drafts.remove(id) ?? Draft {}
+        let current = s.item.task.id == id
+        if !ok(e) { say(mut out,problem(data)) }
+        if ok(e) && draft.version == integer(parts[2]) {
+            if current { emit(mut out,"value","#note input","") }
+        } else {
+            draft.sending = false
+            s.drafts.insert(id,move draft)
+        }
+        if current {
+            flag(mut out,"#note button","disabled",false)
+            if ok(e) { refresh(mut s,id,mut out,true) }
+        }
+        return true
+    }
+    if e.form != "note" && e.id != "note" { return false }
+    let id = s.item.task.id
+    let draft = s.drafts.remove(id) ?? Draft { kind: note_kind(s.item.task) }
+    if e.op == "input" || e.op == "change" {
+        if e.name == "text" { draft.value = e.value.clone() }
+        if e.name == "kind" { draft.kind = e.value.clone() }
+        draft.version += 1
+    }
+    if e.op == "submit" && !draft.sending {
+        let message = field(e.fields,"text")
+        if !message.trim().is_empty() {
+            draft.sending = true
+            let payload = task_action(s.item.task,field(e.fields,"kind"))
+            payload.insert("text",encode_text(message))
+            flag(mut out,"#note button","disabled",true)
+            request(mut out,"note:$id:${draft.version}","action",std.json.encode(payload))
+        }
+    }
+    s.drafts.insert(id,move draft)
+    true
+}
+
+priv fn action_reply(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
+    let id = s.item.task.id
+    if e.id == "change:$id" && id != 0 {
+        flag(mut out,"#detail [data-do]","disabled",false)
+        if !ok(e) { say(mut out,problem(data)) }
+        // During navigation the item still names the previous task.
+        if !s.loading || s.pending.soft { refresh(mut s,id,mut out,false,s.reading) }
+    }
+    if e.id.starts_with("older:") {
+        if s.tab != "Activity" || s.item.events.is_empty() || e.id != "older:$id:${s.item.events[0].seq}" { return }
+        flag(mut out,".older","disabled",false)
+        if !ok(e) { say(mut out,problem(data)); return }
+        let prev = std.json.decode_bytes<Item>(data) catch { _ => { say(mut out,"Couldn’t read earlier events."); return } }
+        if prev.task.id != id { return }
+        prepend_history(mut s.item,prev,prev.events.len())
+        detail(mut s,mut out,true)
+    }
+}
+
+fn update(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
+    if e.op == "init" {
+        s.light = field(e.meta,"theme") == "light"
+        show_theme(s,mut out)
+        markup(mut out,".mobile.icon",ico("menu"))
+        emit(mut out,"before",".task-search",ico("search"))
+        attr(mut out,"#queue,#list,#detail","data-engine","blood")
+        emit(mut out,"interval","","4000","board")
+        open_link(mut s,e.hash,mut out)
+        return
+    }
+    if e.op == "timer" && e.id == "toast" { flag(mut out,"#toast","hidden",true); return }
+    if e.op == "hashchange" {
+        // Keep the confirmed task and its scope bound to the open dialog.
+        if e.modal { bookmark(s,mut out) } else { open_link(mut s,e.hash,mut out) }
+        return
+    }
+    let id = s.item.task.id
+    if e.op == "timer" && e.id == "board" {
+        if can_refresh(s,e) { refresh(mut s,id,mut out,true) }
+        return
+    }
+    if e.op == "response" && (e.id.starts_with("board:") || e.id.starts_with("settings:") || e.id.starts_with("task:")) {
+        refresh_reply(mut s,e,data,mut out)
+        return
+    }
+    if e.op == "keydown" {
+        if e.modal { return }
+        if e.id == "search" && e.key == "Enter" && !e.repeat {
+            let found = first_row(s,board_view(s))
+            if found > 0 { s.tab = "Activity"; refresh(mut s,found,mut out,false,true) }
+        }
+        if e.typing { return }
+        if e.key == "Escape" || (e.key == "/" && s.mode != "Learning") {
+            s.menu = false
+            toggle(mut out,"body","menu",false)
+            reading(mut s,false,mut out)
+            bookmark(s,mut out)
+            if e.key == "/" { emit(mut out,"prevent"); emit(mut out,"focus","#search") }
+        }
+        return
+    }
+    if (e.op == "input" && e.id == "search") || (e.op == "change" && e.id == "stage") {
+        if e.id == "search" { s.query = std.text.lower(e.value) } else { s.stage = e.value.clone() }
+        list(s,board_view(s),mut out)
+        emit(mut out,"scroll","#list","0")
+        return
+    }
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    let target = field(e.meta,"id")
+    if !action.is_empty() {
+        flag(mut out,"#toast","hidden",true)
+        if action == "theme" {
+            s.light = !s.light
+            let value = if s.light { "light" } else { "dark" }
+            attr(mut out,"html","data-theme",value)
+            emit(mut out,"store","",value,"relay.theme")
+            show_theme(s,mut out)
+            return
+        }
+        s.menu = action == "menu" && !s.menu
+        toggle(mut out,"body","menu",s.menu)
+        if action == "menu" { return }
+        if action == "clear-filters" {
+            reset_filters(mut s,mut out)
+            list(s,board_view(s),mut out)
+            emit(mut out,"focus","#search")
+            return
+        }
+        if action == "back" {
+            reading(mut s,false,mut out)
+            bookmark(s,mut out)
+            return
+        }
+        if action == "view" || action == "project" || action == "learning" {
+            s.mode = if action == "view" { target.clone() } else if action == "learning" { "Learning" } else { "Board" }
+            s.filter = if action == "project" { target.clone() } else { "" }
+            reset_filters(mut s,mut out)
+            s.tab = "Activity"
+            reading(mut s,false,mut out)
+            refresh(mut s,if action == "learning" { integer(target) } else { 0u64 },mut out,false,action == "learning")
+            return
+        }
+        if action == "open" || action == "source" || action == "skillview" {
+            let next = integer(target)
+            if action == "source" {
+                s.mode = "Board"
+                for task in s.tasks { if task.id == next { s.mode = board_mode(task) } }
+                s.filter = ""
+                reset_filters(mut s,mut out)
+            }
+            s.tab = "Activity"
+            refresh(mut s,next,mut out,false,true)
+            return
+        }
+        if action == "tab" && tabs(s.item.task).contains(target) {
+            s.tab = target.clone()
+            reading(mut s,true,mut out)
+            detail(mut s,mut out)
+            bookmark(s,mut out)
+            if e.cls.contains("rate-skills") { emit(mut out,"jump",".task-guides") }
+            return
+        }
+        if action == "older" && !s.item.events.is_empty() {
+            let before = s.item.events[0].seq
+            flag(mut out,".older","disabled",true)
+            request(mut out,"older:$id:$before","task/$id?before=$before")
+            return
+        }
+        if action == "approve-scope" || action == "deny-scope" {
+            let version = string(s.item.scopeRequest,"version")
+            if !version.is_empty() && version == s.item.task.pendingScope {
+                let payload = task_action(s.item.task,action)
+                payload.insert("version",encode_text(version))
+                mutate_task(s,payload,mut out)
+            }
+            return
+        }
+        if action == "priority" || action == "recall" {
+            mutate_task(s,task_action(s.item.task,if action == "priority" { "priority" } else { "memory" }),mut out)
+            return
+        }
+    }
+    if note_event(mut s,e,data,mut out) { return }
+    if review_event(mut s,e,data,mut out) { return }
+    if device_event(mut s,e,data,mut out) { return }
+    if context_event(mut s,e,data,mut out) { return }
+    if lesson_event(mut s,e,data,mut out) { return }
+    if dialog_event(mut s,e,data,mut out) { return }
+    if e.op == "response" { action_reply(mut s,e,data,mut out) }
+}
+
+test "timer coalesces a slow poll but never delays navigation" {
+    let s = Model {}
+    s.item.task.id = 5
+    let out = Vec.new<Command>()
+    let tick = Signal { op: "timer", id: "board" }
+    update(mut s,tick,[],mut out)
+    let epoch = s.epoch
+    assert s.loading && s.pending.soft && out.len() == 3
+    update(mut s,tick,[],mut out)
+    assert s.epoch == epoch && out.len() == 3
+    refresh(mut s,7,mut out,false,true)
+    assert !s.pending.soft && s.pending.id == 7 && s.epoch > epoch
+}
+
+test "a late change to the previous task cannot replace a pending navigation" {
+    let s = Model {}
+    s.item.task.id = 5
+    let out = Vec.new<Command>()
+    open_link(mut s,"#task/7/activity",mut out)
+    let destination = s.epoch
+    update(mut s,Signal { op: "response", id: "change:5", status: 200 },[],mut out)
+    assert s.epoch == destination && s.pending.id == 7 && s.pending.reveal
+}
+
+test "leaving Learning releases pending actions without discarding a draft" {
+    let s = Model {}
+    s.mode = "Learning"
+    s.lessons = Lessons { key: "sample", busy: "lesson-action:save:2", lookup: "lesson-search:1",
+        status: "Matching skills locally…", draft: "draft", saved: "original" }
+    let out = Vec.new<Command>()
+    let click = Signal { op: "click" }
+    click.meta.insert("do","view")
+    click.meta.insert("id","Board")
+    update(mut s,click,[],mut out)
+    assert s.mode == "Board" && s.lessons.busy.is_empty() && s.lessons.lookup.is_empty()
+    assert s.lessons.status.is_empty() && s.lessons.draft == "draft"
+    s.mode = "Learning"
+    update(mut s,Signal { op: "response", id: "lesson-action:save:2", status: 200 },[],mut out)
+    assert s.epoch == 1 && s.lessons.draft == "draft"
+}

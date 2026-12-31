@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import host
+from testsupport import host
 
 
 class Actions(unittest.TestCase):

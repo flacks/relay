@@ -1,0 +1,420 @@
+namespace page
+
+// Queries stay separate so the automatic skill lookup cannot cancel a
+// deliberate project memory search. Only explicit include actions save text.
+struct Context {
+    serial: u64 = 0
+    reviews: bool = false
+    requests: std.Map<str,u64> = std.Map.new<str,u64>()
+    queries: std.Map<str,str> = std.Map.new<str,str>()
+}
+
+priv fn slots(item: Item) -> u64 {
+    let used = item.guides.len()
+    if item.references is .Some(refs) { used += refs.len() }
+    if !item.handoff.is_null() { used += 1 }
+    if !item.projectMemory.is_null() { used += 1 }
+    used
+}
+
+fn guide_lines(row: std.json.Value) -> str {
+    let start = num(row,"line")
+    let end = num(row,"end")
+    if start == end { "Line $start" } else { "Lines $start–$end" }
+}
+
+fn rating_label(value: str) -> str { if value == "helpful" { "Helpful" } else { "Not useful" } }
+
+priv fn rating_buttons(g: std.json.Value) -> str {
+    let body = "<div class=\"guide-rating\" role=\"group\" aria-label=\"Rate ${html(g,"id")}\">"
+    for value in ["helpful","not-useful"] {
+        let active = string(g,"rating") == value
+        let on = if active { "true" } else { "false" }
+        body.push("<button data-do=\"rate-guide\" data-id=\"${html(g,"version")}\" data-rating=\"$value\" aria-pressed=\"$on\">")
+        if active { body.push(ico("check")) }
+        body.push("${rating_label(value)}</button>")
+    }
+    body.push("</div>")
+    body
+}
+
+priv fn guide_card(s: Model,g: std.json.Value,action: str) -> str {
+    let rating = action == "rate-guide"
+    let candidate = action == "include-guide"
+    let note = if action == "sending" { "Sending this excerpt" } else { "Included in this task" }
+    if candidate {
+        let reasons = Vec.new<str>()
+        for r in rows(g,"reasons") { reasons.push(plain(r)) }
+        note = joined(reasons)
+    }
+    let open = if rating { " open" } else { "" }
+    let saved = if candidate { "" } else { " saved" }
+    let version = html(g,"version")
+    let id = html(g,"id")
+    let line = num(g,"line")
+    let rev = string(g,"revision")
+    let body = "<details$open class=\"guide$saved\" data-owner=\"guide\" data-seq=\"guide-$version\" data-skill=\"$id\" data-line=\"$line\"><summary><strong>$id</strong><small>${esc(note)}</small></summary>"
+    body.push("<div class=\"review-quote\">${html(g,"text")}</div><div class=\"review-tools\"><small>")
+    let label = "${html(g,"path")} · ${guide_lines(g)} · ${short_id(rev)}"
+    if !s.cfg.library.is_null() {
+        body.push("<a href=\"/library/#guide/${esc(rev)}/$id/$line-${num(g,"end")}\" target=\"_blank\" rel=\"noopener\" title=\"Open passage in the skill library\">$label ↗</a>")
+    } else { body.push(label) }
+    body.push("</small>")
+    if rating { body.push(rating_buttons(g)) }
+    else if !action.is_empty() && action != "sending" {
+        body.push(btn(action,if candidate { "Include excerpt" } else { "Remove excerpt" },"",string(g,"version")))
+    }
+    body.push("</div></details>")
+    body
+}
+
+priv fn search_guides(s: Model) -> bool {
+    s.item.task.stage == "Ready" && !s.cfg.library.is_null() && slots(s.item) < 2
+}
+
+fn skill_panel(s: Model,preview: bool = false) -> str {
+    let find = !preview && search_guides(s)
+    if !find && s.item.guides.is_empty() { return "" }
+    let action = if preview { "sending" } else if s.item.task.stage == "Ready" { "remove-guide" } else { "" }
+    let cards = ""
+    let rate = false
+    for g in s.item.guides {
+        let allowed = !preview && can_rate(s.item.task,g)
+        if allowed { rate = true }
+        cards.push(guide_card(s,g,if allowed { "rate-guide" } else { action.clone() }))
+    }
+    if preview { return "<section class=\"task-guides\"><h3>Skill excerpts</h3>$cards</section>" }
+    let body = "<section class=\"task-guides\"><div class=\"history prior-head\"><h3>Skill excerpts</h3>"
+    if !s.cfg.library.is_null() { body.push("<a class=\"open-source\" href=\"/library/\" target=\"_blank\" rel=\"noopener\">Library ↗</a>") }
+    body.push("</div>")
+    if rate { body.push("<small>Private to this project. Ratings affect suggestions after approval. Select again to clear.</small>") }
+    body.push(cards)
+    if find {
+        let free = 2u64-slots(s.item)
+        body.push("<div id=\"guide-picker\"><small>Only excerpts you include go to the worker. $free of 2 slots free.</small>")
+        body.push(r#"<form id="find-guides"><input type="search" name="query" aria-label="Find a skill or topic" placeholder="Skill or topic" maxlength="120" autocomplete="off"><button>Find skill</button></form>
+          <div role="status"></div><div id="guide-results"></div></div>"#)
+    }
+    body.push("</section>")
+    body
+}
+
+fn project_memory(s: Model,preview: bool = false) -> str {
+    let ready = !preview && s.item.task.stage == "Ready"
+    let saved = s.item.projectMemory
+    if !saved.is_null() {
+        let label = if preview { "Sending with this run" } else { "Saved with this task" }
+        let action = if ready { btn("remove-memory","Remove","",string(saved,"version")) } else { "" }
+        return "<section class=\"task-guides\"><h3>Project memory</h3><div class=\"guide saved\"><p class=\"review-quote\">${html(saved,"text")}</p><div class=\"review-tools\"><strong>$label</strong>$action</div></div></section>"
+    }
+    if !ready || !s.cfg.memoryProjects.contains(s.item.task.project) || slots(s.item) >= 2 { return "" }
+    r#"<details id="memory-picker" class="guide">
+      <summary>Search project memory<small>Local search · One excerpt per task</small></summary>
+      <form id="find-memories"><input type="search" name="query" placeholder="Decision or topic" autocomplete="off" aria-label="Search project memory" required maxlength="160"><button>Search</button></form>
+      <p>Only your search and the project key go to memory-mcp. Including an excerpt saves it with this task and sends it to the selected worker when you start.</p>
+      <div role="status"></div><div class="review-results"></div></details>"#
+}
+
+priv fn review_card(t: Task,row: std.json.Value,action: str) -> str {
+    let id = num(row,"id")
+    let body = "<div class=\"review-card\"><div class=\"review-quote\">${html(row,"text")}</div><div class=\"review-tools\"><a class=\"open-source\" href=\"#task/$id/activity\" target=\"_blank\" rel=\"noopener\" title=\"Open task #$id in a new tab\">View task ↗</a>"
+    if string(row,"revision") != t.sourceRev { body.push("<strong>Different revision</strong>") }
+    if !action.is_empty() {
+        body.push(btn(action,if action == "include-review" { "Include" } else { "Remove" },"","$id/${num(row,"rev")}"))
+    }
+    body.push("</div></div>")
+    body
+}
+
+fn handoff_panel(label: str,planning: bool = false) -> str {
+    let target = if planning { "project" } else { "task" }
+    "<details class=\"handoff\" data-action=\"handoff\" data-view=\"$target\" data-seq=\"handoff\"><summary>$label</summary><div aria-live=\"polite\"></div></details>"
+}
+
+priv fn other_revision(data: std.json.Value,t: Task) -> bool {
+    for row in rows(data,"sources") {
+        if enabled(row,"revision") && string(row,"revision") != t.sourceRev { return true }
+    }
+    false
+}
+
+priv fn handoff_card(data: std.json.Value,action: str,t: Task) -> str {
+    let content = string(data,"text")
+    if content.is_empty() { return "<small>No other project history to include yet.</small>" }
+    let links = ""
+    for row in rows(data,"sources") {
+        let id = num(row,"id")
+        if id > 0 {
+            links.push("<a class=\"open-source\" href=\"#task/$id/activity\" target=\"_blank\" rel=\"noopener\">${html(row,"kind")} · #$id ${html(row,"title")} ↗</a>")
+        }
+    }
+    let body = "<div class=\"review-card\"><div class=\"review-quote\">${esc(content)}</div>"
+    if !links.is_empty() { body.push("<div class=\"handoff-sources\">$links</div>") }
+    body.push("<div class=\"review-tools\"><small>${content.len()} bytes</small>")
+    if t.id > 0 && other_revision(data,t) { body.push("<strong>Different revision</strong>") }
+    if !action.is_empty() {
+        body.push(btn(action,if action == "include-handoff" { "Include handoff" } else { "Remove handoff" },"",string(data,"version")))
+    }
+    body.push("</div></div>")
+    body
+}
+
+fn prior_reviews(s: Model,preview: bool = false) -> str {
+    let .Some(refs) = s.item.references else { return "" }
+    let t = s.item.task
+    let ready = !preview && t.stage == "Ready"
+    let saved = s.item.handoff
+    let find = ready && slots(s.item) < 2
+    if !find && saved.is_null() && refs.is_empty() { return "" }
+    let selected = ""
+    let changed = false
+    for row in refs {
+        if string(row,"revision") != t.sourceRev { changed = true }
+        selected.push(review_card(t,row,if ready { "remove-review" } else { "" }))
+    }
+    let body = ""
+    if preview {
+        if !saved.is_null() {
+            let other = if other_revision(saved,t) { " · Different revision" } else { "" }
+            body.push("<details class=\"handoff review-preview\"><summary>Sending saved handoff$other</summary>${handoff_card(saved,"",t)}</details>")
+        }
+        if !refs.is_empty() {
+            let suffix = if refs.len() == 1 { "" } else { "s" }
+            let other = if changed { " · Different revision" } else { "" }
+            body.push("<details class=\"review-preview\"><summary>Sending ${refs.len()} prior review excerpt$suffix$other</summary>$selected</details>")
+        }
+        return body
+    }
+    let title = if !s.item.guides.is_empty() || !s.item.projectMemory.is_null() { "Context slots" }
+        else if !saved.is_null() { "Prior context" } else { "Prior reviews" }
+    let cap = if ready { "/2" } else { "" }
+    body.push("<div class=\"history prior-head\"><h3>$title · ${slots(s.item)}$cap</h3>")
+    if find { body.push(btn("find-reviews","${ico("search")}Find reviews","find")) }
+    body.push("</div>")
+    if !saved.is_null() {
+        let label = if ready { "Remove to refresh" } else { "Included in this task" }
+        let action = if ready { "remove-handoff" } else { "" }
+        body.push("<div class=\"handoff\"><strong>Saved handoff</strong><small>Snapshot · $label</small>${handoff_card(saved,action,t)}</div>")
+    } else if find { body.push(handoff_panel("Preview project handoff")) }
+    body.push(selected)
+    if find { body.push("<div id=\"review-picker\" hidden></div>") }
+    body
+}
+
+fn context_panel(s: Model) -> str {
+    let t = s.item.task
+    let body = plan_snapshot(s.item.plan)
+    body.push(prior_reviews(s))
+    body.push(project_memory(s))
+    body.push(skill_panel(s))
+    let source = !s.item.investigation.is_null()
+    if !source && t.sourceRev.is_empty() {
+        let note = if t.recall { "Using simulated matches" } else { "Off" }
+        body.push("<div class=\"memory-setting\"><div><strong>Project memory</strong><div>$note · No live memory-mcp traffic</div></div>")
+        if t.stage == "Ready" { body.push(btn("recall",if t.recall { "Exclude" } else { "Include matches" })) }
+        body.push("</div>")
+    }
+    let info = if source { "The selected worker receives the saved question and excerpts, your direction and enabled skills." }
+        else if range_scope(s.item.scope) { "File paths, requested excerpts, tool results and task context. Full history stays in Activity." }
+        else if !t.sourceRev.is_empty() { "Selected files, checkpoint, recent activity and enabled skills. Full history stays in Activity." }
+        else { "Recent work, older matches and enabled skills. Full history stays in Activity." }
+    body.push("<h3>Next model input · ${s.item.context.len()} bytes</h3><p>$info</p>")
+    if num(s.item.session,"turns") > 0 { body.push("<p>Continuing the Codex session also uses earlier messages, including code, excerpts and tool output outside this preview.</p>") }
+    body.push("<pre>${esc(s.item.context)}</pre>")
+    body
+}
+
+priv fn results(scope: str) -> str {
+    if scope == "guides" { "#guide-results" } else if scope == "reviews" { "#review-picker .review-results" } else { "#memory-picker .review-results" }
+}
+
+priv fn status(scope: str) -> str {
+    if scope == "guides" { "#guide-picker [role=status]" } else if scope == "reviews" { "#review-picker [role=status]" } else { "#memory-picker [role=status]" }
+}
+
+priv fn ticket(mut context: Context, scope: str) -> str {
+    context.serial += 1
+    context.requests.insert(scope.clone(),context.serial)
+    "context:$scope:${context.serial}"
+}
+
+priv fn search_context(mut s: Model, scope: str, query: str,mut out: Vec<Command>) {
+    let tag = ticket(mut s.context,scope)
+    s.context.queries.insert(scope.clone(),query.clone())
+    let body = std.Map.new<str,std.json.Value>()
+    body.insert("id",encode_num(s.item.task.id))
+    if scope != "reviews" { body.insert("rev",encode_num(s.item.task.rev)) }
+    body.insert("query",encode_text(query))
+    let label = if scope == "reviews" { "Finding reviews…" } else if scope == "guides" { "Matching skills locally…" } else { "Searching locally…" }
+    text(mut out,status(scope),label)
+    text(mut out,results(scope),"")
+    request(mut out,tag,scope,std.json.encode(body))
+}
+
+fn bind_context(mut s: Model,mut out: Vec<Command>) {
+    let next = s.context.serial + 1
+    s.context = Context { serial: next }
+    if s.tab == "Context" && search_guides(s) { search_context(mut s,"guides","",mut out) }
+}
+
+priv fn attached(item: Item, id: u64) -> bool {
+    if item.references is .Some(refs) {
+        for r in refs { if num(r,"id") == id { return true } }
+    }
+    for r in rows(item.handoff,"sources") { if num(r,"id") == id { return true } }
+    false
+}
+
+priv fn context_results(s: Model,scope: str, hits: Vec<std.json.Value>,mut out: Vec<Command>) {
+    let query = field(s.context.queries,scope)
+    let suggested = query.is_empty()
+    let content = ""
+    for hit in hits {
+        if scope == "reviews" {
+            if !attached(s.item,num(hit,"id")) { content.push(review_card(s.item.task,hit,"include-review")) }
+        } else if scope == "guides" { content.push(guide_card(s,hit,"include-guide")) }
+        else {
+            let add = btn("include-memory","Include excerpt","",string(hit,"version"))
+            content.push("<div class=\"guide\"><p class=\"review-quote\">${html(hit,"text")}</p><div class=\"review-tools\">$add</div></div>")
+        }
+    }
+    let label = if content.is_empty() {
+        if scope == "reviews" {
+            if hits.is_empty() { "No matching reviews." } else { "These reviews are already included." }
+        } else if scope == "guides" {
+            if suggested { "No suggestions. Try a skill name or topic." } else { "No matching skills." }
+        } else { "No matching project memories." }
+    } else if scope == "memories" { "Choose an excerpt" }
+    else if suggested { "Suggested for this task" }
+    else if scope == "reviews" { "Matching reviews" } else { "Matching skills" }
+    text(mut out,status(scope),label)
+    markup(mut out,results(scope),move content)
+}
+
+priv fn toggle_reviews(mut s: Model,mut out: Vec<Command>) {
+    s.context.reviews = !s.context.reviews
+    flag(mut out,"#review-picker","hidden",!s.context.reviews)
+    if !s.context.reviews {
+        let _ = ticket(mut s.context,"reviews")
+        text(mut out,"#review-picker","")
+        markup(mut out,"[data-do=find-reviews]","${ico("search")}Find reviews")
+        return
+    }
+    text(mut out,"[data-do=find-reviews]","Close search")
+    let body = "<small>Accepted reviews in ${esc(s.item.task.project)}. Only excerpts you include go to the worker.</small>"
+    body.push(r#"<form id="find-reviews"><input type="search" name="query" autocomplete="off" maxlength="120" aria-label="Search accepted reviews" placeholder="Task, file or keyword"><button>Search</button></form>
+        <div role="status"></div><div class="review-results"></div>"#)
+    markup(mut out,"#review-picker",move body)
+    emit(mut out,"focus","#review-picker input")
+    search_context(mut s,"reviews","",mut out)
+}
+
+priv fn attachment(mut s: Model,e: Signal,action: str,mut out: Vec<Command>) -> bool {
+    let id = field(e.meta,"id")
+    let t = s.item.task
+    let payload = task_action(t,action)
+    match action {
+        "rate-guide" => {
+            for g in s.item.guides {
+                if string(g,"version") != id || !can_rate(t,g) { continue }
+                let old = string(g,"rating")
+                let rating = field(e.meta,"rating")
+                payload.insert("skill",get(g,"id"))
+                payload.insert("previous",encode_text(old))
+                payload.insert("rating",encode_text(if rating == old { "" } else { rating.clone() }))
+                payload.insert("version",encode_text(id))
+                mutate_task(s,payload,mut out)
+                return true
+            }
+            return true
+        },
+        "include-memory" | "remove-memory" => {
+            if action == "include-memory" { payload.insert("query",encode_text(field(s.context.queries,"memories"))) }
+            payload.insert("version",encode_text(id))
+        },
+        "include-guide" | "remove-guide" => {
+            payload.insert("skill",encode_text(field(e.meta,"skill")))
+            payload.insert("line",encode_num(integer(field(e.meta,"line"))))
+            payload.insert("version",encode_text(id))
+        },
+        "include-handoff" | "remove-handoff" => payload.insert("version",encode_text(id)),
+        "include-review" | "remove-review" => {
+            let parts = id.split("/")
+            if parts.len() != 2 { return true }
+            payload.insert("source",encode_num(integer(parts[0])))
+            payload.insert("sourceRev",encode_num(integer(parts[1])))
+        },
+        _ => return false
+    }
+    mutate_task(s,payload,mut out)
+    true
+}
+
+fn context_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    if e.op == "click" && !e.modal && s.tab == "Context" {
+        let action = field(e.meta,"do")
+        if action == "find-reviews" { toggle_reviews(mut s,mut out); return true }
+        if attachment(mut s,e,action,mut out) { return true }
+    }
+    if e.op == "toggle" && field(e.meta,"action") == "handoff" && e.checked {
+        let project = field(e.meta,"view") == "project"
+        let scope = if project { "project" } else { "task" }
+        let target = "details[data-view=$scope] > div"
+        text(mut out,target,"Gathering project history…")
+        let path = if project { "handoff?project=${component(s.filter)}" } else { "handoff/${s.item.task.id}" }
+        let tag = ticket(mut s.context,scope)
+        request(mut out,tag,path)
+        return true
+    }
+    if e.op == "input" && e.form == "find-memories" {
+        let _ = ticket(mut s.context,"memories")
+        text(mut out,results("memories"),"")
+        text(mut out,status("memories"),"")
+        return true
+    }
+    if e.op == "input" && e.form == "find-guides" && e.value.is_empty() {
+        search_context(mut s,"guides","",mut out)
+        return true
+    }
+    if e.op == "submit" && (e.id == "find-guides" || e.id == "find-memories" || e.id == "find-reviews") {
+        search_context(mut s,e.id[5..e.id.len()].clone(),field(e.fields,"query").trim(),mut out)
+        return true
+    }
+    if e.op != "response" || !e.id.starts_with("context:") { return false }
+    let parts = e.id.split(":")
+    if parts.len() != 3 { return true }
+    let scope = parts[1]
+    let tick = s.context.requests.get(scope) catch { _ => 0u64 }
+    if integer(parts[2]) != tick { return true }
+    if scope == "project" || scope == "task" {
+        let target = "details[data-view=$scope] > div"
+        let name = if scope == "project" { s.filter.clone() } else { s.item.task.project.clone() }
+        let packet = reply(data)
+        if !ok(e) { text(mut out,target,problem(data)); return true }
+        if string(packet,"project") != name { text(mut out,target,"Project changed. Reopen the handoff."); return true }
+        let hint = if scope == "project" { "Local preview from saved work. Open a Ready task’s Context to share a handoff." }
+            else { "Only the text below will be added. It uses one of two context slots." }
+        let body = if enabled(packet,"text") { "<small>$hint</small>" } else { "" }
+        if scope == "project" { body.push(handoff_card(packet,"",Task {})) }
+        else { body.push(handoff_card(packet,"include-handoff",s.item.task)) }
+        markup(mut out,target,move body)
+    } else if !ok(e) { text(mut out,status(scope),problem(data)) }
+    else { context_results(s,scope,values(reply(data)),mut out) }
+    true
+}
+
+test "task searches share two slots and keep memory opt-in" {
+    let s = Model { tab:"Context" }
+    s.item = std.json.decode<Item>(r#"{"task":{"id":3,"project":"A","stage":"Ready"},"references":[]}"#)?
+    s.cfg = std.json.decode<Config>(r#"{"library":{"count":2},"memoryProjects":["A"]}"#)?
+    let out = Vec.new<Command>()
+    bind_context(mut s,mut out)
+    assert out.len() == 3 && out[2].at == "/api/guides"
+    assert context_panel(s).contains("Search project memory")
+    s.item.handoff = std.json.Value.parse(r#"{"text":"Saved work"}"#)?
+    s.item.projectMemory = std.json.Value.parse(r#"{"text":"Saved excerpt"}"#)?
+    let panel = context_panel(s)
+    assert panel.contains("2/2") && !panel.contains("Find skill") && !panel.contains("Find reviews")
+    assert project_memory(s,true).contains("Sending with this run")
+    assert !project_memory(s,true).contains("remove-memory")
+}

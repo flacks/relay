@@ -2,29 +2,102 @@
 
 import json
 import os
+import select
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import call, patch
 
 import board_fixture as board
-import host
-import library_git
-from git_project import git
 from test_git_review import replay
 from test_retrieval import PROJECT, action, view
+from testsupport import host, library_git
+from testsupport.git_project import git
+
+
+@contextmanager
+def native_board(directory):
+    """Only the fixture builder uses the reference host. Serve the actual Wasm app."""
+    root = directory / "application"
+    root.mkdir()
+    tools = Path(os.environ.get("RELAY_NATIVE_DIR", host.ROOT / "build"))
+    for name in (
+        "host",
+        "worker",
+        "verify",
+        "git",
+        "runner",
+        "peek",
+        "bridge",
+        "skills",
+        "http",
+    ):
+        (root / f"relay-{name}").symlink_to(tools / f"relay-{name}")
+    assets = tools if os.getenv("RELAY_NATIVE_DIR") else host.ROOT
+    (root / "relay").symlink_to(assets / "relay")
+    if os.getenv("RELAY_NATIVE_DIR"):
+        (root / "web").symlink_to(assets / "web")
+    else:
+        web = root / "web"
+        web.mkdir()
+        for path in (assets / "web").iterdir():
+            if path.suffix in (".css", ".js", ".html", ".svg"):
+                (web / path.name).symlink_to(path)
+        (web / "peek").symlink_to(tools / "peek")
+    library = directory / "library.json"
+    library.write_text(
+        json.dumps(
+            {
+                "revision": host.LIBRARY.revision,
+                "files": [
+                    {"path": f"{skill}/{path}", "text": text}
+                    for (skill, path), text in host.LIBRARY.docs.items()
+                ],
+            }
+        )
+    )
+    env = {
+        "LANG": "C.UTF-8",
+        "PATH": os.environ["PATH"],
+        "STATE_DIRECTORY": str(directory),
+        "RELAY_LIBRARY": str(library),
+    }
+    if "RELAY_BUILD_TOOLS" in os.environ:
+        env["RELAY_BUILD_TOOLS"] = os.environ["RELAY_BUILD_TOOLS"]
+    if host.SOURCE:
+        credential_dir = directory / "credentials"
+        credential_dir.mkdir()
+        (credential_dir / "relay-source").write_text(host.dump(host.SOURCE))
+        env["CREDENTIALS_DIRECTORY"] = str(credential_dir)
+    with subprocess.Popen(
+        [root / "relay-host", root, "0"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 15)[0]
+            status, port = proc.stdout.readline().split()
+            assert status == "ready"
+            yield ["node", host.ROOT / "browser_test.cjs", port]
+        finally:
+            proc.terminate()
+
 
 os.environ["RELAY_STRATA"] = "mock"
 for key in (
     "RELAY_CODEX_SOCKET",
     "RELAY_SUBQ_URL",
     "RELAY_MATRIX_SOCKET",
+    "RELAY_EMBED_URL",
     "RELAY_MEMORY_URL",
     "RELAY_MEMORY_PROJECTS",
 ):
     os.environ.pop(key, None)
 with tempfile.TemporaryDirectory() as tmp:
-    host.DB = Path(tmp) / "state.sqlite3"
+    host.DB = Path(tmp) / "relay.sqlite3"
     host.init(seed=True)
     host.LIBRARY = host.library.Library(
         {
@@ -113,9 +186,12 @@ with tempfile.TemporaryDirectory() as tmp:
         ):
             folio = host.change({"op": "add", "project": "Folio", "text": title})
             exercise(folio["id"], fix)
+    with native_board(Path(tmp)) as test:
+        subprocess.run(test, check=True, timeout=240)
+
+    # Only these two scenarios patch live integration boundaries.
     with host.serve(port=0) as server:
         test = ["node", host.ROOT / "browser_test.cjs", str(server.server_port)]
-        subprocess.run(test, check=True, timeout=60)
 
         assert not host.read("/api/settings")["guideFeedback"]
         (attached,) = view(cadence)["guides"]

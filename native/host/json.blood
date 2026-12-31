@@ -1,0 +1,69 @@
+namespace web
+
+// Preserve integer spelling, identity of absent fields, and explicit nulls
+// when projecting private worker replies onto the public API.
+fn js(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+fn num(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+fn dump(v: std.json.Value) -> str { v.encode() }
+
+fn obj(fields: Vec<(str,std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for pair in fields { o.push(pair.0,pair.1) }
+    o.finish()
+}
+fn array(rows: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in rows { items.push(v.clone()) }
+    .List { items: move items }
+}
+fn member(v: std.json.Value, k: str) -> std.json.Value { v.get(k) catch { _ => .Null } }
+fn has(v: std.json.Value, k: str) -> bool { v.get_view(k) is .Some }
+fn field(v: std.json.Value, k: str) -> str { member(v,k).as_str() ?? "" }
+fn toggle(v: std.json.Value, k: str) -> bool { member(v,k).as_bool() ?? false }
+fn int_field(v: std.json.Value, k: str) -> i64 { member(v,k).as_i64() ?? 0 }
+
+fn overlay(base: std.json.Value, more: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !has(more,keys.get(i)) { out.push(keys.get(i),values.get(i)) }
+        }
+    }
+    if more is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys.get(i),values.get(i)) }
+    }
+    out.finish()
+}
+fn pick(v: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for k in fields { if has(v,k) { o.push(k,member(v,k)) } }
+    o.finish()
+}
+fn omit(v: std.json.Value, fields: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !fields.contains(keys.get(i)) { out.push(keys.get(i),values.get(i)) }
+        }
+    }
+    out.finish()
+}
+fn parse(raw: str) -> std.json.Value fails { Problem } {
+    std.json.Value.parse(raw) catch { _ => fail unavailable() }
+}
+fn check_result(v: std.json.Value) fails { Problem } {
+    let error = field(v,"error")
+    if !error.is_empty() { fail invalid(error) }
+}
+fn checked(raw: str) -> std.json.Value fails { Problem } {
+    let v = parse(raw)?
+    check_result(v)?
+    v
+}
+test "private worker fields and obsolete options are omitted" {
+    let v = overlay(obj([("n",num(9)),("flag",flag(false)),("secret",js("x"))]),obj([("n",num(10)),("stage",js("Ready"))]))
+    let data = parse(dump(omit(v,["secret"])))?
+    assert field(data,"stage") == "Ready" && int_field(data,"n") == 10
+    assert !has(data,"secret") && has(data,"flag") && !toggle(data,"flag")
+}

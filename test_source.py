@@ -9,9 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import git_project
-import host
 import source_export
+from testsupport import git_project, host
 
 
 class Source(unittest.TestCase):
@@ -94,12 +93,14 @@ class Source(unittest.TestCase):
 
     def test_inventories(self):
         latest = source_export.FILES
-        self.assertEqual(len(latest), 185)
+        self.assertTrue(set(source_export.APPLICATION_FILES) <= set(latest))
+        self.assertNotIn("host.py", latest)
+        self.assertNotIn("web/providers.js", latest)
         self.assertEqual(len(set(latest)), len(latest))
         for path in [
             "web/source.js",
-            "source_ask.py",
-            "clients.py",
+            "native/host/source.blood",
+            "native/host/providers.blood",
             "native/bridge/main.blood",
             "native/bridge/sessions.blood",
             "test_codex_rpc.py",
@@ -135,8 +136,8 @@ class Source(unittest.TestCase):
             "native/http/transport.blood",
             "test_http.py",
             "test_sessions.py",
-            "library_git.py",
-            "web/providers.js",
+            "native/skills/checkout.blood",
+            "browser/providers.blood",
             "peek/view.blood",
             "peek/board.blood",
             "peek/detail.blood",
@@ -149,7 +150,7 @@ class Source(unittest.TestCase):
             "native/web/actions.blood",
             "test_commands.py",
             "native/web/routes.blood",
-            "web_server.py",
+            "native/host/main.blood",
             "native/worker/recovery.blood",
             "native/worker/schema.blood",
             "native/worker/outbox.blood",
@@ -181,7 +182,7 @@ class Source(unittest.TestCase):
             "native/worker/suggestion.blood",
             "test_completion.py",
             "native/worker/grants.blood",
-            "worker_pipe.py",
+            "native/host/channel.blood",
             "test_worker_pipe.py",
         ]:
             self.assertIn(path, latest)
@@ -259,7 +260,7 @@ class Source(unittest.TestCase):
             dry = invoke(revision, "--dry-run")
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn(revision, dry.stdout)
-            self.assertIn("source_ask.py", dry.stdout.splitlines())
+            self.assertIn("native/host/source.blood", dry.stdout.splitlines())
             self.assertEqual(list(Path(tmp).iterdir()), [])
             written = invoke(revision, bundle)
             self.assertEqual(written.returncode, 0, written.stderr)
@@ -282,7 +283,7 @@ class Source(unittest.TestCase):
             self.assertEqual(json.loads(original)["revision"], revision)
             dry = invoke(revision, "--dry-run", "--previous", bundle)
             self.assertEqual(dry.returncode, 0, dry.stderr)
-            self.assertIn("unchanged host.py", dry.stdout.splitlines())
+            self.assertIn("unchanged native/host/main.blood", dry.stdout.splitlines())
             self.assertNotIn("def ", dry.stdout)
             self.assertEqual(list(Path(tmp).iterdir()), [bundle])
             self.assertNotEqual(invoke(revision, bundle).returncode, 0)

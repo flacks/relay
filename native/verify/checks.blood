@@ -1,0 +1,91 @@
+namespace verify
+
+fn scratch(label: str) -> str needs { std.os.Libc } fails { Failure } {
+    std.os.temp_dir("/tmp",label) catch { _ => fail Failure { message: "Verification needs a private scratch directory." } }
+}
+
+fn cleanup(path: str) needs { std.os.Libc } {
+    let _ = (try std.os.remove_all(path)).ok()
+}
+
+priv fn regular(path: str) -> bool needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(path) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    full == path && stat.kind is std.sys.FileKind.File
+}
+
+priv fn read_file(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Failure } {
+    let error = Failure { message: "Expected a regular text file." }
+    if !regular(path) { fail error }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,limit) catch { _ => fail error }
+    bytes.to_str() catch { _ => fail error }
+}
+
+@derive(std.Json)
+priv struct Snapshot { path: str, text: str }
+
+priv fn docs(app: str, wt: str, paths: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let rows = Vec.new<Snapshot>()
+    for name in paths {
+        let body = read_file("$wt/$name",1048576)?
+        rows.push(Snapshot { path: name.clone(), text: body.replace("\r\n","\n").replace("\r","\n") })
+    }
+    let raw = "{\"snapshots\":${std.json.encode(rows)}}"
+    let reply = once("$app/relay",["engine","docs"],["LANG=C.UTF-8"],8,raw)?
+    let tests = std.json.decode<Vec<std.json.Value>>(reply) catch { _ => fail failed() }
+    std.json.encode(tests)
+}
+
+@derive(std.Json)
+priv struct Run {
+    action: str
+    capture: str
+    dest: str
+    source: str
+    target: str = ""
+    suites: Vec<str> = []
+}
+
+fn checks(app: str, config: Manifest, project: str, plan: Job) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } fails { Failure } {
+    let wt = "${plan.checkout.parent}/checkout"
+    if plan.runner == "docs" { return docs(app,wt,config.docs)? }
+    let tools = std.sys.Env.var("RELAY_BUILD_TOOLS") ?? ""
+    if !tools.starts_with("/") || tools.contains("\u{0}") {
+        fail Failure { message: "No isolated build toolchain configured." }
+    }
+
+    // Neither output nor capture is inside the other. The compiler sees
+    // only registered input mounts and a fresh, empty writable output.
+    let capture = scratch("relay-capture")?
+    defer cleanup(capture)
+    let dest = scratch("relay-checks")?
+    defer cleanup(dest)
+    let run = Run { action: "verify", capture: capture.clone(), dest: dest.clone(),
+        source: wt.clone(), suites: plan.suites.clone() }
+    let seconds: u64 = 165
+    if plan.runner == "fixture" {
+        let .Some(fixed) = config.fixed.get_view(project) else { fail failed() }
+        let mismatch = Failure { message: "Blood harness differs from its registered version." }
+        for name in fixed.keys_view() {
+            let .Some(expected) = fixed.get_view(name) else { fail failed() }
+            let body = read_file("$wt/$name",expected.len()) catch { _ => fail mismatch }
+            if body != expected { fail mismatch }
+        }
+        run.action = "fixtures"
+        run.target = match project {
+            "Folio" => "folio", "Parcel" => "parcel", _ => fail failed()
+        }
+        seconds = 60
+    } else if plan.runner == "scope" {
+        for name in plan.checkout.inputs {
+            if !regular("$wt/$name") { fail Failure { message: "Expected regular project sources." } }
+        }
+        if project != "Relay code" { run.source = "$wt/policy" }
+    } else { fail failed() }
+    let answer = result(once("$app/relay-runner",[tools],[],seconds,std.json.encode(run))?)?
+    let rows = answer.get("checks") catch { _ => fail failed() }
+    if !(rows is .List { .. }) { fail failed() }
+    std.json.encode(rows)
+}

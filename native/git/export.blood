@@ -44,7 +44,7 @@ priv fn export_entries(repo: str, revision: str, paths: Vec<str>) -> std.Map<str
 
 fn project_export(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
     let req = std.json.decode<ExportRequest>(raw) catch { _ => return rejected("Invalid export request.") }
-    if req.files.is_empty() || req.limit > 2097152 { return rejected("Invalid export request.") }
+    if req.files.is_empty() || req.limit > 4194304 { return rejected("Invalid export request.") }
     // The prefix must be empty and peeling to a commit must preserve the ID.
     let invalid = "Supply a repository root and an exact commit."
     if !oid(req.revision) { return rejected(invalid) }

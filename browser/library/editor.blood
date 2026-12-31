@@ -1,0 +1,272 @@
+namespace page
+
+struct Editor {
+    mode:str=""
+    busy:str=""
+    draft:str=""
+    token:str=""
+    restore:str=""
+    project:str=""
+}
+
+fn front_matter(path:str,body:str) -> str {
+    if path!="SKILL.md" {return ""}
+    let first=body.find("\n") catch {_=>return ""}
+    if body[0..first].trim()!="---" {return ""}
+    let at=first+1
+    while at<body.len() {
+        let tail=body[at..body.len()]
+        let stop=tail.find("\n") ?? tail.len()
+        let end=if stop<tail.len() {at+stop+1} else {body.len()}
+        if tail[0..stop].trim_end()=="---" {return body[0..end].clone()}
+        at=end
+    }
+    ""
+}
+
+priv fn changed(s:Model, mut out:Vec<Command>) -> bool {
+    let dirty=s.edit.draft!=s.original
+    emit(mut out,"dirty","",if dirty {"true"} else {"false"})
+    let meta=front_matter(s.path,s.original)
+    let blocked=front_matter(s.path,s.edit.draft)!=meta
+    text(mut out,"#edit-status",if blocked {"Undo the changes to the metadata first."} else {""})
+    let ok=!blocked && dirty && !s.edit.draft[meta.len()..s.edit.draft.len()].trim().is_empty()
+    flag(mut out,"#preview","disabled",!ok)
+    ok
+}
+
+priv fn show_mode(mut s:Model, mode:str,mut out:Vec<Command>) {
+    let opening=s.edit.mode.is_empty()
+    s.edit.mode=mode.clone()
+    let title=""
+    let hint=""
+    let buttons=Vec.new<str>()
+    match mode {
+        "edit"=>{
+            s.edit.token=""
+            title="Edit Markdown"
+            buttons=["cancel-edit","preview"]
+            if s.lesson is .Some(src) {
+                title="Draft from Learning"
+                hint="${s.edit.project} · ${count(src.accepted,"approved review")}. Check that the rule applies beyond this project and remove private details."
+            } else {
+                if !s.edit.restore.is_empty() {title="Restore ${shorten(s.edit.restore)}"}
+                if !front_matter(s.path,s.original).is_empty() {hint="Edit the body below the metadata block."}
+            }
+        },
+        "history"=>{title="File history";buttons=["cancel-edit"]},
+        "discard"=>{
+            title="Discard changes?"
+            hint="This draft exists only in this window."
+            buttons=["stay","discard"]
+        },
+        "review"=>{
+            title="Review changes"
+            hint="Commit this file locally on main. Nothing will be pushed."
+            buttons=["commit","revise"]
+        },
+        _=>return
+    }
+    attr(mut out,"#editor","data-mode",mode)
+    text(mut out,"#edit-title",title)
+    text(mut out,"#edit-file","${s.catalog.skills[s.index].id}/${s.path}")
+    text(mut out,"#edit-hint",hint)
+    text(mut out,"#edit-status","")
+    flag(mut out,"#draft","hidden",mode!="edit")
+    flag(mut out,"#diff","hidden",mode!="review")
+    flag(mut out,"#versions","hidden",mode!="history")
+    for id in ["cancel-edit","preview","commit","revise","stay","discard"] {
+        flag(mut out,"#$id","hidden",!buttons.contains(id))
+    }
+    if opening {emit(mut out,"open","#editor")}
+    if mode=="edit" {
+        let _=changed(s,mut out)
+        emit(mut out,"focus","#draft")
+    } else if mode=="review" {
+        emit(mut out,"scroll","#diff","0")
+        emit(mut out,"focus","#diff")
+    } else {emit(mut out,"focus","#${buttons[0]}")}
+}
+
+priv fn close_editor(mut s:Model,mut out:Vec<Command>) {
+    s.lesson=.None
+    s.edit=Editor{}
+    emit(mut out,"dirty","","false")
+    emit(mut out,"close","#editor")
+    emit(mut out,"value","#draft","")
+    text(mut out,"#diff,#versions","")
+}
+
+priv fn cancel(mut s:Model,mut out:Vec<Command>) {
+    if !s.edit.busy.is_empty() {return}
+    if s.edit.mode=="review" || s.edit.mode=="discard" {show_mode(mut s,"edit",mut out)}
+    else if s.edit.mode=="edit" && s.edit.draft!=s.original {show_mode(mut s,"discard",mut out)}
+    else {close_editor(mut s,mut out)}
+}
+
+priv fn utf16_len(value:str) -> u64 {
+    let n:u64=0
+    for c in value.chars() {n+=if c>65535 {2} else {1}}
+    n
+}
+
+fn begin_edit(mut s:Model, body:str, line:u64,mut out:Vec<Command>) {
+    // Restoring an earlier guide can replace only its body.
+    let meta=front_matter(s.path,s.original)
+    let skip=front_matter(s.path,body).len()
+    s.edit.draft="$meta${body[skip..body.len()]}"
+    emit(mut out,"value","#draft",s.edit.draft)
+    show_mode(mut s,"edit",mut out)
+    let start=utf16_len(meta)
+    let end=start
+    if line>0 {
+        let lines=s.edit.draft.split("\n")
+        if line<=lines.len() {
+            start=0
+            for i in 0..line-1 {start+=utf16_len(lines[i])+1}
+            end=start+utf16_len(lines[line-1])
+        }
+    }
+    emit(mut out,"select","#draft","$start","$end")
+}
+
+fn lesson_ready(mut s:Model,reply:Reply,mut out:Vec<Command>) {
+    let .Some(lesson)=s.lesson else {return}
+    if s.opened_at!=s.search_ticket || !s.reading {
+        text(mut out,"#reader-error","Draft canceled. Reopen it from Learning.")
+        return
+    }
+    let lines=reply.text.split("\n")
+    if reply.id!=s.catalog.skills[s.index].id || reply.accepted!=lesson.accepted ||
+            reply.line==0 || reply.line>lines.len() || !lines[reply.line-1].starts_with("- ") ||
+            front_matter(s.path,reply.text)!=front_matter(s.path,s.original) {
+        text(mut out,"#reader-error","Draft changed. Choose a skill again in Learning.")
+        return
+    }
+    ready_document(mut s,mut out)
+    s.edit.project=reply.project.clone()
+    begin_edit(mut s,reply.text,reply.line,mut out)
+}
+
+priv fn diff_kind(line:str,i:u64) -> str {
+    if i<2 {return "file"}
+    if line.starts_with("+") {return "ins"}
+    if line.starts_with("-") {return "del"}
+    if line.starts_with("@") {return "hunk"}
+    ""
+}
+
+fn rendered_diff(diff:str) -> str {
+    let lines=diff.split("\n")
+    let result=""
+    let i:u64=0
+    while i<lines.len() {
+        let start=i
+        let cls=diff_kind(lines[i],i)
+        i+=1
+        while i<lines.len() && diff_kind(lines[i],i)==cls {i+=1}
+        let block=std.text.join(lines.slice(start,i),"\n")
+        result.push("<div class=\"$cls\">${esc(block)}</div>")
+    }
+    result
+}
+
+priv fn history_rows(s:Model,versions:Vec<Version>,mut out:Vec<Command>) {
+    let html=""
+    for i in 0..versions.len() {
+        let v=versions[i]
+        let label="${esc(v.date)}<code>${esc(shorten(v.commit))}</code>"
+        if i==0 {html.push("<div>$label<span>Current</span></div>")}
+        else {html.push("<button data-commit=\"${esc(v.commit)}\">$label<span>Load draft</span></button>")}
+    }
+    markup(mut out,"#versions",html)
+    let hint=if versions.len()<2 {"No earlier versions."}
+        else if !front_matter(s.path,s.original).is_empty() {"Review a draft before restoring. Current metadata stays in place."}
+        else {"Review a draft before restoring."}
+    text(mut out,"#edit-hint",hint)
+    emit(mut out,"focus","#versions button:first-of-type")
+}
+
+priv fn perform(mut s:Model,action:str,mut out:Vec<Command>) {
+    if !s.edit.busy.is_empty() {return}
+    s.edit.busy=action.clone()
+    flag(mut out,"#draft","readonly",true)
+    flag(mut out,"#editor button","disabled",true)
+    let label=if action=="preview" {"Preparing diff…"} else if action=="commit" {"Committing…"} else {"Loading…"}
+    text(mut out,"#edit-status",label)
+    document_request(s,action,mut out)
+}
+
+fn editor_response(mut s:Model,action:str,reply:Reply,error:str,mut out:Vec<Command>) {
+    if s.edit.busy!=action {return}
+    s.edit.busy=""
+    flag(mut out,"#draft","readonly",false)
+    flag(mut out,"#editor button","disabled",false)
+    text(mut out,"#edit-status",error)
+    if !error.is_empty() {return}
+    match action {
+        "history"=>history_rows(s,reply.versions,mut out),
+        "version"=>begin_edit(mut s,reply.text,0,mut out),
+        "preview"=>{
+            if reply.token.is_empty() || reply.diff.is_empty() {text(mut out,"#edit-status","Review unavailable.");return}
+            s.edit.token=reply.token.clone()
+            markup(mut out,"#diff",rendered_diff(reply.diff))
+            show_mode(mut s,"review",mut out)
+        },
+        "commit"=>{
+            let id=s.catalog.skills[s.index].id.clone()
+            let .Some(index)=skill_index(SkillCatalog{skills:reply.skills.clone()},id) else {
+                text(mut out,"#edit-status","Commit not confirmed. Copy your draft before reloading to check.")
+                return
+            }
+            s.original=s.edit.draft.clone()
+            s.first=0
+            s.last=0
+            s.index=index
+            close_editor(mut s,mut out)
+            catalog_loaded(mut s,reply,mut out)
+            display(s,mut out)
+            toggle(mut out,"#reader-error","saved",true)
+            text(mut out,"#reader-error","Committed ${shorten(reply.revision)} locally on main.")
+        },
+        _=>()
+    }
+}
+
+fn editor_event(mut s:Model,e:Signal,mut out:Vec<Command>) {
+    if e.op=="cancel" && e.id=="editor" {
+        emit(mut out,"prevent")
+        cancel(mut s,mut out)
+        return
+    }
+    if !s.edit.busy.is_empty() {return}
+    if e.op=="input" && e.id=="draft" && s.edit.mode=="edit" {
+        s.edit.draft=e.value.clone()
+        let _=changed(s,mut out)
+    }
+    if e.op!="click" {return}
+    match e.id {
+        "edit"=>{let body=s.original.clone();begin_edit(mut s,body,0,mut out)},
+        "history"=>{show_mode(mut s,"history",mut out);perform(mut s,"history",mut out)},
+        "cancel-edit" | "stay" | "revise"=>cancel(mut s,mut out),
+        "discard"=>close_editor(mut s,mut out),
+        "preview"=>{if s.edit.mode=="edit" && changed(s,mut out) {perform(mut s,"preview",mut out)}},
+        "commit"=>{if s.edit.mode=="review" && !s.edit.token.is_empty() {perform(mut s,"commit",mut out)}},
+        _=>{
+            if s.edit.mode=="history" && e.meta.contains("commit") {
+                s.edit.restore=field(e.meta,"commit")
+                perform(mut s,"version",mut out)
+            }
+        }
+    }
+}
+
+test "Metadata, UTF-16 selection and diff presentation" {
+    let body="---\nname: 🌱\n---\nReview"
+    assert front_matter("SKILL.md",body)=="---\nname: 🌱\n---\n"
+    assert front_matter("references/path.md",body)==""
+    assert utf16_len("🍃 新") == 4
+    let rendered=rendered_diff("--- a\n+++ b\n@@ -1 +1 @@\n-a\n-b\n+<img>")
+    assert rendered.contains("<div class=\"del\">-a\n-b</div>")
+    assert rendered.contains("+&lt;img&gt;")
+}

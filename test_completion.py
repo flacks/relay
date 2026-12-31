@@ -11,13 +11,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-import adapters
 import board_fixture as board
-import clients
-import git_project
-import host
-import worker_pipe
 from test_retrieval import action, view
+from testsupport import adapters, clients, git_project, host, worker_pipe
 
 PROJECT = "Sample"
 LESSON = "Check the JSON after updating the delay."

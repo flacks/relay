@@ -1,0 +1,138 @@
+namespace verify
+
+@derive(std.Json)
+struct Preset {
+    id: str
+    label: str
+    files: Vec<str>
+    checks: str
+    @std.Json(omit_empty) inputs: Vec<str> = []
+}
+
+@derive(std.Json)
+struct Manifest {
+    projects: std.Map<str,std.Map<str,str>>
+    fixed: std.Map<str,std.Map<str,str>>
+    docs: Vec<str>
+    inputs: Vec<str>
+    expandable: Vec<str>
+    presets: Vec<Preset>
+    external: std.Map<str,Preset>
+}
+
+// The board seeds projects from these same bytes. The detached checkout
+// must still match its read-only harness before each fixture build.
+fn manifest() -> Manifest {
+    let projects = std.Map.new<str,std.Map<str,str>>()
+    let fixed = std.Map.new<str,std.Map<str,str>>()
+    let timer = std.Map.new<str,str>()
+    timer.insert("presets.json",r#"{
+  "focus_seconds": 25,
+  "short_break_seconds": 300,
+  "long_break_seconds": 900
+}
+"#)
+    projects.insert("Cadence",move timer)
+    let pages = std.Map.new<str,str>()
+    pages.insert("pages.blood",r#"namespace folio
+
+// Each page holds 20 items. Empty input needs zero pages.
+// Count a partially filled page too, including near the u64 limit.
+fn page_count(items: u64) -> u64 {
+    items / 20
+}
+"#)
+    projects.insert("Folio",move pages)
+    let folio = std.Map.new<str,str>()
+    folio.insert("package.blood",r#"Package {
+    name: "folio"
+    version: "0.1.0"
+    entry: "folio.main"
+}
+"#)
+    folio.insert("main.blood",r#"namespace folio
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let count = std.num.parse_u64(args[0]) ?? 0
+    let pages = page_count(count)
+    std.sys.Stdio.write_out("$pages\n")?
+}
+"#)
+    fixed.insert("Folio",move folio)
+    let shipping = std.Map.new<str,str>()
+    shipping.insert("src/shipping.blood",r#"namespace parcel
+
+fn shipping_cents(subtotal: u64) -> u64 {
+    if subtotal > 5000 { return 0 }
+    500
+}
+"#)
+    shipping.insert("src/checkout.blood",r#"namespace parcel
+
+fn total_cents(subtotal: u64) -> u64 {
+    subtotal
+}
+"#)
+    projects.insert("Parcel",move shipping)
+    let parcel = std.Map.new<str,str>()
+    parcel.insert("package.blood",r#"Package {
+    name: "parcel"
+    version: "0.1.0"
+    entry: "parcel.main"
+}
+"#)
+    parcel.insert("main.blood",r#"namespace parcel
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let subtotal = std.num.parse_u64(args[0]) ?? 0
+    let fee = shipping_cents(subtotal)
+    let due = total_cents(subtotal)
+    std.sys.Stdio.write_out("$fee $due\n")?
+}
+"#)
+    parcel.insert("docs/shipping.md",r#"# Delivery policy
+
+All amounts are in cents. Charge 500 for shipping below 5000.
+Shipping is free at 5000 and above. The checkout total includes
+the shipping fee exactly once. Keep the rule in shipping_cents.
+"#)
+    fixed.insert("Parcel",move parcel)
+    let external = std.Map.new<str,Preset>()
+    external.insert("subq-routing",Preset {
+        id: "subq-routing", label: "Request routing", files: ["policy/routing.blood"],
+        checks: "Blood build and offline routing checks", inputs: ["policy/package.blood","policy/routing.blood"]
+    })
+    Manifest {
+        projects, fixed, external, docs: ["README.md","peek/README.md"],
+        inputs: [
+            "archive.blood","context.blood","contracts.blood","docs.blood",
+            "domain.blood","engine.blood","guides.blood","investigation.blood",
+            "library.blood","main.blood","navigation.blood","package.blood",
+            "source.blood","tests.blood","tools.blood"
+        ],
+        // Indices are persisted in expanded-* grants.
+        expandable: ["docs.blood","navigation.blood","tools.blood","source.blood","context.blood","contracts.blood"],
+        presets: [
+            Preset { id: "markdown", label: "Markdown checker", files: ["docs.blood"],
+                checks: "Release build and Markdown link checks" },
+            Preset { id: "navigation", label: "Task search and reading", files: ["navigation.blood","tools.blood"],
+                checks: "Release build, search results and line reads" },
+            Preset { id: "context", label: "Worker prompts", files: ["context.blood","contracts.blood"],
+                checks: "Release build and prompt checks for both provider formats" }
+        ]
+    }
+}
+
+test "harness inputs are fixed and separate from writable files" {
+    let config = manifest()
+    for name in config.fixed.keys_view() {
+        let writable = config.projects.get(name)?
+        let private = config.fixed.get(name)?
+        for path in writable.keys_view() { assert !private.contains(path) }
+    }
+    for preset in config.presets {
+        for name in preset.files { assert config.expandable.contains(name) && config.inputs.contains(name) }
+    }
+}

@@ -101,6 +101,21 @@ fn matrix(fd: i32, raw: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.
     std.sys.Stdio.write_out("{\"op\":\"connect\"}\n") catch { _ => fail Unavailable {} }
     if frame(32)? != r#"{"connected":true}"# { fail Unavailable {} }
     let wire = Wire { fd: std.os.from_raw(fd), deadline: std.sys.Clock.now() + 75000000000 }
+    transact(move wire,request,approved,alert)?
+}
+
+// The native board connects directly so the sender observes the board
+// service's actual PID. Never connect before validating the full request.
+pub fn matrix_direct(path: str, action: str, body: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Clock } {
+    let (request,approved) = matrix_request(action,body) catch { _ => return .None }
+    let wire = dial(path,75000) catch { _ => return .None }
+    let value = transact(move wire,request,approved,action == "send") catch { _ => return .None }
+    .Some(value)
+}
+
+priv fn transact(move wire: Wire, request: str, approved: str, alert: bool) -> str
+    needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
     defer close_wire(move wire)
     send(mut wire,request)?
     let response = receive_limited(mut wire,if alert { 64 } else { 131072 })?

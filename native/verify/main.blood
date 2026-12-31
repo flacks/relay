@@ -1,0 +1,75 @@
+namespace verify
+
+// Only a phase crosses from the Git checkout to the verifier. All paths,
+// build targets, commands and tools were determined before the checkout.
+priv fn compare(mut child: std.sys.IoChild, app: str, config: Manifest, project: str, plan: Job) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } fails { Failure } {
+    let request = std.json.encode(plan.checkout)
+    let phases = ["before","after"]
+    let step: u64 = 0
+    loop {
+        child.write_all("$request\n") catch { _ => fail failed() }
+        let raw = response(mut child,true)?
+        let msg = std.json.decode<Message>(raw) catch { _ => fail failed() }
+        if msg.op == "done" {
+            let _ = checked(msg)?
+            return raw.trim().clone()
+        }
+        if plan.checkout.checker != "host" || step >= phases.len() || msg.op != "check" || msg.phase != phases[step] {
+            fail failed()
+        }
+        let rows = checks(app,config,project,plan)?
+        request = "{\"tests\":$rows}"
+        step += 1
+    }
+}
+
+priv fn verify(app: str, config: Manifest, req: Request) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } fails { Failure } {
+    if !req.repo.starts_with("/") || req.repo.contains("\u{0}") {
+        fail Failure { message: "Missing registered repository." }
+    }
+    let parent = scratch("relay-check")?
+    defer cleanup(parent)
+    let plan = job(app,parent,config,req)?
+    let child = launch("$app/relay-git",[req.repo.clone(),"compare"],git_env()?,380)?
+    let reply = compare(mut child,app,config,req.task.project,plan) catch { e => {
+        // EOF lets relay-git deregister the worktree even if a suite failed.
+        child.close_stdin()
+        let _ = (try child.close_exit()).ok()
+        fail e
+    } }
+    let status = child.close_exit() catch { _ => fail failed() }
+    if status != (.Code { code: 0 }) { fail failed() }
+    reply
+}
+
+priv fn request() -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    let args = std.os.args()
+    let invalid = Failure { message: "Invalid verification request." }
+    if args.len() != 1 { fail invalid }
+    let config = manifest()
+    if args[0] == "manifest" { return std.json.encode(config) }
+    if !args[0].starts_with("/") { fail invalid }
+    let data = std.bytes.Bytes.new()
+    while data.len() < 8000000 {
+        let n = std.sys.Stdio.read_in_max(mut data,8000000-data.len()) catch { _ => fail invalid }
+        if n == 0 { fail invalid }
+        if data.view_of()[data.len()-1] == 10 {
+            let req = std.json.decode_bytes<Request>(data.view_of()) catch { _ => fail invalid }
+            return verify(args[0],config,req)?
+        }
+    }
+    fail invalid
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let result = request() catch {
+            Failure { message } => "{\"error\":${std.json.encode(message)}}"
+        }
+        std.sys.Stdio.write_out("$result\n") catch { _ => return 1 }
+        0
+    }
+}

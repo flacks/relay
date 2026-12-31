@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import host
-from adapters import MODELS, PROJECTS
+from testsupport import host
+from testsupport.adapters import MODELS, PROJECTS
 
 
 class Relay(unittest.TestCase):

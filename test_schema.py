@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture
-import host
+from testsupport import host
 
 
 class BoardSchema(unittest.TestCase):

@@ -1,0 +1,10 @@
+Package {
+    name: "web"
+    src: "."
+    entry: "web.main"
+    ffi: Ffi { symbols: ["umask"] }
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "bridge", caps: [.Clock, .Stdio, .Env], allow_ffi: true }
+    ]
+}

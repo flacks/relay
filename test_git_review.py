@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import git_project as project
-import host
+from testsupport import git_project as project
+from testsupport import host
 
 
 def replay(tid, seconds=1500):

@@ -6,12 +6,9 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import tempfile
-from pathlib import Path
 
-import library
-import library_export
+from testsupport import library, library_export
 
 FIELDS = {
     "snapshot": set(),
@@ -236,13 +233,3 @@ def request(repo, action, data):
         raise ValueError(
             "Check the skills checkout, main branch and Git identity."
         ) from exc
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    try:
-        action, data = json.loads(sys.stdin.buffer.readline(library.EDIT_LIMIT + 2048))
-        response = request(Path(sys.argv[1]), action, data)
-    except ValueError as err:
-        response = {"error": str(err)[:140]}
-    print(json.dumps(response, ensure_ascii=False, separators=(",", ":")))

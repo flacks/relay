@@ -1,0 +1,363 @@
+namespace page
+
+struct Dialog {
+    generation: u64 = 0
+    op: str = ""
+    busy: bool = false
+    closing: bool = false
+    project: str = ""
+    selected: Selection = Selection {}
+    title: str = ""
+    brief: str = ""
+    phrase: str = ""
+}
+
+fn close_dialog(mut s: Model,mut out: Vec<Command>) {
+    s.dialog = Dialog { generation: s.dialog.generation+1 }
+    emit(mut out,"close","#dialog")
+    text(mut out,"#fields","")
+}
+
+fn dialog(mut s: Model,op: str,heading: str,verb: str,body: str,mut out: Vec<Command>,label: str = "") {
+    let focus = if op == "start" || op == "resume" { " tabindex=\"-1\" autofocus" } else { "" }
+    let fields = "<h2$focus>$heading</h2>$body"
+    if !label.is_empty() {
+        fields.push("<label>$label<textarea name=\"text\" maxlength=\"240\" rows=\"3\" required></textarea></label>")
+    }
+    if op != "plan" && op != "close-milestone" {
+        fields.push(r#"<div id="dialog-error" role="alert" class="plan-error"></div>"#)
+    }
+    markup(mut out,"#fields",move fields)
+    text(mut out,"#submit",verb)
+    flag(mut out,"#submit","disabled",false)
+    s.dialog = Dialog { generation: s.dialog.generation+1, op: op.clone() }
+}
+
+priv fn title_form(s: Model) -> str {
+    let body = "<label>Project<select name=\"project\">"
+    for p in s.cfg.projects {
+        let chosen = if s.filter == p { " selected" } else { "" }
+        body.push("<option$chosen>${esc(p)}</option>")
+    }
+    let summary = esc(provider_summary(s.cfg.providers,s.cfg.providers.default))
+    body.push("</select></label><div id=\"project-source\" aria-live=\"polite\"></div><p class=\"assignment\">Ready · $summary. You can change the model before starting.</p>")
+    body
+}
+
+priv fn registration(s: Model, project: str) -> std.json.Value {
+    for source in s.cfg.registered { if string(source,"project") == project { return source.clone() } }
+    .Null
+}
+
+priv fn choose_project(mut s: Model, project: str, mut out: Vec<Command>) {
+    s.dialog.project = project.clone()
+    let source = registration(s,project)
+    let note = ""
+    if !source.is_null() {
+        let revision = string(source,"revision")
+        let scopes = rows(source,"scopes")
+        if scopes.len() == 1 { note.push(scope_note(revision,scopes[0],true)) }
+        else if !scopes.is_empty() {
+            note.push("<label>Edit scope<select name=\"scope\" required>")
+            for scope in scopes {
+                note.push("<option value=\"${html(scope,"id")}\">${html(scope,"label")}</option>")
+            }
+            note.push("</select></label><div class=\"scope-title\"><span>${source_label(revision)}</span></div><div id=\"scope-preview\">${scope_info(scopes[0],true)}</div>")
+        }
+        note.push(plan_snapshot(project_plan(s,project),true))
+    } else if project == "Relay docs" && s.cfg.docs.is_some() { note = docs_note(s.cfg.docs ?? "") }
+    markup(mut out,"#project-source",move note)
+}
+
+priv fn start_note(item: Item) -> str {
+    let t = item.task
+    if !item.scope.is_null() { return scope_note(t.sourceRev,item.scope) }
+    if !t.sourceRev.is_empty() { return docs_note(t.sourceRev) }
+    if t.base.is_empty() { return "" }
+    let check = if t.project == "Folio" || t.project == "Parcel" {
+        "Relay will compile Blood and run the program in isolated environments without external network access. It will compare results with"
+    } else { "Relay will check the timer presets against" }
+    "<p>$check <code>${short_id(t.base)}</code>. Passing edits create a local review commit as Relay Lab. The main branch stays unchanged.</p>"
+}
+
+priv fn fork_note(item: Item) -> str {
+    let t = item.task
+    let body = if t.commit.is_empty() { "<p>Copy files and the saved activity up to this revision. The new task starts in Ready.</p>" }
+        else { "<p>Start from commit <code>${short_id(t.commit)}</code> with the saved activity. The new task starts in Ready.</p>" }
+    if range_scope(item.scope) { body.push(scope_note(t.sourceRev,item.scope)) }
+    else { body.push(repository_access(item.scope)) }
+    let session = item.session
+    if string(session,"mode") == "saved" && t.worker == "openai" && t.model == string(session,"model") {
+        body.push("<label class=\"check\"><input type=\"checkbox\" name=\"inheritSession\" aria-describedby=\"fork-hint\">Fork Codex history · ${turn_count(session)}</label><div class=\"run-hint\" id=\"fork-hint\">Pin the latest saved turn. Codex copies the conversation only when you start the new task with this history.</div>")
+    }
+    body
+}
+
+priv fn run_session(s: Model) -> str {
+    let t = s.item.task
+    let saved = s.item.session
+    let live = t.worker == "openai" && provider_live(s.cfg.providers,selection(t))
+    if saved.is_null() {
+        if !live { return "" }
+        return r#"<label class="check"><input type="checkbox" name="session" value="save" aria-describedby="session-hint">Keep a Codex session</label>
+          <div class="run-hint" id="session-hint">Save prompts and replies, including code and tool output, in Relay’s Codex account for later runs and forks.</div>"#
+    }
+    let detach = "Detaching uses only Relay’s task context and leaves the original in Codex."
+    if !live || string(saved,"model") != t.model {
+        return "<label class=\"check\"><input type=\"checkbox\" name=\"session\" value=\"temporary\" required aria-describedby=\"session-hint\">Detach the Codex session</label><div class=\"run-hint\" id=\"session-hint\">Continuing requires a live ${html(saved,"model")} assignment. $detach</div>"
+    }
+    let verb = if string(saved,"mode") == "fork" { "Fork" } else { "Continue" }
+    "<label class=\"session-choice\">Codex session<select name=\"session\" aria-describedby=\"session-hint\"><option value=\"continue\">$verb · ${turn_count(saved)}</option><option value=\"temporary\">Detach session</option></select></label><div class=\"run-hint\" id=\"session-hint\">OpenAI can reuse earlier prompts, code, excerpts and tool output. $detach</div>"
+}
+
+priv fn run_form(s: Model,resume: bool) -> str {
+    let t = s.item.task
+    let selected = selection(t)
+    let body = "<div class=\"assignment\">${esc(provider_summary(s.cfg.providers,selected))}</div><div class=\"provider-info\">${provider_info(s.cfg.providers,selected)}</div>"
+    body.push(run_session(s))
+    if resume && !t.progress.is_empty() { body.push(saved_progress(t)) }
+    body.push(project_memory(s,true))
+    body.push(skill_panel(s,true))
+    if !s.item.investigation.is_null() {
+        body.push("<p>Review the saved question and cited lines from <code>${short_id(string(s.item.investigation,"revision"))}</code> with the context shown in this task. The worker has read-only access to those excerpts and no checkout access.</p>")
+    } else {
+        body.push(start_note(s.item))
+        body.push(prior_reviews(s,true))
+        body.push(if !s.item.scope.is_null() { "<p>Task context includes enabled project skills.</p>" }
+            else { "<p>The worker can inspect this snapshot, the context shown in the task and enabled project skills.</p>" })
+    }
+    body.push(r#"<label class="call-limit">Model call limit
+      <select name="budget"><option value="6">6 calls</option><option value="12">12 calls</option><option value="24">24 calls</option></select>
+      </label><div class="run-hint">Relay saves progress automatically. Each resume starts a fresh allowance."#)
+    if resume && t.edit && range_scope(s.item.scope) { body.push(" The worker must reread the lines before editing.") }
+    body.push("</div>")
+    if s.item.investigation.is_null() {
+        if resume && !t.edit { body.push("<p>This run stays read only.</p>") }
+        else {
+            let access = if resume { " required> Confirm continued edits" } else { "> Allow edits" }
+            body.push("<label class=\"check\"><input type=\"checkbox\" name=\"edit\"$access in this task copy</label>")
+            if !s.item.scope.is_null() || ((t.project == "Folio" || t.project == "Parcel") && t.worker == "strata") {
+                body.push("<label class=\"check\"><input type=\"checkbox\" name=\"repair\" disabled> Allow one repair for a text mismatch or failed checks</label>")
+            }
+        }
+    }
+    body
+}
+
+priv fn open_dialog(mut s: Model,op: str,mut out: Vec<Command>) -> bool {
+    let t = s.item.task.clone()
+    match op {
+        "find" => dialog(mut s,op,"Search task history","Search",r#"<label>Words or phrase<input required minlength="2" maxlength="100" name="phrase" autocomplete="off"></label><div id="hits" aria-live="polite"></div>"#,mut out),
+        "add" => {
+            let body = title_form(s)
+            let project = if !s.filter.is_empty() { s.filter.clone() } else if s.cfg.projects.is_empty() { "" } else { s.cfg.projects[0].clone() }
+            dialog(mut s,op,"New task","Create task",body,mut out,"Task title")
+            choose_project(mut s,project,mut out)
+        },
+        "fork" => {
+            let body = fork_note(s.item)
+            dialog(mut s,op,"Fork into a new task","Create fork",body,mut out,"Follow-up task")
+        },
+        "assign" => {
+            let selected = configure_provider(s.cfg.providers,selection(t))
+            let body = "<div class=\"provider-picker\">${provider_picker(s.cfg.providers,selected)}</div>"
+            if !s.item.scope.is_null() { body.push(scope_note(t.sourceRev,s.item.scope)) }
+            dialog(mut s,op,"Assign a model","Assign",body,mut out)
+            s.dialog.selected = selected
+            flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected))
+        },
+        "accept" => {
+            let body = if t.commit.is_empty() { "<p>Mark the task Done. The changes remain in the lab.</p>" }
+                else { "<p>Mark commit <code>${short_id(t.commit)}</code> reviewed and move this task to Done. The commit stays in the lab. Nothing will be merged or pushed.</p>" }
+            dialog(mut s,op,"Accept review","Mark done",body,mut out)
+        },
+        "stop" => dialog(mut s,op,"Stop this run","Stop","<p>Relay keeps completed steps and ignores any outstanding response. Resume when you’re ready to continue.</p>",mut out),
+        "revise" => {
+            let body = ""
+            if t.stage == "Review" && !t.base.is_empty() {
+                body.push("<p>Short corrections can appear in Learning after you accept two tasks that pass checks in this project.")
+                if !s.cfg.related.is_null() && string(s.cfg.related,"state") != "disabled" { body.push(" Local Ollama compares eligible corrections after approval.") }
+                body.push("</p>")
+            }
+            dialog(mut s,op,"What should change?","Return to Ready",body,mut out,"Direction for the next run")
+        },
+        "start" | "resume" => {
+            let resume = op == "resume"
+            let body = run_form(s,resume)
+            dialog(mut s,op,if resume { "Resume worker" } else { "Start worker" },if resume { "Resume" } else { "Start" },body,mut out)
+            flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,selection(t)))
+        },
+        _ => return false
+    }
+    emit(mut out,"open","#dialog")
+    true
+}
+
+priv fn task_payload(s: Model,fields: std.Map<str,str>) -> str {
+    let op = s.dialog.op
+    let t = s.item.task
+    let launch = op == "start" || op == "resume"
+    let payload = task_action(t,op)
+    payload.insert("confirm",encode_flag(launch))
+    payload.insert("edit",encode_flag(fields.contains("edit")))
+    payload.insert("repair",encode_flag(fields.contains("repair")))
+    for name in ["text","project","repository","scope"] {
+        if fields.contains(name) { payload.insert(name.clone(),encode_text(field(fields,name))) }
+    }
+    if op == "add" {
+        let project = field(fields,"project")
+        let source = registration(s,project)
+        if !source.is_null() {
+            payload.insert("sourceRev",get(source,"revision"))
+            let scopes = rows(source,"scopes")
+            if scopes.len() == 1 { payload.insert("scope",get(scopes[0],"id")) }
+            if fields.contains("plan") { payload.insert("planRev",get(project_plan(s,project),"rev")) }
+        } else if project == "Relay docs" && s.cfg.docs.is_some() {
+            payload.insert("sourceRev",encode_text(s.cfg.docs ?? ""))
+        }
+    }
+    if op == "assign" {
+        let selected = s.dialog.selected
+        payload.insert("model",encode_text(selected.model))
+        payload.insert("worker",encode_text(selected.worker))
+        payload.insert("effort",encode_text(selected.effort))
+        payload.insert("speed",encode_text(selected.speed))
+    }
+    if launch {
+        payload.insert("budget",encode_num(integer(field(fields,"budget"))))
+        payload.insert("expectedLive",encode_flag(provider_live(s.cfg.providers,selection(t))))
+        if !s.item.projectMemory.is_null() { payload.insert("withMemory",encode_flag(true)) }
+        if !s.item.scope.is_null() { payload.insert("expectedScope",get(s.item.scope,"id")) }
+        let repository = get(s.item.scope,"repository")
+        if !repository.is_null() { payload.insert("expectedRepository",get(repository,"version")) }
+        if fields.contains("session") { payload.insert("session",encode_text(field(fields,"session"))) }
+    }
+    if op == "fork" && fields.contains("inheritSession") { payload.insert("inheritSession",encode_flag(true)) }
+    if op == "accept" && !t.commit.is_empty() { payload.insert("oid",encode_text(t.commit)) }
+    std.json.encode(payload)
+}
+
+priv fn history_hits(v: std.json.Value,phrase: str) -> str {
+    let n = 0u64
+    for _c in phrase.trim().chars() { n += 1 }
+    let body = ""
+    for hit in values(v) {
+        let index = num(hit,"idx")
+        if index == 0 { continue }
+        let first = index-1
+        let msg = string(hit,"text")
+        let before = ""
+        let marked = ""
+        let after = ""
+        let i = 0u64
+        for c in msg.chars() {
+            if i >= first+n+48 { break }
+            if i >= first+n { after.push_char(c) }
+            else if i >= first { marked.push_char(c) }
+            else if i+48 >= first { before.push_char(c) }
+            i += 1
+        }
+        let sample = "${esc(before)}<mark>${esc(marked)}</mark>${esc(after)}"
+        body.push("<details><summary>#${num(hit,"seq")} · ${html(hit,"kind")} · ${age(num(hit,"at"))}<div>$sample</div></summary><pre>${esc(msg)}</pre></details>")
+    }
+    if body.is_empty() { return "<p>No matches in this task.</p>" }
+    body
+}
+
+fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    let op = s.dialog.op.clone()
+    if e.op == "close" && e.id == "dialog" && !e.modal {
+        s.dialog = Dialog { generation: s.dialog.generation+1 }
+        text(mut out,"#fields","")
+        return true
+    }
+    if e.op == "click" && field(e.meta,"do") == "cancel" { close_dialog(mut s,mut out); return true }
+    if plan_event(mut s,e,data,mut out) { return true }
+    if e.op == "click" && !e.modal { return open_dialog(mut s,field(e.meta,"do"),mut out) }
+    if op.is_empty() || !e.modal { return false }
+    if e.op == "change" && e.form == "form" {
+        if op == "assign" && (e.name == "model" || e.name == "speed" || e.name == "effort") {
+            change_provider(s.cfg.providers,mut s.dialog.selected,e.name,e.value)
+            markup(mut out,"#fields .provider-picker",provider_picker(s.cfg.providers,s.dialog.selected))
+            flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected) || s.dialog.busy)
+            emit(mut out,"focus","#fields [name=${e.name}]")
+        }
+        if e.name == "project" { choose_project(mut s,e.value,mut out) }
+        if e.name == "scope" {
+            for scope in rows(registration(s,s.dialog.project),"scopes") {
+                if string(scope,"id") == e.value { markup(mut out,"#scope-preview",scope_info(scope,true)) }
+            }
+        }
+        if e.name == "edit" {
+            flag(mut out,"#fields [name=repair]","disabled",!e.checked)
+            if !e.checked { checked(mut out,"#fields [name=repair]",false) }
+        }
+        return true
+    }
+    if e.op == "submit" && e.id == "form" {
+        if s.dialog.busy { return true }
+        s.dialog.busy = true
+        text(mut out,"#dialog-error","")
+        flag(mut out,"#submit","disabled",true)
+        let tag = "dialog:${s.dialog.generation}"
+        if op == "find" {
+            s.dialog.phrase = field(e.fields,"phrase")
+            let payload = std.Map.new<str,std.json.Value>()
+            payload.insert("id",encode_num(s.item.task.id))
+            payload.insert("phrase",encode_text(s.dialog.phrase))
+            request(mut out,tag,"history",std.json.encode(payload))
+        } else { request(mut out,tag,"action",task_payload(s,e.fields)) }
+        return true
+    }
+    if e.op == "response" && e.id == "dialog:${s.dialog.generation}" && s.dialog.busy {
+        let v = reply(data)
+        if !ok(e) || v.is_null() || (op != "find" && num(v,"id") == 0) {
+            s.dialog.busy = false
+            flag(mut out,"#submit","disabled",op == "assign" && !provider_valid(s.cfg.providers,s.dialog.selected))
+            if op != "find" && (e.status == 0 || e.status >= 500 || ok(e)) {
+                markup(mut out,"#dialog-error",r#"<span>Change unconfirmed. <a href="/" target="_blank" rel="noopener">Check the board in a new tab</a> before trying again.</span>"#)
+            } else { text(mut out,"#dialog-error",problem(data)) }
+            emit(mut out,"jump","#dialog-error","nearest")
+            return true
+        }
+        if op == "find" {
+            markup(mut out,"#hits",history_hits(v,s.dialog.phrase))
+            flag(mut out,"#submit","disabled",false)
+            s.dialog.busy = false
+            return true
+        }
+        s.mode = if string(v,"stage") == "Done" { "Completed" } else { "Board" }
+        s.filter = ""
+        s.tab = "Activity"
+        s.dialog.closing = true
+        reset_filters(mut s,mut out)
+        refresh(mut s,num(v,"id"),mut out,false,true)
+        return true
+    }
+    false
+}
+
+test "launch consent carries the displayed scope, repository, memory and route only" {
+    let s = Model {}
+    s.item = std.json.decode<Item>(r#"{"task":{"id":7,"rev":9,"worker":"openai","model":"primary"},"scope":{"id":"files-1","repository":{"version":"abc"}},"projectMemory":{"text":"private example"}}"#)?
+    s.cfg.providers = std.json.decode<Catalog>(r#"{"models":[{"worker":"openai","model":"primary","label":"Example","efforts":["medium"],"speeds":["standard"],"live":true}]}"#)?
+    assert provider_valid(s.cfg.providers,selection(s.item.task))
+    s.dialog.op = "start"
+    let fields = std.Map.new<str,str>()
+    fields.insert("budget","12")
+    let payload = task_payload(s,fields)
+    let data = std.json.Value.parse(payload)?
+    assert enabled(data,"confirm") && enabled(data,"expectedLive") && enabled(data,"withMemory")
+    assert !enabled(data,"edit") && !enabled(data,"repair") && get(data,"session").is_null()
+    assert string(data,"expectedScope") == "files-1" && string(data,"expectedRepository") == "abc"
+    assert !payload.contains("private example")
+    let out = Vec.new<Command>()
+    update(mut s,Signal { op:"hashchange",modal:true,hash:"#task/8/activity" },[],mut out)
+    assert !s.loading && s.item.task.id == 7
+}
+
+test "search highlighting uses Unicode scalars and never treats result text as markup" {
+    let results = std.json.Value.parse(r#"[{"seq":6,"kind":"note","text":"🌱 START<tag>END","idx":3,"at":10}]"#)?
+    let output = history_hits(results,"start")
+    assert output.contains("🌱 <mark>START</mark>&lt;tag&gt;END")
+}

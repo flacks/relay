@@ -44,9 +44,9 @@ Run the following commands from the Relay checkout, setting `repo` to your libra
 
 ```sh
 rev=$(git -C "$repo" rev-parse HEAD)
-python3 library_export.py --repo "$repo" --revision "$rev" --dry-run
+build/relay-skills export "$repo" "$rev" | jq -r '.files[].path'
 # Use a new file in a private directory outside both checkouts.
-python3 library_export.py --repo "$repo" --revision "$rev" --output "$snapshot"
+build/relay-skills export "$repo" "$rev" "$snapshot"
 ```
 
 The export is capped at 4,096 files, 256 KiB per document and 16 MiB total. Keep it outside build inputs, caches and version control. Set `RELAY_LIBRARY` to the read-only file path available to the board process. Restart the idle board to load the snapshot. A service with home directory isolation can bind just the file from a private directory into its mount namespace. No Git login or write access to your checkout is required. Remove the setting and restart to turn the library off.
@@ -114,6 +114,6 @@ Reload the library to pick up commits made outside Relay. Uncommitted changes st
 
 ### Service setup
 
-Use an accepting Unix socket restricted to the board service. For every connection, start `python3 -E -s -B library_git.py /path/to/skills` as the owner with the socket on standard input and output. Give that helper access only to the checkout, temporary space and Git. Disable networking. Set a name and email in the repository’s local configuration or point the helper’s `RELAY_GIT_CONFIG` at an identity-only Git config. Use a recent Git with transactional `update-ref --stdin` and a SHA-1 checkout. Use regular Markdown files without checkout filters.
+Use an accepting Unix socket restricted to the board service. For every connection, start `/path/to/relay-skills /path/to/skills` as the owner with the socket on standard input and output. Give that helper access only to the checkout, temporary space and Git. Disable networking. Set a name and email in the repository’s local configuration or point the helper’s `RELAY_GIT_CONFIG` at an identity-only Git config. Use a recent Git with transactional `update-ref --stdin` and a SHA-1 checkout. Use regular Markdown files without checkout filters.
 
 Set `RELAY_LIBRARY_SOCKET` on the board and restart it. This takes precedence over the read-only snapshot. The board needs no direct access to the checkout. To return to read-only mode, remove the socket setting and install a fresh snapshot as described above.

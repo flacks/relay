@@ -7,14 +7,13 @@ import re
 import subprocess
 from pathlib import Path
 
-from git_project import _review, recent_commits
+from project_bundle import request
 
 # Review this inventory before exporting another commit. No globs or filesystem walks.
-LIMIT = 2 * 1024 * 1024
+LIMIT = 4 * 1024 * 1024
 BASE_FILES = [
     "AGENTS.md",
     "README.md",
-    "adapters.py",
     "archive.blood",
     "browser_test.cjs",
     "browser_test.py",
@@ -28,24 +27,16 @@ BASE_FILES = [
     "test_source_build.py",
     "test_docs.py",
     "engine.blood",
-    "git_project.py",
     "guides.blood",
-    "guides.py",
     "test_guides.py",
     "test_memory.py",
-    "host.py",
-    "isolated_build.py",
     "main.blood",
     "navigation.blood",
     "package.blood",
-    "parcel.py",
     "project_bundle.py",
     "board_fixture.py",
     "test_schema.py",
     "library.blood",
-    "library.py",
-    "library_export.py",
-    "library_git.py",
     "test_library_git.py",
     "test_library.py",
     "web/library.css",
@@ -53,7 +44,6 @@ BASE_FILES = [
     "web/library.js",
     "LIBRARY.md",
     "test_learning.py",
-    "related.py",
     "test_reviews.py",
     "test_retrieval.py",
     "test_project_bundle.py",
@@ -86,10 +76,9 @@ VIEWER_FILES = [
     "web/source.html",
     "web/source.js",
 ]
-ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
+ASK_FILES = ["investigation.blood", "test_ask.py"]
 PROVIDER_FILES = [
     "LICENSE",
-    "clients.py",
     "native/bridge/catalog.blood",
     "native/bridge/main.blood",
     "native/bridge/package.blood",
@@ -123,7 +112,6 @@ PROVIDER_FILES = [
     "test_http.py",
     "test_sessions.py",
     "test_providers.py",
-    "web/providers.js",
 ]
 NATIVE_FILES = [
     "native/runner/build.blood",
@@ -150,7 +138,6 @@ NATIVE_FILES = [
     "native/web/routes.blood",
     "native/web/requests.blood",
     "native/web/reply.blood",
-    "web_server.py",
     "test_web_server.py",
     "native/package.blood",
     "native/worker/main.blood",
@@ -161,7 +148,6 @@ NATIVE_FILES = [
     "native/worker/suggestion.blood",
     "test_completion.py",
     "native/worker/grants.blood",
-    "worker_pipe.py",
     "test_worker_pipe.py",
     "native/worker/package.blood",
     "native/worker/recovery.blood",
@@ -203,13 +189,100 @@ NATIVE_FILES = [
     "peek/board.blood",
     "peek/detail.blood",
 ]
-FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_FILES)
+APPLICATION_FILES = [
+    "browser/board/context.blood",
+    "browser/board/delivery.blood",
+    "browser/board/detail.blood",
+    "browser/board/dialog.blood",
+    "browser/board/events.blood",
+    "browser/board/learning.blood",
+    "browser/board/model.blood",
+    "browser/board/plan.blood",
+    "browser/board/review.blood",
+    "browser/board/view.blood",
+    "browser/browser.js",
+    "browser/build.sh",
+    "browser/library/editor.blood",
+    "browser/library/render.blood",
+    "browser/library/view.blood",
+    "browser/package.blood",
+    "browser/page.blood",
+    "browser/peek/peek.blood",
+    "browser/providers.blood",
+    "browser/source/ask.blood",
+    "browser/source/render.blood",
+    "browser/source/view.blood",
+    "native/bridge/cli.blood",
+    "native/host/assets.blood",
+    "native/host/background.blood",
+    "native/host/board.blood",
+    "native/host/build.sh",
+    "native/host/channel.blood",
+    "native/host/dispatch.blood",
+    "native/host/git.blood",
+    "native/host/json.blood",
+    "native/host/library.blood",
+    "native/host/main.blood",
+    "native/host/mutations.blood",
+    "native/host/package.blood",
+    "native/host/project.blood",
+    "native/host/providers.blood",
+    "native/host/registry.blood",
+    "native/host/runs.blood",
+    "native/host/source.blood",
+    "native/host/terminal.blood",
+    "native/release.sh",
+    "native/skills/build.sh",
+    "native/skills/catalog.blood",
+    "native/skills/checkout.blood",
+    "native/skills/edit.blood",
+    "native/skills/folding.blood",
+    "native/skills/main.blood",
+    "native/skills/matching.blood",
+    "native/skills/package.blood",
+    "native/skills/search.blood",
+    "native/verify/build.sh",
+    "native/verify/checks.blood",
+    "native/verify/main.blood",
+    "native/verify/manifest.blood",
+    "native/verify/package.blood",
+    "native/verify/plan.blood",
+    "native/verify/process.blood",
+    "test_native_channel.py",
+    "test_native_host.py",
+    "test_native_runs.py",
+    "test_native_skills.py",
+    "test_native_verify.py",
+]
+FILES = sorted(
+    BASE_FILES
+    + VIEWER_FILES
+    + ASK_FILES
+    + PROVIDER_FILES
+    + NATIVE_FILES
+    + APPLICATION_FILES
+)
 
 
 # Curated paths through the code, checked against the selected commit during export.
 # Retired files can appear in previous snapshots only.
 PREVIOUS_FILES = [
     *FILES,
+    "adapters.py",
+    "clients.py",
+    "git_project.py",
+    "guides.py",
+    "host.py",
+    "isolated_build.py",
+    "library.py",
+    "library_export.py",
+    "library_git.py",
+    "parcel.py",
+    "related.py",
+    "source_ask.py",
+    "web/providers.js",
+    "web_server.py",
+    "worker_pipe.py",
     "codex_rpc.py",
     "provider_http.py",
     "native/codex/catalog.blood",
@@ -236,8 +309,8 @@ ROUTES = {
         ),
         (
             "Dispatch",
-            "host.py",
-            "threading.Thread(target=work",
+            "native/host/runs.blood",
+            "if !Dispatch.enqueue(",
             "The host commits the start event before launching the worker. Its event number identifies this run.",
         ),
         (
@@ -254,8 +327,8 @@ ROUTES = {
         ),
         (
             "Model",
-            "adapters.py",
-            "def completion(",
+            "native/host/runs.blood",
+            "fn turn(",
             "Relay sends the request to the selected provider only. Unconfigured connections simulate a reply.",
         ),
         (
@@ -494,8 +567,8 @@ ROUTES = {
         ),
         (
             "Stop",
-            "host.py",
-            "def check_before_turn(",
+            "native/host/runs.blood",
+            "fn changed(",
             "A stopped or replaced worker cannot release the task prompt after the thread opens.",
         ),
         (
@@ -508,9 +581,9 @@ ROUTES = {
     "Board request": [
         (
             "Listen",
-            "web_server.py",
-            'listener.bind(("127.0.0.1", port))',
-            "The host shares a single loopback socket with four Blood workers.",
+            "native/host/main.blood",
+            "let listener = std.sys.Net.listen(",
+            "The host shares a single loopback socket across four HTTP threads.",
         ),
         (
             "Validate",
@@ -538,9 +611,9 @@ ROUTES = {
         ),
         (
             "Filter tasks",
-            "web/app.js",
-            "function boardView(",
-            "Match your search in the browser. Only the match flag and project and stage details go to the module.",
+            "browser/board/view.blood",
+            "fn board_view(",
+            "Match your search in the browser. The board projection groups the matching tasks by stage.",
         ),
         (
             "Group rows",
@@ -680,12 +753,12 @@ ROUTES = {
             "Checks",
             "peek/detail.blood",
             "fn review_projection(",
-            "Count fixed tests and jump to the first changed example without sending sample values to WebAssembly.",
+            "Count fixed tests and jump to the first changed example in the local review panel.",
         ),
         (
             "Live updates",
-            "web/app.js",
-            "function retainHistory(",
+            "browser/board/model.blood",
+            "fn retain_history(",
             "Keep earlier events in view when the latest page overlaps the loaded history.",
         ),
     ],
@@ -728,8 +801,8 @@ ROUTES = {
         ),
         (
             "Device approval",
-            "host.py",
-            "def matrix_request(",
+            "native/host/background.blood",
+            "fn matrix(",
             "After you approve a device change, wake the sender and retry pending tickets. Completed deliveries stay closed.",
         ),
     ],
@@ -744,16 +817,18 @@ def anchor(text, snippet, location="walkthrough"):
 
 
 def extract(repo, revision, paths):
-    rows = _review(
-        repo,
+    rows = request(
         "extract",
         {"revision": revision, "files": paths, "references": [], "limit": LIMIT},
+        repo,
     )["files"]
     return {
         "name": "Relay",
         "revision": revision,
         "files": [{"path": name, "text": text} for name, text in rows.items()],
-        "history": recent_commits(repo, revision, paths),
+        "history": request(
+            "history", {"tip": revision, "paths": paths, "selection": ""}, repo
+        )["history"],
     }
 
 

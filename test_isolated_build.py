@@ -9,10 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import git_project
-import host
-import isolated_build as build
 import test_runner as probe_runner
+from testsupport import git_project, host
+from testsupport import isolated_build as build
 
 
 def inspect_namespace(cmd):

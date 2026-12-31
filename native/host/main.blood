@@ -1,0 +1,161 @@
+namespace web
+
+// Apply the same private default in standalone and systemd launches before
+// opening state or starting threads. Existing directories are left alone.
+priv extern service Permissions {
+    fn umask(mask: u32) -> u32 = "umask";
+}
+
+struct Settings {
+    recovery: str = ""
+    root: str
+    state: str
+    db: str
+    vars: std.Map<str,str>
+    source: std.json.Value = .Null
+    bundles: std.json.Value = .Null
+    registry: std.json.Value = .Null
+    manifest: std.json.Value = .Null
+}
+
+fn setting(c: Settings, key: str) -> str {
+    c.vars.get(key) ?? ""
+}
+
+fn settings(root: str) -> Settings needs { std.sys.Env } {
+    let vars = std.Map.new<str,str>()
+    for key in ["PATH","CREDENTIALS_DIRECTORY","RELAY_PROJECTS_DIR","RELAY_BUILD_TOOLS","RELAY_LIBRARY",
+        "RELAY_LIBRARY_SOCKET","RELAY_MATRIX_SOCKET","RELAY_MEMORY_PROJECTS","RELAY_MEMORY_URL","RELAY_EMBED_URL",
+        "RELAY_STRATA","RELAY_STRATA_URL","RELAY_SUBQ_URL","RELAY_CODEX_SOCKET"] {
+        if std.sys.Env.var(key) is .Some(value) { vars.insert(key.clone(),value) }
+    }
+    let state = std.sys.Env.var("STATE_DIRECTORY") ?? ""
+    if state.is_empty() { state = "$root/.state" }
+    Settings { root: root.clone(), state: state.clone(), db: "$state/relay.sqlite3", vars }
+}
+
+fn state_path(mut c: Settings) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(c.state) catch { _ => fail unavailable() }
+    // Git helpers require absolute paths. Keep the configured systemd path
+    // intact when it already names the private state directory.
+    if !c.state.starts_with("/") {
+        let absolute = std.sys.Fs.resolve(c.state) catch { _ => fail unavailable() }
+        c.state = absolute.clone()
+        c.db = "$absolute/relay.sqlite3"
+    }
+}
+
+struct Problem { message: str, status: u16 = 409 }
+
+fn invalid(message: str) -> Problem { Problem { message: message.clone() } }
+fn unavailable() -> Problem { Problem { message: "Operation unavailable. Refresh to check.", status: 503 } }
+
+fn handle_call(c: Settings, call: Call, req: http.Request) -> http.Response
+    needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    if call.op == "web" || call.op == "library" || call.op == "source" || call.op == "peek" {
+        return static_response(c,call,req)?
+    }
+    if call.op == "patch" { return download(c,call)? }
+    let body = endpoint(c,call)?
+    protect(http.Response.text(200,body),"application/json",false,false)
+}
+
+layer AppBackend(move config: Settings): Backend needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    fn handle(call: Call, req: http.Request) -> http.Response {
+        handle_call(config,call,req) catch {
+            Problem { message, status } => {
+                let raw = "{\"error\":${std.json.encode(message)}}"
+                return protect(http.Response.text(status,raw),"application/json",false,false)
+            }
+        }
+    }
+}
+
+struct Slot { config: Settings, fd: i32, port: u16, index: u64, queue: std.sync.Shared<std.sync.Mutex<Pending>> }
+
+fn listen_slot(move slot: Slot) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let Slot { config, fd, port, index, queue } = move slot
+    defer queue.release_mutex()
+    if index >= 8 { provide { Dispatcher(queue) } { return background(config,index == 9) } }
+    if index >= 4 { provide { Dispatcher(queue) } { return jobs(config) } }
+    provide { Dispatcher(queue), AppBackend(move config), Board("127.0.0.1:$port") } {
+        let router = http.compile_app() catch { _ => return 1 }
+        let http_config = http.Config {
+            max_body: EDIT_LIMIT, max_requests: 1, idle_ms: 10000, linger_ms: 100, queue_at_cap: true
+        }
+        let sockets = http.SocketTransport { listener: fd }
+        let server = http.Reactor.open(http_config,fd,1) catch { _ => return 1 }
+        defer server.close_sockets(sockets)
+        let date = http.DateCache.new()
+        loop {
+            server.wait_capped(std.sys.Clock.now() / 1000000,1000) catch { _ => return 1 }
+            server.dispatch_service_sockets(sockets,router,date.now()) catch { _ => return 1 }
+        }
+    }
+}
+
+fn reap(move threads: Vec<std.sys.Thread<u8>>) {
+    for worker in move threads {
+        let _ = std.sys.Thread.join(move worker)
+    }
+}
+
+fn serve(move c: Settings, port: u16) -> u8 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.os.Libc,
+    std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port),std.sys.ListenOptions { backlog: 32 }) catch { _ => return 1 }
+    let fd = std.os.into_raw(move listener)
+    let socket = std.os.from_raw(fd)
+    defer std.sys.Net.close(move socket) catch { _ => () }
+    let bound = std.sys.Net.local_port(socket) ?? 0u16
+    if bound == 0 { return 1 }
+    std.sys.Net.set_nonblocking(socket,true) catch { _ => return 1 }
+    // Retain the worker selected at startup exclusively for interruption
+    // settlement if an in-place build removes the executable during a run.
+    let recovery = std.sys.Fs.open("${c.root}/relay-worker",.Read) catch { _ => return 1 }
+    let descriptor = std.os.into_raw(move recovery)
+    defer std.sys.Fs.close(std.os.from_raw(descriptor)) catch { _ => () }
+    c.recovery = "/proc/${std.os.current_pid()}/fd/$descriptor"
+    initialize(mut c) catch { _ => return 1 }
+    let q = std.sync.Shared.new_mutex(Pending { jobs: Vec.new<Job>() })
+    defer q.release_mutex()
+    let threads = Vec.new<std.sys.Thread<u8>>()
+    defer reap(move threads)
+    for index in 0..10 {
+        if index == 8 && setting(c,"RELAY_MATRIX_SOCKET").is_empty() { continue }
+        if index == 9 && !comparing(c) { continue }
+        let slot = Slot { config: c.clone(), fd, port: bound, index, queue: q.share() }
+        match std.sys.Thread.spawn(move slot,listen_slot) {
+            .Ok(handle) => threads.push(move handle),
+            .Err(e) => { let Slot { queue, .. } = move e.arg; queue.release_mutex(); std.os.exit(1) }
+        }
+    }
+    std.sys.Stdio.write_out("ready $bound\n") catch { _ => std.os.exit(1) }
+    loop {
+        for t in threads { if std.sys.Thread.is_finished(t) { std.os.exit(1); return 1 } }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Random.Live } {
+        provide { Permissions } { let _ = Permissions.umask(0o077u32) }
+        let args = std.os.args()
+        if args.len() == 4 && args[0].starts_with("/") && args[1] == "import" {
+            let id = import_archive(settings(args[0]),args[2],args[3]) catch {
+                Problem { message, .. } => {
+                    std.sys.Stdio.write_err_bytes("$message\n") catch { _ => () }
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("Ready task #$id\n") catch { _ => return 1 }
+            return 0
+        }
+        if args.len() != 2 || !args[0].starts_with("/") { return 2 }
+        let port = std.num.parse_u16(args[1]) catch { _ => return 2 }
+        serve(settings(args[0]),port)
+    }
+}

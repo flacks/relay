@@ -1,0 +1,222 @@
+namespace relay
+
+@derive(std.Json)
+priv struct MatchTask { id: u64, rev: u64, title: str, project: str, brief: str, stage: str }
+@derive(std.Json)
+priv struct MatchRating { skill: str, passage: str, helpful: u64, missed: u64 }
+@derive(std.Json)
+priv struct MatchRequest {
+    task: MatchTask
+    paths: Vec<str> = []
+    milestone: str = ""
+    selected: Vec<str> = []
+    query: str = ""
+    ratings: Vec<MatchRating> = []
+}
+@derive(std.Json)
+priv struct MatchUsage { skill: str, tasks: u64, corrected: u64 }
+@derive(std.Json)
+priv struct MatchReview { title: str, milestone: str }
+@derive(std.Json)
+priv struct MatchLesson { text: str, project: str, evidence: Vec<MatchReview>, usage: Vec<MatchUsage> = [] }
+@derive(std.Json)
+priv struct DestinationRequest { lesson: MatchLesson, query: str = "" }
+@derive(std.Json)
+priv struct MatchedExcerpt {
+    revision: str
+    path: str = "SKILL.md"
+    id: str
+    line: u64
+    end: u64
+    text: str
+    version: str
+    reasons: Vec<str>
+}
+@derive(std.Json)
+priv struct MatchedDestination { id: str, reasons: Vec<str>, included: bool }
+
+priv struct MatchCriteria {
+    signals: Vec<Signal> = []
+    selected: Vec<str> = []
+    ratings: Vec<MatchRating> = []
+    usage: Vec<MatchUsage> = []
+    query: str
+    rule: Option<str> = .None
+    id: u64 = 0
+    rev: u64 = 0
+}
+
+priv fn skill_alias(word: str) -> str {
+    match word {
+        "gtk4"=>"gtk", "porting"=>"port", "flakes"=>"flake", "modules"=>"module",
+        "worktrees"=>"worktree", "tests"=>"test", "services"=>"service", "inputs"=>"input",
+        "packages" | "packaging" | "packaged"=>"package",
+        "gestures"=>"gesture", "streams"=>"stream", "reviews"=>"review",
+        _=>word.clone()
+    }
+}
+
+priv fn skill_words(text: str) -> Vec<str> {
+    let lower=skill_fold(text)
+    let words=Vec.new<str>()
+    let seen=std.Set.new<str>()
+    let at:u64=0
+    let start:u64=0
+    let count:u64=0
+    while at<=lower.len() {
+        if at<lower.len() {
+            let ch=std.text.decode_char(lower,at)
+            if std.text.is_alphanumeric(ch.c) {
+                at+=ch.len
+                count+=1
+                continue
+            }
+        }
+        if count>=2 && count<=48 {
+            let word=skill_alias(lower[start..at].clone())
+            if seen.insert(word.clone()) {words.push(word)}
+        }
+        if at==lower.len() {break}
+        at+=std.text.decode_char(lower,at).len
+        start=at
+        count=0
+    }
+    words
+}
+
+priv fn skill_signal(mut signals: Vec<Signal>, label: str, text: str) {
+    if text.is_empty() {return}
+    let words=skill_words(text)
+    if words.len()>48 {words=words.slice(0,48)}
+    let supporting=label=="Rule" || label=="Checkpoint" || label=="Milestone"
+    signals.push(Signal{label:label.clone(),words,supporting})
+}
+
+priv fn skill_ranking(catalog: SkillCatalog, criteria: MatchCriteria, query: str) -> Vec<GuideCandidate> {
+    let manual=!query.is_empty()
+    let signals=criteria.signals.clone()
+    let exact=""
+    if manual {
+        let term=query.clone()
+        let folded=skill_fold(query)
+        for row in catalog.skills {
+            if std.text.ascii_lower_str(row.id)==folded {
+                exact=row.id.clone()
+                term=row.name.clone()
+                break
+            }
+        }
+        signals.clear()
+        skill_signal(mut signals,"Search",term)
+    }
+    // Uniqueness includes guides that are already attached.
+    let counts=std.Map.new<str,u64>()
+    let headings=Vec.new<GuideHeading>()
+    for row in catalog.skills {
+        if !exact.is_empty() && row.id!=exact {continue}
+        let name=skill_words(row.name)
+        for word in name {
+            let n=counts.get(word) ?? 0
+            counts.insert(word.clone(),n+1)
+        }
+        if criteria.selected.contains(row.id) {continue}
+        let meta=GuideMeta{name,description:skill_words(row.description),distinct:[]}
+        let heading=GuideHeading{id:row.id.clone(),category:skill_words(row.category),meta}
+        if !manual {
+            for use in criteria.usage {
+                if use.skill==row.id {heading.tasks=use.tasks;heading.corrected=use.corrected}
+            }
+        }
+        headings.push(heading)
+    }
+    for i in 0..headings.len() {
+        let distinct=Vec.new<str>()
+        for word in headings[i].meta.name {
+            if (counts.get(word) ?? 0)==1 {distinct.push(word.clone())}
+        }
+        headings[i].meta.distinct=distinct
+    }
+    let ranked=guide_rank(GuideCatalog{signals,rows:headings,manual})
+    ranked.sort_by {a,b=>
+        if a.tasks!=b.tasks {b.tasks.cmp(a.tasks)}
+        else if a.tier!=b.tier {b.tier.cmp(a.tier)}
+        else if a.hits!=b.hits {b.hits.cmp(a.hits)}
+        else {a.id.cmp(b.id)}
+    }
+    ranked
+}
+
+priv fn skill_matches(packet: SkillSnapshot, catalog: SkillCatalog, criteria: MatchCriteria) -> Vec<GuideChoice> fails {LibraryError} {
+    if criteria.query.char_count()>120 || skill_controls(criteria.query) {
+        fail LibraryError{message:"Search with up to 120 characters."}
+    }
+    let query=guide_trim(criteria.query)
+    let ranked=skill_ranking(catalog,criteria,query)
+    let winners=Vec.new<GuideChoice>()
+    // No IPC batching is needed. Carry just the leaders into each next
+    // comparison, and index only the bodies the ranker actually needs.
+    for rank in ranked {
+        let .Some(index)=skill_index(packet,rank.id,"SKILL.md") else {fail LibraryError{message:"Invalid Markdown entry."}}
+        let body=packet.files[index].text
+        let terms=""
+        if criteria.rule.is_none() || !rank.required.is_empty() {
+            let lines=body.split("\n")
+            for i in 0..lines.len() {
+                if i>0 {terms.push("\n")}
+                terms.push(std.text.join(skill_words(lines[i])," "))
+            }
+        }
+        let votes=std.Map.new<str,GuideRatings>()
+        for r in criteria.ratings {
+            if r.skill==rank.id && body.contains(r.passage) {
+                votes.insert(r.passage.clone(),GuideRatings{helpful:r.helpful,missed:r.missed})
+            }
+        }
+        let doc=GuideDocument{rank:rank.clone(),body:body.clone(),terms,votes}
+        let page=guide_select(GuideBatch{bodies:[doc],rows:winners,manual:!query.is_empty(),
+            rated:!criteria.ratings.is_empty(),rule:criteria.rule.clone(),taskId:criteria.id,
+            taskRev:criteria.rev,revision:packet.revision.clone()})
+        if !page.error.is_empty() {fail LibraryError{message:page.error}}
+        winners=page.rows
+        if page.done {break}
+    }
+    winners
+}
+
+fn skill_find(packet: SkillSnapshot, catalog: SkillCatalog, raw: str) -> str fails {LibraryError} {
+    let req=std.json.decode<MatchRequest>(raw) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+    if req.task.stage!="Ready" {fail LibraryError{message:"Choose a Ready task with a skill library."}}
+    let signals=Vec.new<Signal>()
+    skill_signal(mut signals,"Task",req.task.title)
+    skill_signal(mut signals,"Project",req.task.project)
+    skill_signal(mut signals,"Checkpoint",req.task.brief)
+    skill_signal(mut signals,"Milestone",req.milestone)
+    for path in req.paths {skill_signal(mut signals,"File $path",path)}
+    let rows=skill_matches(packet,catalog,MatchCriteria{signals,query:req.query,ratings:req.ratings,
+        selected:req.selected,id:req.task.id,rev:req.task.rev})?
+    let excerpts=Vec.new<MatchedExcerpt>()
+    for row in rows {
+        excerpts.push(MatchedExcerpt{revision:packet.revision.clone(),id:row.id.clone(),line:row.line,end:row.end,
+            text:row.text.clone(),version:row.version.clone(),reasons:row.reasons.clone()})
+    }
+    std.json.encode(excerpts)
+}
+
+fn skill_destinations(packet: SkillSnapshot, catalog: SkillCatalog, raw: str) -> str fails {LibraryError} {
+    let req=std.json.decode<DestinationRequest>(raw) catch {_=>fail LibraryError{message:BAD_SKILL_REQUEST}}
+    let signals=Vec.new<Signal>()
+    skill_signal(mut signals,"Rule",req.lesson.text)
+    skill_signal(mut signals,"Project",req.lesson.project)
+    for review in req.lesson.evidence {
+        skill_signal(mut signals,"Review",review.title)
+        skill_signal(mut signals,"Milestone",review.milestone)
+    }
+    let rows=skill_matches(packet,catalog,MatchCriteria{signals,query:req.query,usage:req.lesson.usage,rule:.Some(req.lesson.text)})?
+    let result=Vec.new<MatchedDestination>()
+    for row in rows {result.push(MatchedDestination{id:row.id.clone(),reasons:row.reasons.clone(),included:row.included})}
+    "{\"revision\":\"${packet.revision}\",\"rows\":${std.json.encode(result)}}"
+}
+
+test "Matching keeps word order, resolves aliases and removes duplicates" {
+    assert skill_words("WORKTREES GTK4 flake flakes packaging tests test") == ["worktree","gtk","flake","package","test"]
+}

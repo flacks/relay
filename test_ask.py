@@ -8,8 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import host
-import source_ask
+from testsupport import host, source_ask
 
 SOURCE = {
     "revision": "a" * 40,

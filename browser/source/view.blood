@@ -1,0 +1,311 @@
+namespace page
+
+@derive(std.Json)
+struct SourceFile { path: str, text: str }
+@derive(std.Json)
+struct Step { name: str, path: str, line: u64, note: str }
+@derive(std.Json)
+struct Route { name: str, steps: Vec<Step> }
+@derive(std.Json)
+struct Commit { oid: str, title: str, paths: Vec<str> }
+@derive(std.Json)
+struct Snapshot {
+    revision: str = ""
+    files: Vec<SourceFile> = []
+    routes: Vec<Route> = []
+    history: Vec<Commit> = []
+}
+
+struct Model {
+    snap: Snapshot = Snapshot {}
+    path: str = ""
+    line: u64 = 0
+    route: u64 = 0
+    step: u64 = 0
+    tab: str = "files"
+    query: str = ""
+    drawer: bool = false
+    ask: Inquiry = Inquiry {}
+}
+
+
+fn short_id(value: str) -> str { shorten(value) }
+
+fn file_index(snap: Snapshot, path: str) -> Option<u64> {
+    for i in 0..snap.files.len() {
+        if snap.files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn history_list(snap: Snapshot) -> str {
+    let html = "<p class=\"hint\">Paths open the pinned revision.</p>"
+    for item in snap.history {
+        html.push("<details><summary><code>${esc(short_id(item.oid))}</code><span>${esc(item.title)}</span></summary>")
+        for path in item.paths {
+            if file_index(snap,path).is_some() {
+                html.push("<a href=\"${file_link(snap.revision,path)}\" class=\"filelink\">${esc(path)}</a>")
+            }
+        }
+        html.push("</details>")
+    }
+    html
+}
+
+// Search only the pinned download. Stop scanning file bodies after the
+// overflow marker, still listing later matching filenames.
+priv fn file_list(snap: Snapshot, q: str) -> str {
+    let html = ""
+    let prior = ""
+    let hits = 0u64
+    for f in snap.files {
+        let matches = ""
+        let label = ""
+        if q.is_empty() {
+            let offset = 0u64
+            for i in 0..f.path.len() { if f.path.byte(i) == 47 { offset = i+1 } }
+            let dir = f.path[0..offset].clone()
+            if prior != dir || html.is_empty() {
+                let heading = if dir.is_empty() { "Root" } else { esc(dir) }
+                html.push("<h3>$heading</h3>")
+                prior = dir.clone()
+            }
+            label = esc(f.path[offset..f.path.len()].clone())
+        } else {
+            if hits <= 80 {
+                let lines = f.text.split("\n")
+                for i in 0..lines.len() {
+                    let excerpt = ""
+                    if !highlight(mut excerpt,lines[i],q,true) { continue }
+                    hits += 1
+                    if hits > 80 { break }
+                    let n = i+1
+                    let href = file_link(snap.revision,f.path,n)
+                    matches.push("<a class=\"result\" href=\"$href\"><small>$n</small><span>$excerpt</span></a>")
+                }
+            }
+            if !highlight(mut label,f.path,q) {
+                if matches.is_empty() { continue }
+                label = esc(f.path)
+            }
+        }
+        let link = file_link(snap.revision,f.path)
+        html.push("<a class=\"filelink\" href=\"$link\"><span>$label</span></a>")
+        html.push(matches)
+    }
+    if html.is_empty() { return "<p class=\"hint\">No matching files or lines.</p>" }
+    if hits > 80 { return "<p class=\"hint\">Showing 80 lines. Refine your search for more.</p>$html" }
+    html
+}
+
+priv fn mark_current(s: Model, mut out: Vec<Command>) {
+    emit(mut out,"current","#items .filelink",file_link(s.snap.revision,s.path),"location")
+    emit(mut out,"current","#items .result",file_link(s.snap.revision,s.path,s.line),"location")
+}
+
+priv fn browse(s: Model, mut out: Vec<Command>) {
+    let html = if s.tab == "log" { history_list(s.snap) } else { file_list(s.snap,s.query) }
+    markup(mut out,"#items",move html)
+    mark_current(s,mut out)
+    emit(mut out,"scroll","#items","0")
+}
+
+priv fn tab(mut s: Model, name: str, mut out: Vec<Command>) {
+    s.tab = name.clone()
+    for key in ["files","log","ask-tab"] {
+        attr(mut out,"#$key","aria-pressed",if key == name { "true" } else { "false" })
+    }
+    flag(mut out,"#inquiry","hidden",name != "ask-tab")
+    flag(mut out,"#query","hidden",name != "files")
+    flag(mut out,"#items","hidden",name == "ask-tab")
+    if name == "ask-tab" { begin_ask(mut s.ask,mut out) } else { browse(s,mut out) }
+}
+
+priv fn drawer(mut s: Model, open: bool, mut out: Vec<Command>) {
+    s.drawer = open
+    let value = if open { "true" } else { "false" }
+    emit(mut out,"class","body",value,"browsing")
+    attr(mut out,"#toggle","aria-expanded",value)
+    text(mut out,"#toggle",if open { "Close" } else { "Browse" })
+}
+
+priv fn guide(rev: str, r: u64, i: u64) -> str { "#$rev/guide/$r/$i" }
+
+priv fn walkthrough(s: Model, mut out: Vec<Command>) {
+    let links = ""
+    let rev = s.snap.revision
+    for i in 0..s.snap.routes.len() {
+        let route = s.snap.routes[i]
+        let current = if s.route == i+1 { " aria-current=\"true\"" } else { "" }
+        links.push("<a class=\"route\" href=\"${guide(rev,i+1,1)}\"$current>${esc(route.name)}</a>")
+    }
+    markup(mut out,"#guides",move links)
+    flag(mut out,"#map","hidden",s.route == 0)
+    if s.route == 0 { return }
+    let steps = s.snap.routes[s.route-1].steps
+    let stops = ""
+    for j in 0..steps.len() {
+        let n = j+1
+        let active = if s.step == n { " aria-current=\"step\"" } else { "" }
+        let name = esc(steps[j].name)
+        let path = esc(steps[j].path)
+        let num = if n < 10 { "0$n" } else { "$n" }
+        stops.push("<a class=\"stop\" href=\"${guide(rev,s.route,n)}\" title=\"$name · $path\"$active>")
+        stops.push("<b>$num</b><strong>$name</strong><small>$path</small></a>")
+    }
+    emit(mut out,"class","#stops",if steps.len() > 7 { "true" } else { "false" },"compact")
+    markup(mut out,"#stops",move stops)
+    text(mut out,"#which",steps[s.step-1].name)
+    text(mut out,"#why",steps[s.step-1].note)
+    flag(mut out,"#prev","disabled",s.step == 1)
+    flag(mut out,"#next","disabled",s.step == steps.len())
+}
+
+priv fn number(raw: str) -> u64 {
+    let n = std.num.parse_u64(raw) ?? 0u64
+    if "$n" != raw { return 0 }
+    n
+}
+
+priv fn locate(mut s: Model, hash: str) -> u64 {
+    s.route = 0
+    s.step = 0
+    s.path = ""
+    s.line = 0
+    let rev = s.snap.revision
+    let parts = if hash.is_empty() { guide(rev,1,1).split("/") } else { hash.split("/") }
+    if parts.len() != 4 || parts[0] != "#$rev" { return 0 }
+    if parts[1] == "guide" {
+        let r = number(parts[2])
+        let i = number(parts[3])
+        if r == 0 || r > s.snap.routes.len() || i == 0 || i > s.snap.routes[r-1].steps.len() { return 0 }
+        s.route = r
+        s.step = i
+        let here = s.snap.routes[r-1].steps[i-1]
+        s.path = here.path.clone()
+        s.line = here.line
+        return s.line
+    }
+    if parts[1] == "file" {
+        let lines = parts[3].split("-")
+        if lines.is_empty() || lines.len() > 2 { return 0 }
+        let first = number(lines[0])
+        let end = number(lines[lines.len()-1])
+        if first == 0 || end < first || end-first >= 20 { return 0 }
+        for file in s.snap.files {
+            if component(file.path) == parts[2] {
+                s.path = file.path.clone()
+                s.line = first
+                return end
+            }
+        }
+    }
+    0
+}
+
+priv fn visit(mut s: Model, hash: str, mut out: Vec<Command>) {
+    drawer(mut s,false,mut out)
+    let end = locate(mut s,hash)
+    walkthrough(s,mut out)
+    let lines = Vec.new<str>()
+    if file_index(s.snap,s.path) is .Some(i) {
+        lines = s.snap.files[i].text.split("\n")
+        if !lines.is_empty() && lines[lines.len()-1].is_empty() {
+            let _ = lines.pop() catch { _ => "" }
+        }
+    }
+    let valid = s.line != 0 && end <= lines.len()
+    s.ask.focus = false
+    emit(mut out,"checked","#focus-line","false")
+    flag(mut out,"#focus-option","hidden",!valid)
+    flag(mut out,"#notice","hidden",valid)
+    mark_current(s,mut out)
+    emit(mut out,"current","#ask-result a",hash,"location")
+    if !valid {
+        s.line = 0
+        text(mut out,"#notice","This link does not match the loaded snapshot. Choose a walkthrough or open a file.")
+        text(mut out,"#path","Source unavailable")
+        emit(mut out,"remove","#line","","href")
+        text(mut out,"#line, #size, #source","")
+        return
+    }
+    text(mut out,"#focus-label","Include ${s.path}:${s.line}")
+    text(mut out,"#path",s.path)
+    let suffix = if end > s.line { "-$end" } else { "" }
+    attr(mut out,"#line","href","${file_link(s.snap.revision,s.path,s.line)}$suffix")
+    text(mut out,"#line",if end > s.line { "L${s.line}–$end" } else { "L${s.line}" })
+    attr(mut out,"#line","title","Direct link to this line")
+    text(mut out,"#size","${lines.len()} lines")
+    let q = if s.tab == "files" && s.route == 0 { s.query.clone() } else { "" }
+    markup(mut out,"#source",source_rows(lines,s.snap.revision,s.path,s.line,end,q))
+    emit(mut out,"align","#source",".target")
+}
+
+priv fn valid_revision(rev: str) -> bool {
+    if rev.len() != 40 { return false }
+    for i in 0..rev.len() {
+        let c = rev.byte(i)
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+fn update(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
+    if e.op == "init" { emit(mut out,"fetch","/api/source","","source"); return }
+    if e.op == "response" && e.id == "source" {
+        if e.status == 200 {
+            let snap = std.json.decode_bytes<Snapshot>(data) catch { _ => Snapshot {} }
+            if valid_revision(snap.revision) && !snap.files.is_empty() {
+                s.snap = snap
+                text(mut out,"#revision",short_id(s.snap.revision))
+                attr(mut out,"#revision","title",s.snap.revision)
+                browse(s,mut out)
+                visit(mut s,e.hash,mut out)
+                return
+            }
+        }
+        text(mut out,"#path","Snapshot unavailable. Reopen the board to retry.")
+        return
+    }
+    if s.snap.revision.is_empty() { return }
+    if e.op == "hashchange" { visit(mut s,e.hash,mut out); return }
+    if e.op == "resize" { emit(mut out,"align","#source",".target"); return }
+    if e.op == "keydown" && !e.modal {
+        if e.key == "Escape" { drawer(mut s,false,mut out) }
+        if e.key == "/" && e.id != "query" && e.id != "question" {
+            emit(mut out,"prevent")
+            if e.width <= 875 { drawer(mut s,true,mut out) }
+            tab(mut s,"files",mut out)
+            emit(mut out,"focus","#query")
+        }
+        return
+    }
+    if e.op == "input" && e.id == "query" {
+        s.query = std.text.lower(e.value.trim())
+        browse(s,mut out)
+        return
+    }
+    if e.op == "click" {
+        if !e.link.is_empty() {
+            if e.hash == e.link { visit(mut s,e.hash,mut out) }
+            else { drawer(mut s,false,mut out) }
+            return
+        }
+        if e.id == "toggle" {
+            let open = !s.drawer
+            if open && s.tab == "ask-tab" { tab(mut s,"files",mut out) }
+            drawer(mut s,open,mut out)
+            return
+        }
+        if e.id == "ask-mobile" { drawer(mut s,true,mut out); tab(mut s,"ask-tab",mut out); return }
+        if e.id == "log" || e.id == "files" || e.id == "ask-tab" { tab(mut s,e.id,mut out); return }
+        if s.route > 0 && (e.id == "prev" || e.id == "next") {
+            let n = if e.id == "prev" { s.step-1 } else { s.step+1 }
+            if n > 0 && n <= s.snap.routes[s.route-1].steps.len() {
+                emit(mut out,"navigate","",guide(s.snap.revision,s.route,n))
+            }
+            return
+        }
+    }
+    ask_event(mut s.ask,s.snap.revision,s.path,s.line,e,data,mut out)
+}

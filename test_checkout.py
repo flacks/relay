@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import git_project as project
-import host
+from testsupport import git_project as project
+from testsupport import host
 
 
 class Checkout(unittest.TestCase):

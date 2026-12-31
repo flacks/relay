@@ -1,0 +1,175 @@
+namespace web
+
+fn launch(program: str, args: Vec<str>, env: Vec<str>, seconds: u64) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    std.sys.spawn_io(cmd,pipes) catch { _ => fail unavailable() }
+}
+
+// One-shot tools are limited by their command lifetime and may return
+// a full source export. They do not use the worker callback framing.
+priv fn response(mut child: std.sys.IoChild) -> str
+    needs { std.sys.Process } fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_some(mut out) catch { _ => fail unavailable() }
+        if out.len() > 16_777_216 { fail unavailable() }
+        if n == 0 { break }
+    }
+    out.to_str() catch { _ => fail unavailable() }
+}
+
+fn once(program: str, args: Vec<str>, env: Vec<str>, seconds: u64, request: [u8]) -> str
+    needs { std.sys.Process } fails { Problem } {
+    let child = launch(program,args,env,seconds)?
+    child.write_all(request) catch { _ => {
+        child.abort()
+        fail unavailable()
+    } }
+    child.close_stdin()
+    let raw = response(mut child) catch { e => {
+        child.abort()
+        fail e
+    } }
+    let status = child.close_exit() catch { _ => fail unavailable() }
+    if status != (.Code { code: 0 }) { fail unavailable() }
+    raw
+}
+
+
+// Single-reply commands complete only after clean exit. A timed out
+// write may already have committed, so never retry a lost exchange.
+fn engine(c: Settings, mode: str, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["engine"]
+    if !mode.is_empty() { args.push(mode.clone()) }
+    checked(once("${c.root}/relay",args,["LANG=C.UTF-8"],8,dump(data))?)?
+}
+
+fn worker_reply(c: Settings, action: str, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let timeout = if action == "initialize" { 60u64 } else { 8u64 }
+    checked(once("${c.root}/relay-worker",[c.db.clone(),action.clone()],["LANG=C.UTF-8"],timeout,dump(data))?)?
+}
+fn lock(c: Settings, name: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.lock_path("${c.state}/$name.lock") catch { _ => fail unavailable() }
+}
+fn worker(c: Settings, action: str, data: std.json.Value) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let read_only: Vec<str> = ["learning","context-view","plan-view","snapshot","search"]
+    if read_only.contains(action) {
+        return worker_reply(c,action,data)?
+    }
+    let guard = lock(c,"write")?
+    defer std.sys.Fs.Lock.release(move guard)
+    worker_reply(c,action,data)?
+}
+fn project_snapshot(c: Settings, op: str, tid: i64) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    worker(c,"snapshot",obj([("op",js(op)),("id",num(tid))]))?
+}
+fn decode_task(raw: str) -> std.json.Value fails { Problem } {
+    let task = parse(raw)?
+    if !has(task,"speed") { task = overlay(task,obj([("speed",js("standard"))])) }
+    if field(task,"worker") == "openai" && field(task,"effort").is_empty() {
+        task = overlay(task,obj([("effort",js("medium"))]))
+    }
+    task
+}
+
+priv const CALLBACK_LIMIT: u64 = 8_000_000
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail unavailable() }
+    deadline - now
+}
+
+// One absolute deadline for serialization, both directions of the pipe,
+// decoding and (for a final frame) successful process exit. A partial
+// response can never renew the budget. Failed requests are never replayed.
+priv fn write_frame(mut child: std.sys.IoChild, data: [u8], deadline: u64)
+    needs { std.sys.Clock } fails { Problem } {
+    if data.len() > CALLBACK_LIMIT { fail unavailable() }
+    let at = 0u64
+    while at < data.len() {
+        let wait = remaining(deadline)?
+        let n = child.write_some(data[at..data.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                // write_all has only the command lifetime as a timeout.
+                // Yield briefly when the bounded worker pipe is full.
+                std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(wait,200_000)))
+                continue
+            },
+            _ => fail unavailable()
+        }
+        if n == 0 { fail unavailable() }
+        at += n
+    }
+}
+
+priv fn read_frame(mut child: std.sys.IoChild, deadline: u64) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < CALLBACK_LIMIT {
+        let at = out.len()
+        let n = child.read_stdout_within(mut out,remaining(deadline)?) catch { _ => fail unavailable() }
+        if n == 0 || out.len() > CALLBACK_LIMIT { fail unavailable() }
+        for i in at..out.len() {
+            if out.view_of()[i] != 10 { continue }
+            if i+1 != out.len() { fail unavailable() }
+            let raw = out.to_str() catch { _ => fail unavailable() }
+            let reply = parse(raw)?
+            if !(reply is .Object { .. }) { fail unavailable() }
+            return reply
+        }
+    }
+    fail unavailable()
+}
+
+priv fn completed(mut child: std.sys.IoChild, deadline: u64)
+    needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    child.close_stdin()
+    let tail = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut tail,remaining(deadline)?) catch { _ => fail unavailable() }
+    if n != 0 { fail unavailable() }
+    let status = child.wait_within(remaining(deadline)?) catch { _ => fail unavailable() }
+    if status != .Some(std.sys.Exit.Code { code: 0 }) { fail unavailable() }
+}
+
+fn talk_within(mut child: std.sys.IoChild, v: std.json.Value, seconds: u64) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    if !(v is .Object { .. }) || seconds == 0 || seconds > 180 { fail unavailable() }
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    let payload = dump(v)
+    if payload.len() >= CALLBACK_LIMIT { fail unavailable() }
+    payload.push("\n")
+    write_frame(mut child,payload,deadline)?
+    let reply = read_frame(mut child,deadline)?
+    if field(reply,"op") == "done" { completed(mut child,deadline)? }
+    let _ = remaining(deadline)?
+    reply
+}
+
+fn talk(mut child: std.sys.IoChild, v: std.json.Value) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    talk_within(mut child,v,8)?
+}
+
+fn finish(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    completed(mut child,std.sys.Clock.now()+8_000_000_000) catch { e => {
+        child.abort()
+        fail e
+    } }
+    let status = child.close_exit() catch { _ => fail unavailable() }
+    if status != (.Code { code: 0 }) { fail unavailable() }
+}
+fn result_frame(v: std.json.Value) -> std.json.Value fails { Problem } {
+    if field(v,"op") != "done" || !has(v,"result") { fail unavailable() }
+    member(v,"result")
+}

@@ -12,8 +12,7 @@
     <script src="/theme.js"></script>
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/source.css" />
-    <script src="/providers.js" defer></script>
-    <script src="/source.js" defer></script>
+    <script type="module" src="/source.js"></script>
   </head>
   <body class="source">
     <header class="top">
@@ -94,43 +93,38 @@
         <pre id="source" tabindex="0" aria-label="Source code"></pre>
       </main>
     </div>
-    <template id="task-template">
-      <button type="button" id="create-task" aria-haspopup="dialog">
-        Create task…
-      </button>
-      <dialog id="task-dialog" aria-labelledby="task-heading">
-        <form id="task-form">
-          <h2 id="task-heading">Create a Relay task</h2>
-          <small id="task-provider"></small>
-          <label>
-            Task title
-            <textarea
-              rows="2"
-              id="task-title"
-              maxlength="240"
-              autocomplete="off"
-              required
-              autofocus
-            ></textarea>
-          </label>
-          <div class="task-preview">
-            <small>Source question · <span id="task-revision"></span></small>
-            <p id="task-question"></p>
-            <div id="task-refs"></div>
-          </div>
-          <small>
-            Only the question and cited code go with the task. The answer stays
-            here. You choose when to start the worker.
-          </small>
-          <p id="task-error" role="alert"></p>
-          <div class="buttons">
-            <button type="button" id="task-cancel">Cancel</button>
-            <button type="submit" class="primary" id="task-create">
-              Create task
-            </button>
-          </div>
-        </form>
-      </dialog>
-    </template>
+    <dialog id="task-dialog" aria-labelledby="task-heading">
+      <form id="task-form" data-random>
+        <h2 id="task-heading">Create a Relay task</h2>
+        <small id="task-provider"></small>
+        <label>
+          Task title
+          <textarea
+            rows="2"
+            id="task-title"
+            maxlength="240"
+            autocomplete="off"
+            required
+            autofocus
+          ></textarea>
+        </label>
+        <div class="task-preview">
+          <small>Source question · <span id="task-revision"></span></small>
+          <p id="task-question"></p>
+          <div id="task-refs"></div>
+        </div>
+        <small>
+          Only the question and cited code go with the task. The answer stays
+          here. You choose when to start the worker.
+        </small>
+        <p id="task-error" role="alert"></p>
+        <div class="buttons">
+          <button type="button" id="task-cancel">Cancel</button>
+          <button type="submit" class="primary" id="task-create">
+            Create task
+          </button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

@@ -1,0 +1,87 @@
+namespace web
+
+fn exclusive(c: Settings, name: str, reason: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Problem } {
+    let guard = std.sys.Fs.try_lock_path("${c.state}/$name.lock") catch { _ => fail unavailable() }
+    let .Some(value) = move guard else { fail invalid(reason) }
+    move value
+}
+
+fn matrix(c: Settings, path: str, body: str) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let socket = setting(c,"RELAY_MATRIX_SOCKET")
+    let busy = "Matrix sender busy or unavailable. Try again shortly."
+    if socket.is_empty() { fail invalid(busy) }
+    let action = match path {
+        "/api/matrix/devices" => "devices",
+        "/api/matrix/approve" => "approve",
+        _ => fail invalid("Unknown Matrix action.")
+    }
+    let guard = exclusive(c,"matrix",busy)?
+    defer std.sys.Fs.Lock.release(move guard)
+    let .Some(raw) = bridge.matrix_direct(socket,action,body) else {
+        fail invalid("Matrix devices changed or unavailable. Refresh the list.")
+    }
+    if action == "approve" {
+        defer Dispatch.wake(false)
+        let _ = worker(c,"outbox",obj([("op",js("retry"))]))?
+    }
+    parse(raw)?
+}
+
+// The outbox owns the transaction ID and retry delay. No lock on the
+// board database remains held while the encrypted sender is busy.
+fn next_alert(c: Settings) -> u64
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let guard = lock(c,"matrix")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let row = worker(c,"outbox",obj([("op",js("next"))]))?
+    if has(row,"delay") {
+        let delay = int_field(row,"delay")
+        if delay < 1 { return 3600 }
+        return delay.to_u64()
+    }
+    let data = field(row,"data")
+    let alert = parse(data) catch { _ => std.json.Value.Null }
+    let sent = false
+    if matrix_names(c).contains(field(alert,"Project")) {
+        sent = bridge.matrix_direct(setting(c,"RELAY_MATRIX_SOCKET"),"send",data) == .Some("true")
+    }
+    let _ = worker(c,"outbox",overlay(pick(row,["preview","attempts"]),obj([("op",js("result")),("sent",flag(sent))])))?
+    0
+}
+fn comparisons(c: Settings, batch: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let texts = member(batch,"texts")
+    let .List { items } = texts else { fail unavailable() }
+    if items.len() == 0 { return array([]) }
+    let scores = http_request(c,"embed",texts)?
+    let .List { items: values } = scores else { fail unavailable() }
+    let .List { items: ids } = member(batch,"ids") else { fail unavailable() }
+    let .List { items: reasons } = member(batch,"reasons") else { fail unavailable() }
+    if ids.len() != values.len()+1 || reasons.len() != values.len() { fail unavailable() }
+    let result = Vec.new<std.json.Value>()
+    for i in 0..values.len() {
+        result.push(obj([("older",ids.get(i+1).clone()),("score",values.get(i).clone()),("reason",reasons.get(i).clone())]))
+    }
+    array(result)
+}
+fn next_comparison(c: Settings) -> u64 needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let batch = worker(c,"related",obj([("op",js("next"))]))?
+    if int_field(batch,"task") <= 0 { return 3600 }
+    let offline = false
+    let pairs = comparisons(c,batch) catch { _ => { offline = true; array([]) } }
+    let _ = worker(c,"related",obj([("op",js("finish")),("task",member(batch,"task")),
+        ("pairs",pairs),("unavailable",flag(offline))]))?
+    0
+}
+fn background(c: Settings, compare: bool) -> u8
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    while true {
+        let delay = if compare { next_comparison(c) catch { _ => 5u64 } }
+            else { next_alert(c) catch { _ => 5u64 } }
+        let stop = std.sys.Clock.now() + delay * 1_000_000_000
+        while std.sys.Clock.now() < stop && !Dispatch.notified(compare) {
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+    }
+    1
+}

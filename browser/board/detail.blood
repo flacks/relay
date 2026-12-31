@@ -1,0 +1,274 @@
+namespace page
+
+fn turn_count(session: std.json.Value) -> str {
+    let n = num(session,"turns")
+    if n == 1 { "1 turn" } else { "$n turns" }
+}
+
+priv fn session_fact(session: std.json.Value) -> str {
+    if session.is_null() { return "" }
+    let state = match string(session,"mode") {
+        "starting" => "Saving first turn",
+        "fork" => "Fork pending · ${turn_count(session)}",
+        _ => "${turn_count(session)} saved"
+    }
+    "<span class=\"session-state\" title=\"${html(session,"model")}\">Codex · $state</span>"
+}
+
+fn saved_progress(t: Task) -> str {
+    "<section class=\"saved-progress review-card\"><div class=\"line\"><strong>Saved progress</strong><small>${calls(t)}</small></div><div class=\"prose\">${esc(t.progress)}</div></section>"
+}
+
+priv fn scope_review(item: Item) -> str {
+    let r = item.scopeRequest
+    if string(r,"version") != item.task.pendingScope {
+        return "<p role=\"alert\">Scope request unavailable. Reload this task before deciding.</p>"
+    }
+    let scope = get(r,"scope")
+    let kept = rows(scope,"files")
+    let paths = Vec.new<str>()
+    let body = "<section class=\"scope-review review-card\" aria-label=\"Edit scope request\"><div class=\"line\"><strong>Expand edit scope?</strong><small>${source_label(item.task.sourceRev)}</small></div><div class=\"prose\">${html(r,"reason")}</div><div class=\"scope-targets\">"
+    for row in rows(r,"paths") {
+        paths.push(string(row,"path"))
+        body.push("<div>${ico("plus")}<code>${html(row,"path")}</code><small>${html(row,"bytes")} B</small></div>")
+    }
+    body.push("</div><div class=\"scope-files\">Current scope ")
+    for name in kept {
+        if !paths.contains(plain(name)) { body.push("<code>${esc(plain(name))}</code>") }
+    }
+    body.push("</div><div class=\"scope-checks\"><strong>After approval · ${kept.len()} files · ${html(r,"totalBytes")} bytes</strong><div>${html(scope,"checks")}")
+    if file_scope(scope) { body.push(". No build or test run.") }
+    body.push("</div></div><div>Approval adds the requested files to this task copy. Decline keeps the current scope. Both return the task to Ready. Start the worker separately.</div><div class=\"buttons\">")
+    body.push(btn("deny-scope","Decline"))
+    body.push(btn("approve-scope","${ico("check")}Approve scope","primary"))
+    body.push("</div></section>")
+    body
+}
+
+priv fn investigation(s: Model) -> str {
+    let info = s.item.investigation
+    if info.is_null() { return "" }
+    let files = Vec.new<str>()
+    for name in s.item.files.keys_view() { files.push(name.clone()) }
+    files.sort()
+    let q = string(info,"question")
+    let same = q == s.item.task.title
+    let label = if same { "Cited code" } else { "Source question" }
+    let rev = string(info,"revision")
+    let body = "<section class=\"investigation\"><div class=\"source-head\"><strong>$label</strong><code title=\"${esc(rev)}\">${short_id(rev)}</code></div>"
+    if !same { body.push("<p>${esc(q)}</p>") }
+    let focus = get(info,"focus")
+    let line = num(focus,"line")
+    if !focus.is_null() { body.push("<small>Selected line · ${html(focus,"path")}:$line</small>") }
+    body.push("<div class=\"sources\">")
+    for r in rows(info,"ranges") {
+        let index = files.index_of(string(r,"name")) catch { _ => continue }
+        let first = num(r,"first")
+        let last = num(r,"last")
+        let end = if first == last { "" } else { "–$last" }
+        let suffix = if string(focus,"path") == string(r,"path") && line >= first && line <= last { "-${line-first+1}" } else { "" }
+        body.push(btn("file","${ico("file")}<span>${html(r,"path")}:$first$end</span>","citation","$index$suffix"))
+    }
+    let note = if s.cfg.source == .Some(rev.clone()) { "Saved with this task" } else { "Earlier snapshot · saved lines preserved" }
+    body.push("</div><small>Read only · $note</small></section>")
+    body
+}
+
+priv fn suggestion(s: Model,e: Event) -> std.json.Value {
+    if e.kind != "suggestion" { return .Null }
+    for skill in s.cfg.skills {
+        if string(skill,"project") == s.item.task.project && string(skill,"state") == "Suggested" &&
+            (e.skill == .Some(num(skill,"id")) || string(skill,"text") == e.text) {
+            return skill.clone()
+        }
+    }
+    .Null
+}
+
+priv fn timeline(s: Model) -> Activity {
+    let req = ActivityRequest { op: "activity", stage: s.item.task.stage.clone(),
+        pending: !s.item.task.pendingScope.is_empty(), more: s.item.more, kinds: [], suggested: [] }
+    for e in s.item.events {
+        if !suggestion(s,e).is_null() { req.suggested.push(req.kinds.len()) }
+        req.kinds.push(e.kind.clone())
+    }
+    activity_projection(std.bytes.of_str(std.json.encode(req))) ?? Activity { testing: false, searchable: false }
+}
+
+fn can_rate(t: Task,g: std.json.Value) -> bool {
+    (t.stage == "Review" || t.stage == "Done") && get(g,"rating").is_str()
+}
+
+priv fn event_label(kind: str, source: bool) -> str {
+    match kind {
+        "started" => "Worker started", "read" => "Read", "search" => "Searched code",
+        "list" => "Listed files", "history" => "Git history", "edit" => "Edited",
+        "checks" => if source { "Read-only review" } else { "Checks passed" },
+        "findings" => "Read-only findings", "testing" => "Git worktree", "repair" => "Repair attempt",
+        "blocked" => "Needs you", "paused" => "Worker paused", "scope-request" => "Requested edit access",
+        "scope-approved" => "Edit scope expanded", "scope-denied" => "Edit scope unchanged",
+        "stop" => "Worker stopped", "suggestion" => "Skill suggested", "created" => "Task created",
+        "report" => "Worker report", "guide" => "Direction", "recall" => "Searched history",
+        "reference" => "Prior review", "memory" => "Memory", "checkpoint" => "Checkpoint",
+        "fork" => "Forked task", _ => esc(kind)
+    }
+}
+
+priv fn activity(s: Model, v: Activity) -> str {
+    let t = s.item.task
+    let events = s.item.events
+    let source = !s.item.investigation.is_null()
+    let body = ""
+    if !t.pendingScope.is_empty() { body.push(scope_review(s.item)) }
+    if t.paused && !t.progress.is_empty() { body.push(saved_progress(t)) }
+    if v.report >= 0 && v.checks >= 0 {
+        let report = events[v.report.to_u64()]
+        body.push("<div class=\"outcome\"><div class=\"line\"><h3>${ico("bolt")} Worker report</h3>${age(report.at)}</div><div class=\"prose\">${code(report.text)}</div>")
+        if !s.item.review.is_null() { body.push(result_card(s.item.review)) }
+        else {
+            let label = if source { "Review complete" } else { "Checks passed" }
+            body.push("<div class=\"checked\">${ico("done")}<div><strong>$label</strong><div>${esc(events[v.checks.to_u64()].text)}</div></div></div>")
+        }
+        for g in s.item.guides {
+            if can_rate(t,g) { body.push(btn("tab","Rate skill excerpts","rate-skills","Context")); break }
+        }
+        if v.suggestion >= 0 {
+            let e = events[v.suggestion.to_u64()]
+            let skill = suggestion(s,e)
+            let label = if enabled(skill,"recurring") { "Recurring suggestion" } else { "Suggested skill" }
+            body.push("<div class=\"proposed\">${ico("learn")}<div><strong>$label</strong><div>${code(e.text)}</div></div>")
+            body.push(btn("learning","Review →","",string(skill,"id")))
+            body.push("</div>")
+        }
+        body.push("</div>")
+    } else if !s.item.review.is_null() && t.stage != "Ready" { body.push(result_card(s.item.review)) }
+    body.push(investigation(s))
+    body.push("<div class=\"history\"><h3>Timeline</h3>")
+    if v.searchable { body.push(btn("find","${ico("search")}Search history","find")) }
+    body.push("</div><div class=\"timeline\">")
+    for row in v.feed {
+        let e = events[row.row]
+        let label = event_label(e.kind,source)
+        body.push("<section data-event=\"${e.seq}\" data-anchor=\"${e.seq}\" class=\"event")
+        if row.output >= 0 || e.kind == "evidence" {
+            let ref = if row.output >= 0 { row.output.to_u64() } else { row.row }
+            let evidence = events[ref]
+            body.push("\"><details data-seq=\"${evidence.seq}\"><summary>${age(e.at)}")
+            if row.output >= 0 { body.push("<strong>$label</strong> <code>${esc(e.text)}</code>") }
+            else { body.push("<strong>Tool output</strong>") }
+            body.push("</summary><pre>${esc(evidence.text)}</pre></details>")
+        } else {
+            body.push(" ${esc(e.kind)}\"><div class=\"line\"><strong>$label</strong>${age(e.at)}</div>")
+            if e.kind == "started" { body.push("<small>${esc(e.text)}</small>") }
+            else if e.kind != "created" { body.push("<div class=\"prose\">${code(e.text)}</div>") }
+        }
+        body.push("</section>")
+    }
+    body.push("</div>")
+    if s.item.more { body.push(btn("older","Load earlier events","older")) }
+    body
+}
+
+priv fn loose_files(item: Item) -> str {
+    let body = ""
+    for e in item.events {
+        if e.kind != "evidence" || !e.text.starts_with("---") { continue }
+        body.push("<pre class=\"diff\">")
+        let lines = e.text.split("\n")
+        for i in 0..lines.len() {
+            if i > 0 { body.push("\n") }
+            let line = lines[i]
+            let cls = if line.starts_with("+") { "ins" } else if line.starts_with("-") { "del" } else { "" }
+            body.push("<span class=\"$cls\">${esc(line)}</span>")
+        }
+        body.push("</pre>")
+    }
+    for i in 0..item.files.len() {
+        body.push("<h3>${esc(item.files.keys_view()[i])}</h3><pre>${esc(item.files.values_view()[i])}</pre>")
+    }
+    body
+}
+
+priv fn panel(s: Model,v: Activity) -> str {
+    match s.tab {
+        "Files" => if !s.item.task.base.is_empty() || !s.item.investigation.is_null() {
+            "${code_scope(s,s.item.task.sourceRev)}${files_panel(s)}"
+        } else { loose_files(s.item) },
+        "Changes" => changes(s),
+        "Context" => context_panel(s),
+        "Delivery" => delivery_panel(s),
+        _ => activity(s,v)
+    }
+}
+
+priv fn footer(s: Model, status: str) -> str {
+    let t = s.item.task
+    let body = ""
+    match status {
+        "Ready" => { body.push(btn("assign","Assign")); body.push(btn("start","${ico("bolt")}Start worker","primary")) },
+        "Review" => { body.push(btn("revise","Request changes")); body.push(btn("accept","${ico("check")}Accept review","primary")) },
+        "Blocked" => body.push(btn("revise","Return to Ready","primary")),
+        "Paused" => {
+            if !t.pendingScope.is_empty() {
+                if s.tab != "Activity" { body.push(btn("tab","Review scope","primary","Activity")) }
+            } else {
+                body.push(btn("revise","Return to Ready"))
+                body.push(btn("resume","${ico("bolt")}Resume worker","primary"))
+            }
+        },
+        "Working" => body.push(btn("stop","Stop worker")),
+        "Done" => body.push(btn("fork","Follow up","primary")),
+        _ => {}
+    }
+    body
+}
+
+priv fn task_html(s: Model) -> str {
+    let t = s.item.task
+    if t.id == 0 { return "<p class=\"empty\">Choose a task to inspect its work.</p>" }
+    let status = stage(t)
+    let v = timeline(s)
+    let body = "<div class=\"bar\">${back()}<span class=\"meta\"><span class=\"crumb\">${project(t.project)}</span><span>/</span>${reference(t)}</span><div class=\"controls\">"
+    body.push(btn("priority","${ico("star")}${if t.priority { "Pinned" } else { "Pin" }}",if t.priority { "active" } else { "" }))
+    if t.stage != "Working" && t.pendingScope.is_empty() { body.push(btn("fork","${ico("fork")}Fork")) }
+    let label = if !t.pendingScope.is_empty() { "Scope review" } else { esc(status) }
+    body.push("</div></div><div class=\"intro\"><h2>${esc(t.title)}</h2><div class=\"facts\"><span class=\"tag ${esc(status)}\"><i></i>$label</span>")
+    let worker = selection(t)
+    body.push("<span title=\"${esc(t.model)}\">${ico("bolt")}${esc(provider_name(t.worker))} · ${provider_route(s.cfg.providers,worker)}</span>${session_fact(s.item.session)}<span>${esc(provider_summary(s.cfg.providers,worker))}</span></div><div class=\"tabs\">")
+    for name in tabs(t) { body.push(btn("tab",name,if s.tab == name { "active" } else { "" },name)) }
+    body.push("</div></div><article>${panel(s,v)}</article><footer><form id=\"note\"><select id=\"note-type\" name=\"kind\" aria-label=\"Note type\">")
+    let guide = note_kind(t) == "guide"
+    let choices: Vec<str> = if guide { ["guide","note","checkpoint"] } else { ["note","checkpoint","learn"] }
+    let draft = s.drafts.get(t.id) catch { _ => Draft {} }
+    for kind in choices {
+        let selected = if kind == draft.kind { " selected" } else { "" }
+        let text = match kind { "learn" => "Skill", "guide" => "Guide", "note" => "Note", _ => "Checkpoint" }
+        body.push("<option value=\"$kind\"$selected>$text</option>")
+    }
+    let placeholder = if guide { "Guide the next step…" } else { "Add a note or decision…" }
+    let disabled = if draft.sending { " disabled" } else { "" }
+    body.push("</select><input id=\"note-text\" name=\"text\" value=\"${esc(draft.value)}\" aria-label=\"Task note\" placeholder=\"$placeholder\" maxlength=\"1800\"><button aria-label=\"Add note\" class=\"icon\"$disabled>${ico("send")}</button></form>")
+    let actions = footer(s,status)
+    let hide = if actions.is_empty() { " hidden" } else { "" }
+    body.push("<div class=\"buttons\"$hide>")
+    if status == "Working" {
+        let call = if v.testing { "Running checks…" } else { calls(t) }
+        body.push("<small class=\"calls\" role=\"status\">$call</small>")
+    } else if status == "Review" { body.push("<small>No merge or deployment</small>") }
+    else { body.push("<small>Revision ${t.rev}</small>") }
+    body.push("$actions</div></footer>")
+    body
+}
+
+fn detail(mut s: Model,mut out:Vec<Command>,live:bool=false,reset:bool=false) {
+    if reset || s.item.task.id == 0 { emit(mut out,"forget") }
+    else if !s.last_tab.is_empty() && (live || s.tab != s.last_tab || s.tab == "Activity") {
+        emit(mut out,"remember","#detail article","",s.last_tab)
+    }
+    s.last_tab = s.tab.clone()
+    if s.mode == "Learning" { lesson_panel(mut s,mut out); return }
+    if live { emit(mut out,"patch","#detail",task_html(s)) }
+    else { markup(mut out,"#detail",task_html(s)) }
+    emit(mut out,"restore","#detail article","",s.tab)
+    bind_context(mut s,mut out)
+}

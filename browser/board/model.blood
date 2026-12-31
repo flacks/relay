@@ -1,0 +1,319 @@
+namespace page
+
+@derive(std.Json)
+struct Project { name: str, count: u32 = 0 }
+
+@derive(std.Json)
+struct Config {
+    providers: Catalog = Catalog {}
+    projects: Vec<str> = []
+    registered: Vec<std.json.Value> = []
+    matrixProjects: Vec<str> = []
+    memoryProjects: Vec<str> = []
+    plans: Vec<std.json.Value> = []
+    docs: Option<str> = .None
+    source: Option<str> = .None
+    peek: bool = false
+    library: std.json.Value = .Null
+    skills: Vec<std.json.Value> = []
+    related: std.json.Value = .Null
+    guideFeedback: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+struct Event {
+    seq: u64
+    kind: str
+    text: str
+    at: u64
+    skill: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct Item {
+    task: Task = Task {}
+    session: std.json.Value = .Null
+    scope: std.json.Value = .Null
+    scopeRequest: std.json.Value = .Null
+    guides: Vec<std.json.Value> = []
+    projectMemory: std.json.Value = .Null
+    references: Option<Vec<std.json.Value>> = .None
+    plan: std.json.Value = .Null
+    handoff: std.json.Value = .Null
+    files: std.Map<str,str> = std.Map.new<str,str>()
+    investigation: std.json.Value = .Null
+    readonly: Vec<str> = []
+    events: Vec<Event> = []
+    more: bool = false
+    review: std.json.Value = .Null
+    context: str = ""
+    previews: Vec<std.json.Value> = []
+}
+
+struct Draft { value: str = "", kind: str = "", version: u64 = 0, sending: bool = false }
+
+// Refresh batches are tagged by generation. A delayed reply can never replace
+// a newer selection, resurrect a closed dialog or silently change a launch.
+struct Refresh {
+    id: u64 = 0
+    soft: bool = false
+    linked: str = ""
+    reveal: bool = false
+    board: Option<Vec<Task>> = .None
+    settings: Option<Config> = .None
+    page: Option<Item> = .None
+}
+
+struct Model {
+    epoch: u64 = 0
+    loading: bool = false
+    pending: Refresh = Refresh {}
+    tasks: Vec<Task> = []
+    cfg: Config = Config {}
+    item: Item = Item {}
+    mode: str = "Board"
+    filter: str = ""
+    query: str = ""
+    stage: str = ""
+    tab: str = "Activity"
+    reading: bool = false
+    last_tab: str = ""
+    menu: bool = false
+    light: bool = false
+    explorer: Explorer = Explorer {}
+    drafts: std.Map<u64,Draft> = std.Map.new<u64,Draft>()
+    lessons: Lessons = Lessons {}
+    dialog: Dialog = Dialog {}
+    context: Context = Context {}
+    delivery: Delivery = Delivery {}
+}
+
+fn request(mut out: Vec<Command>, tag: str, path: str, body: str = "") {
+    emit(mut out,"fetch","/api/$path",body,tag)
+}
+
+fn say(mut out: Vec<Command>, msg: str) {
+    flag(mut out,"#toast","hidden",false)
+    text(mut out,"#toast",msg)
+    emit(mut out,"timer","","4200","toast")
+}
+
+fn ok(e: Signal) -> bool { e.status >= 200 && e.status < 300 }
+fn reply(data: [u8]) -> std.json.Value { std.json.Value.parse_bytes(data) catch { _ => .Null } }
+fn problem(data: [u8]) -> str {
+    let msg = string(reply(data),"error")
+    if msg.is_empty() { "Request refused" } else { msg.clone() }
+}
+
+fn task_action(t: Task, op: str) -> std.Map<str,std.json.Value> {
+    let req = std.Map.new<str,std.json.Value>()
+    req.insert("op",encode_text(op))
+    if t.id > 0 {
+        req.insert("id",encode_num(t.id))
+        req.insert("rev",encode_num(t.rev))
+    }
+    req
+}
+
+fn selection(t: Task) -> Selection {
+    Selection {
+        worker: t.worker.clone(), model: t.model.clone(),
+        effort: if t.effort.is_empty() && t.worker == "openai" { "medium" } else { t.effort.clone() },
+        speed: if t.speed.is_empty() { "standard" } else { t.speed.clone() }
+    }
+}
+
+fn can_refresh(s: Model, e: Signal) -> bool {
+    !e.hidden && !e.modal && !e.selecting && s.mode != "Learning"
+}
+
+fn reading(mut s: Model, active: bool, mut out: Vec<Command>) {
+    s.reading = active
+    toggle(mut out,"body","reading",active)
+}
+
+fn bookmark(s: Model, mut out: Vec<Command>) {
+    let hash = if s.reading && s.item.task.id > 0 && s.mode != "Learning" {
+        "#task/${s.item.task.id}/${std.text.lower(s.tab)}"
+    } else { "" }
+    emit(mut out,"bookmark","",hash)
+}
+
+fn reset_filters(mut s: Model, mut out: Vec<Command>) {
+    s.query = ""
+    s.stage = ""
+    emit(mut out,"value","#search,#stage","")
+}
+
+fn refresh(mut s: Model, id: u64, mut out: Vec<Command>, soft: bool = false, reveal: bool = false, linked: str = "") {
+    // The timer must not supersede its own outstanding reads on slow links.
+    if soft && s.loading { return }
+    if !soft && (s.mode != "Learning" || !linked.is_empty()) { leave_lessons(mut s.lessons) }
+    s.epoch += 1
+    s.loading = true
+    s.pending = Refresh { id, soft, linked: linked.clone(), reveal }
+    if !soft {
+        flag(mut out,"#detail","inert",true)
+        attr(mut out,"#detail","aria-busy","true")
+    }
+    request(mut out,"board:${s.epoch}","board")
+    request(mut out,"settings:${s.epoch}","settings")
+    if soft && id > 0 { request(mut out,"task:${s.epoch}","task/$id") }
+}
+
+fn open_link(mut s: Model, hash: str, mut out: Vec<Command>) {
+    let link = hash.split("/")
+    if link.len() == 3 && link[0] == "#task" {
+        let id = integer(link[1])
+        if id > 0 && "$id" == link[1] && !link[2].is_empty() {
+            refresh(mut s,id,mut out,false,true,link[2])
+            return
+        }
+    }
+    refresh(mut s,0,mut out)
+}
+
+fn prepend_history(mut head: Item, old: Item, count: u64) {
+    let events = Vec.new<Event>()
+    for i in 0..count { events.push(old.events[i].clone()) }
+    for e in head.events { events.push(e.clone()) }
+    head.events = events
+    head.more = old.more
+}
+
+// A disjoint new head must retain its Load earlier marker.
+fn retain_history(mut head: Item, old: Item) {
+    if !head.more || head.task.id != old.task.id || head.events.is_empty() { return }
+    for i in 0..old.events.len() {
+        if old.events[i].seq == head.events[0].seq {
+            if i > 0 { prepend_history(mut head,old,i) }
+            return
+        }
+    }
+}
+
+fn finish_refresh(mut s: Model, mut out: Vec<Command>) {
+    if s.dialog.closing { close_dialog(mut s,mut out) }
+    if !s.pending.soft {
+        flag(mut out,"#detail","inert",false)
+        emit(mut out,"remove","#detail","","aria-busy")
+    }
+    s.loading = false
+    s.pending = Refresh {}
+}
+
+fn refresh_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
+    if !s.loading || !e.id.ends_with(":${s.epoch}") { return }
+    let soft = s.pending.soft
+    if soft && !can_refresh(s,e) { finish_refresh(mut s,mut out); return }
+    if !ok(e) {
+        say(mut out,if soft { "Reconnecting to Relay…" } else { problem(data) })
+        finish_refresh(mut s,mut out)
+        return
+    }
+    let unavailable = "Couldn’t read this board. Reload to try again."
+    if e.id.starts_with("board:") {
+        let board = std.json.decode_bytes<Vec<Task>>(data) catch { _ => { say(mut out,unavailable); finish_refresh(mut s,mut out); return } }
+        s.pending.board = .Some(board)
+    } else if e.id.starts_with("settings:") {
+        let config = std.json.decode_bytes<Config>(data) catch { _ => { say(mut out,unavailable); finish_refresh(mut s,mut out); return } }
+        s.pending.settings = .Some(config)
+    } else if e.id.starts_with("task:") {
+        let page = std.json.decode_bytes<Item>(data) catch { _ => { say(mut out,unavailable); finish_refresh(mut s,mut out); return } }
+        if page.task.id != s.pending.id { say(mut out,unavailable); finish_refresh(mut s,mut out); return }
+        s.pending.page = .Some(page)
+    } else { return }
+    if !s.pending.board.is_some() || !s.pending.settings.is_some() { return }
+    if soft && s.pending.id > 0 && !s.pending.page.is_some() { return }
+    let .Some(tasks) = s.pending.board else { return }
+    let .Some(cfg) = s.pending.settings else { return }
+    let changed = !soft || cfg.skills != s.cfg.skills || cfg.source != s.cfg.source ||
+        cfg.matrixProjects != s.cfg.matrixProjects ||
+        provider_live(cfg.providers,selection(s.item.task)) != provider_live(s.cfg.providers,selection(s.item.task))
+    s.cfg = cfg.clone()
+    s.tasks = tasks.clone()
+    if !s.pending.linked.is_empty() {
+        let found = false
+        for task in s.tasks {
+            if task.id != s.pending.id { continue }
+            found = true
+            s.mode = board_mode(task)
+            s.tab = "Activity"
+            for name in tabs(task) {
+                if std.text.lower(name) == s.pending.linked { s.tab = name.clone() }
+            }
+        }
+        if !found {
+            s.mode = "Board"
+            s.pending.id = 0
+            s.pending.reveal = false
+            say(mut out,"That task isn't on this board.")
+        }
+        s.filter = ""
+        reset_filters(mut s,mut out)
+        s.pending.linked = ""
+    }
+    let board = board_view(s)
+    if s.mode == "Learning" {
+        s.item = Item {}
+        choose_lesson(mut s,s.pending.id)
+    } else {
+        if s.pending.id == 0 { s.pending.id = first_row(s,board) }
+        if s.pending.id > 0 && !s.pending.page.is_some() {
+            request(mut out,"task:${s.epoch}","task/${s.pending.id}")
+            return
+        }
+    }
+    let next = s.pending.page.clone() ?? Item {}
+    let reset = s.item.task.id != next.task.id || s.item.task.pendingScope != next.task.pendingScope
+    if !changed && !reset && next.task.rev == s.item.task.rev &&
+        next.previews == s.item.previews && next.session == s.item.session &&
+        next.guides == s.item.guides && next.context == s.item.context &&
+        string(next.scopeRequest,"version") == string(s.item.scopeRequest,"version") &&
+        latest(next) == latest(s.item) {
+        nav(s,board,mut out)
+        list(s,board,mut out)
+        finish_refresh(mut s,mut out)
+        return
+    }
+    if reset || next.task.commit != s.item.task.commit || next.task.base != s.item.task.base {
+        s.explorer = Explorer {}
+        emit(mut out,"forget","","","Changes")
+    }
+    retain_history(mut next,s.item)
+    s.item = next
+    if !soft { reading(mut s,s.pending.reveal,mut out) }
+    nav(s,board,mut out)
+    list(s,board,mut out)
+    detail(mut s,mut out,soft,reset)
+    bookmark(s,mut out)
+    finish_refresh(mut s,mut out)
+}
+
+fn latest(item: Item) -> u64 {
+    if item.events.is_empty() { 0 } else { item.events[item.events.len()-1].seq }
+}
+
+test "selection suppresses even a completed poll and a late reply cannot replace a navigation" {
+    let s = Model {}
+    let out = Vec.new<Command>()
+    refresh(mut s,2,mut out,true)
+    let tag = "task:${s.epoch}"
+    let data = std.bytes.of_str(r#"{"task":{"id":2}}"#)
+    refresh_reply(mut s,Signal{op:"response",id:tag.clone(),status:200,selecting:true},data,mut out)
+    assert !s.loading && s.item.task.id == 0
+    refresh(mut s,7,mut out)
+    refresh_reply(mut s,Signal{op:"response",id:tag.clone(),status:200},data,mut out)
+    assert s.loading && s.pending.id == 7 && !s.pending.page.is_some()
+}
+
+test "history extends only a matching task with overlap" {
+    let old = std.json.decode<Item>(r#"{"task":{"id":7},"events":[{"seq":2,"kind":"note","text":"older","at":1},{"seq":5,"kind":"note","text":"newer","at":2}]}"#)?
+    let head = std.json.decode<Item>(r#"{"task":{"id":7},"events":[{"seq":5,"kind":"note","text":"newer","at":2}],"more":true}"#)?
+    retain_history(mut head,old)
+    assert head.events.len() == 2 && !head.more
+    head.events[0].seq = 8
+    head.more = true
+    retain_history(mut head,old)
+    assert head.more
+}

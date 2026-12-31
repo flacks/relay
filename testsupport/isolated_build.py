@@ -5,8 +5,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-import parcel
-import worker_pipe
+from testsupport import parcel, worker_pipe
 
 PROJECT = "Folio"
 FILE = "pages.blood"
@@ -53,7 +52,7 @@ RELAY_SOURCES = (
     "tests.blood",
     "tools.blood",
 )
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def configuration():

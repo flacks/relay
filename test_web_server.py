@@ -7,9 +7,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-import host
-import library
-import web_server
+from testsupport import host, library, web_server
 
 
 class BoardServer(unittest.TestCase):
@@ -171,7 +169,7 @@ class BoardServer(unittest.TestCase):
         self.assertNotIn(b"private", body)
         self.callback.assert_called_once()
 
-    def test_only_successful_board_and_peek_assets_get_wasm(self):
+    def test_only_successful_wasm_pages_get_wasm(self):
         default = (
             "default-src 'self'; object-src 'none'; "
             "base-uri 'none'; frame-ancestors 'none'"
@@ -181,7 +179,7 @@ class BoardServer(unittest.TestCase):
         for path, status, etag, expected in (
             ("/", 200, tag, wasm),
             ("/peek/?project=demo", 200, tag, wasm),
-            ("/source.html", 200, tag, default),
+            ("/source.html", 200, tag, wasm),
             ("/?project=demo", 200, "", default),
             ("/peek/", 404, tag, default),
             ("/", 500, tag, default),

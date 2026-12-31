@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 import project_bundle as bundle
-from git_project import git
+from testsupport.git_project import git
 
 PROFILE = "subq-routing"
 PROJECT = "SubQ Proxy"

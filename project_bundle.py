@@ -19,9 +19,32 @@ MAX_EXTENDED_JSON = 768 * 1024
 
 def request(action, payload, repo=None):
     """Send one operator-selected project request to the Git helper."""
-    from git_project import _review
-
-    return _review(repo if repo is not None else Path(__file__).parent, action, payload)
+    root = Path(__file__).resolve().parent
+    tool = root / "build" / "relay-git"
+    if not tool.is_file():
+        raise ValueError("Build relay-git before exporting snapshots.")
+    result = subprocess.run(
+        [tool, (repo or root).absolute(), action],
+        input=json.dumps(payload, ensure_ascii=False).encode() + b"\n",
+        capture_output=True,
+        timeout=30,
+        check=True,
+        env={
+            "PATH": os.environ["PATH"],
+            "LANG": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+        },
+    )
+    reply = json.loads(result.stdout)
+    if reply.get("op") != "done" or not isinstance(reply.get("result"), dict):
+        raise ValueError("Incomplete Git reply.")
+    if error := reply["result"].get("error"):
+        raise ValueError(error)
+    return reply["result"]
 
 
 @lru_cache(maxsize=128)

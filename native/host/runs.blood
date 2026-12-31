@@ -1,0 +1,182 @@
+namespace web
+
+// Only lost-launch recovery may retry. It identifies exactly one receipt.
+// A normal action never replays an ambiguous write.
+priv fn settle(c: Settings, request: std.json.Value, retry: bool) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    if !retry || c.recovery.is_empty() { return worker(c,"interrupt",request)? }
+    let guard = lock(c,"write")?
+    defer std.sys.Fs.Lock.release(move guard)
+    checked(once(c.recovery,[c.db.clone(),"interrupt"],["LANG=C.UTF-8"],8,dump(request))?)?
+}
+fn interrupt(c: Settings, tid: i64, extra: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let request = overlay(obj([("task",num(tid)),("projects",path_array(matrix_names(c)))]),extra)
+    defer Dispatch.wake(false)
+    for n in 0..5 {
+        let reply = settle(c,request,n > 0) catch { e => {
+            if n == 4 { fail e }
+            std.sys.Clock.sleep(std.time.millis(80))
+            continue
+        } }
+        return member(reply,"task")
+    }
+    fail unavailable()
+}
+
+fn schedule(c: Settings, data: std.json.Value, task: std.json.Value) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    same_revision(data,task)?
+    let tid = int_field(task,"id")
+    let request = overlay(pick(data,["op","confirm","budget","edit","repair"]),obj([
+        ("task",task.clone()),("rev",member(task,"rev")),("session",js(field(data,"session"))),
+        ("live",flag(live(c,field(task,"worker"))))
+    ]))
+    let entropy = std.sys.Random.bytes(16) catch { _ => fail unavailable() }
+    if entropy.len() != 16 { fail unavailable() }
+    let receipt = std.enc.hex_str(entropy.view_of())
+    let opts = obj([("request",request),("receipt",js(receipt)),("withMemory",flag(toggle(data,"withMemory"))),
+        ("notify",flag(matrix_names(c).contains(field(task,"project"))))])
+    let response = worker(c,"launch",opts) catch { e => {
+        let paused = interrupt(c,tid,obj([("op",js("lost")),("receipt",js(receipt))]))?
+        if paused.is_null() { fail e }
+        return paused
+    } }
+    let run = int_field(response,"runId")
+    let launched = member(response,"task")
+    if run < 1 || int_field(launched,"id") != tid {
+        let paused = interrupt(c,tid,obj([("op",js("lost")),("receipt",js(receipt))]))?
+        if !paused.is_null() { return paused }
+        fail unavailable()
+    }
+    if !Dispatch.enqueue(Job { task: tid, run }) {
+        return interrupt(c,tid,obj([("op",js("pause")),("run",num(run))]))?
+    }
+    launched
+}
+
+fn commit_frame(c: Settings, mut p: std.sys.IoChild, reply: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let guard = lock(c,"write")?
+    defer std.sys.Fs.Lock.release(move guard)
+    talk(mut p,reply)?
+}
+fn changed(mut p: std.sys.IoChild) -> bool needs { std.sys.Clock, std.sys.Process } fails { Problem } {
+    let r = talk(mut p,obj([("state",js("check"))]))?
+    if field(r,"op") != "checked" { fail unavailable() }
+    match field(r,"state") {
+        "refresh" => true,
+        "ok" => false,
+        _ => fail unavailable()
+    }
+}
+
+fn turn(c: Settings, mut p: std.sys.IoChild, task: std.json.Value, head: std.json.Value, request: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if changed(mut p)? { return .Null }
+    let name = field(task,"worker")
+    let route = if head.is_null() { decision(c,name,request)? } else {
+        obj([("transport",js("codex")),("selected",request.clone())])
+    }
+    let transport = field(route,"transport")
+    let empty = obj([("thread",js("")),("turn",js(""))])
+    if transport != "codex" {
+        let answer = simple_completion(c,name,request,transport)?
+        return overlay(empty,obj([("text",js(answer))]))
+    }
+    let (bridge,target) = open_codex(c,member(route,"selected"),head)?
+    let refresh = changed(mut p) catch { e => { bridge.abort(); fail e } }
+    if refresh { bridge.abort(); return .Null }
+    let answer = submit_codex(move bridge,target,field(request,"input"))?
+    if head.is_null() { return overlay(empty,pick(answer,["text"])) }
+    pick(answer,["text","thread","turn"])
+}
+
+fn session_head(head: std.json.Value) -> std.json.Value {
+    if head.is_null() { return obj([]) }
+    let out = std.json.object()
+    for key in ["model","mode","turns","thread","turn"] {
+        let value = member(head,key)
+        out.push(key,if value.is_null() { js("") } else { value })
+    }
+    out.finish()
+}
+fn references(frame: std.json.Value) -> std.json.Value fails { Problem } {
+    let raw = field(frame,"repository")
+    if raw.is_empty() { obj([]) } else { parse(raw)? }
+}
+
+// Serialize only writer exchanges. Neither inference nor build verification
+// owns the writer lock, so guidance and stop requests stay responsive.
+fn drive(c: Settings, mut p: std.sys.IoChild, job: Job)
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let frame = talk(mut p,obj([("task",num(job.task)),("run",num(job.run))]))?
+    while field(frame,"op") == "prepare" {
+        let (task,files,inputs) = resolve_project(c,frame)?
+        if int_field(task,"id") != job.task || field(task,"stage") != "Working" { fail unavailable() }
+        let head = member(frame,"head")
+        let prompt = talk(mut p,overlay(inputs,obj([("head",session_head(head))])))?
+        if field(prompt,"op") == "done" { frame = prompt; break }
+        if field(prompt,"op") != "model" { fail unavailable() }
+        let answer = turn(c,mut p,task,head,member(prompt,"request"))?
+        if answer.is_null() {
+            frame = commit_frame(c,mut p,obj([("state",js("refresh"))]))?
+            continue
+        }
+        let access = talk(mut p,obj([("state",js("inputs"))]))?
+        if field(access,"op") != "inputs" { fail unavailable() }
+        let project = field(task,"project")
+        let notify = flag(matrix_names(c).contains(project))
+        if field(access,"state") == "stale" {
+            frame = commit_frame(c,mut p,obj([("state",js("stale")),("notify",notify)]))?
+            continue
+        }
+        if field(access,"state") != "ok" { fail unavailable() }
+        let refs = references(access)?
+        let originals = if field(task,"base").is_empty() { member(projects(c),project) } else { obj([]) }
+        let payload = overlay(answer,obj([
+            ("state",js("answer")),("notify",notify.clone()),("snapshots",tool_inputs(c,task,files,refs)?),
+            ("originals",if originals.is_null() { obj([]) } else { originals })
+        ]))
+        frame = commit_frame(c,mut p,payload)?
+        if field(frame,"op") == "verify" {
+            let revised = member(frame,"task")
+            if field(revised,"base").is_empty() || int_field(revised,"rev") != int_field(task,"rev")+1 ||
+                omit(revised,["rev"]) != omit(task,["rev"]) { fail unavailable() }
+            let report = verify(c,revised,files)?
+            let ready = talk_within(mut p,overlay(report,obj([("notify",notify)])),30)?
+            if ready != obj([("op",js("finalize"))]) { fail unavailable() }
+            frame = commit_frame(c,mut p,obj([("state",js("ready"))]))?
+        }
+        if field(frame,"op") == "history" {
+            frame = commit_frame(c,mut p,obj([("history",js(commit_summary(c,task)?))]))?
+        } else if field(frame,"op") == "scope-request" {
+            let observation = expansion(c,task,files,refs,pick(frame,["paths","reason"])) catch {
+                Problem { message, .. } => obj([("failure",js(message))])
+            }
+            frame = commit_frame(c,mut p,observation)?
+        }
+    }
+    if field(frame,"op") != "done" { fail unavailable() }
+    if toggle(frame,"notify") { Dispatch.wake(false) }
+}
+
+fn work(c: Settings, job: Job)
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let child = launch("${c.root}/relay-worker",[c.db.clone(),"drive"],git_env(c),14400)?
+    drive(c,mut child,job) catch { e => { child.abort(); fail e } }
+    finish(move child)?
+    let row = project_snapshot(c,"run",job.task)?
+    let task = decode_task(field(row,"data"))?
+    if field(task,"stage") == "Working" && int_field(row,"run") == job.run { fail unavailable() }
+}
+
+fn jobs(c: Settings) -> u8 needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if Dispatch.next() is .Some(job) {
+            work(c,job) catch { _ => {
+                let request = obj([("op",js("failed")),("run",num(job.run)),("error",js("WorkerError"))])
+                let _ = interrupt(c,job.task,request) catch { _ => return 1 }
+            } }
+        } else { std.sys.Clock.sleep(std.time.millis(150)) }
+    }
+}

@@ -12,11 +12,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import adapters
 import board_fixture as board
-import clients
-import host
-from clients import Unavailable
+from testsupport import adapters, clients, host
+from testsupport.clients import Unavailable
 
 PARENT, CHILD, CUT, OTHER, TURN = [
     f"00000000-0000-7000-8000-{n:012d}" for n in range(5)

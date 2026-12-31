@@ -9,11 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import git_project
-import host
 from test_ask import REQ, SOURCE
 from test_git_review import replay
 from test_retrieval import action, view
+from testsupport import git_project, host
 
 
 class Cards(unittest.TestCase):

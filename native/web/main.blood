@@ -1,20 +1,13 @@
 namespace web
 
-// Two full skill documents plus metadata, matching library.EDIT_LIMIT.
-const EDIT_LIMIT: u64 = 2 * 256 * 1024 + 4096
-
-// The parent binds one loopback listener. Each worker handles a single
-// connection at a time, with private callback pipes and no HTTP upstream.
-layer Board(move authority: str): http.App needs { std.sys.Stdio } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let routes = post_routes()
-        for i in 0..routes.len() {
-            let (path, _) = routes[i]
-            b.add(.Post, path, i.to_u32())?
-        }
-    }
-    fn handle(mut req: http.Request) -> http.Response {
-        dispatch(req, authority)
+// The pipe listener remains available to the isolated transport fixtures.
+layer Callback: Backend needs { std.sys.Stdio } {
+    fn handle(call: Call, req: http.Request) -> http.Response {
+        exchange(call,req) catch { _ => {
+            // Never replay a lost reply, even after a partial write.
+            std.sys.Stdio.write_out("disconnected\n") catch { _ => return reject(503) }
+            return reject(503)
+        } }
     }
 }
 
@@ -57,7 +50,7 @@ pub fn main() -> u8 {
         defer std.sys.Net.close(move listener) catch { _ => () }
         if (std.sys.Net.local_port(listener) ?? 0u16) != port { return 1 }
         std.sys.Net.set_nonblocking(listener, true) catch { _ => return 1 }
-        provide { Board("127.0.0.1:${port}") } {
+        provide { Callback, Board("127.0.0.1:${port}") } {
             listen(fd) catch { _ => return 1 }
         }
         0

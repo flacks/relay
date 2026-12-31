@@ -8,9 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import git_project
-import host
-import parcel
+from testsupport import git_project, host, parcel
 
 CHANGES = [
     {"path": "src/shipping.blood", "before": "> 5000", "after": ">= 5000"},

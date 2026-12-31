@@ -8,11 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-import adapters
 import board_fixture as board
-import clients
-import host
 from test_retrieval import action, view
+from testsupport import adapters, clients, host
 
 FINISH = {"action": "finish", "summary": "Clock inspected."}
 PAUSE = {"action": "pause", "summary": "Check labels next."}

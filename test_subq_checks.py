@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import isolated_build as checks
+from testsupport import isolated_build as checks
 
 
 class SubqChecks(unittest.TestCase):

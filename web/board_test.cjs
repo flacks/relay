@@ -67,17 +67,10 @@ async function historyRaces(p, tasks) {
     });
   });
 
-  // Await the actual submit handler, including its finally block, without sleeps.
+  // A response for a closed dialog cannot replace a different search.
   await open(1);
   await p.locator("#fields input").fill("decision");
-  await p.evaluate(() => {
-    const form = document.querySelector("#form"),
-      submit = form.onsubmit;
-    form.onsubmit = (event) => {
-      form.onsubmit = submit;
-      window.firstSearch = submit.call(form, event);
-    };
-  });
+  const firstAnswer = p.waitForResponse(site + "/api/history");
   const first = p.waitForRequest(site + "/api/history");
   await button("Search").click();
   assert.equal((await first).postDataJSON().id, 1);
@@ -85,7 +78,7 @@ async function historyRaces(p, tasks) {
   await p.locator('#detail [data-do="back"]').click();
   await open(8);
   late.resolve();
-  await p.evaluate(() => window.firstSearch);
+  await (await firstAnswer).finished();
   assert.equal(await p.locator("#hits").textContent(), "");
   await p.locator("#fields input").fill("decision");
   await button("Search").click();
@@ -99,13 +92,14 @@ async function historyRaces(p, tasks) {
   // The selection begins after the poll has passed its initial guard.
   notes.push("Fresh update");
   const requested = p.waitForRequest(site + "/api/task/8");
-  const poll = p.evaluate(() => refresh(8, { soft: true }));
+  const poll = p.waitForResponse(site + "/api/task/8");
+  await p.clock.fastForward(4100);
   await requested;
   await p
     .locator(".timeline .prose")
     .evaluate((n) => getSelection().selectAllChildren(n));
   gate.resolve();
-  await poll;
+  await (await poll).finished();
   assert.equal(await p.evaluate(() => getSelection().toString()), notes[0]);
   await p.evaluate(() => getSelection().removeAllRanges());
   await p.clock.fastForward(4100);
@@ -164,23 +158,18 @@ async function exercise(browser, engine) {
             guides: [],
           },
         });
-      if (pathname === "/peek/surface.wasm") {
+      if (pathname === "/peek/board.wasm") {
         loads++;
-        if (engine === "browser") return route.abort();
         return route.fulfill({
-          path: path.join(peek, "surface.wasm"),
+          path: path.join(peek, "board.wasm"),
           contentType: "application/wasm",
         });
       }
-      if (/^\/peek\/(abi|trap|render|window)\.js$/.test(pathname))
+      if (/^\/peek\/browser\.js$/.test(pathname))
         return route.fulfill({
           path: path.join(peek, path.basename(pathname)),
         });
-      if (
-        /^\/(theme\.js|mark\.svg|app\.js|providers\.js|style\.css)?$/.test(
-          pathname,
-        )
-      )
+      if (/^\/(theme\.js|mark\.svg|app\.js|style\.css)?$/.test(pathname))
         return route.fulfill({
           path: path.join(__dirname, pathname.slice(1) || "index.html"),
           headers: { "Content-Security-Policy": csp },
@@ -225,7 +214,7 @@ async function exercise(browser, engine) {
   // Drive the real polling callback only after exercising the local filters.
   await p.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
   await p.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
-  const request = p.waitForRequest(site + "/peek/surface.wasm");
+  const request = p.waitForRequest(site + "/peek/board.wasm");
   await p.goto(site);
   await request;
   await p
@@ -293,6 +282,26 @@ async function exercise(browser, engine) {
   assert.ok(await stage.isVisible());
   await rows([1, 8, 3, 4, 5, 6, 7, 10, 2]);
   await historyRaces(p, tasks);
+
+  // A rejected or interrupted request must keep the original text available.
+  let attempts = 0;
+  await p.route(site + "/api/action", (route) => {
+    attempts++;
+    if (attempts === 1)
+      return route.fulfill({ status: 409, json: { error: "Scope changed" } });
+    return route.abort();
+  });
+  await p.locator('#detail [data-do="fork"]').click();
+  const draft = p.locator("#fields textarea");
+  await draft.fill("Keep the draft");
+  await p.locator("#submit").click();
+  await p.locator("#dialog-error").filter({ hasText: "Scope changed" }).waitFor();
+  assert.equal(await draft.inputValue(), "Keep the draft");
+  await p.locator("#submit").click();
+  await p.locator("#dialog-error a").waitFor();
+  assert.equal(await draft.inputValue(), "Keep the draft");
+  assert.equal(attempts, 2);
+  await p.locator('#form [data-do="cancel"]').click();
   assert.deepEqual(errors, []);
   await p.close();
   return trace;
@@ -304,9 +313,8 @@ async function exercise(browser, engine) {
     args: ["--disable-background-networking", "--disable-sync"],
   });
   try {
-    const blood = await exercise(browser, "blood");
-    assert.deepEqual(await exercise(browser, "browser"), blood);
-    console.log("Board projection, refresh and fallback agree.");
+    await exercise(browser, "blood");
+    console.log("Board projection, filtering and refresh races passed.");
   } finally {
     await browser.close();
   }

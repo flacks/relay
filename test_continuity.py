@@ -3,9 +3,9 @@
 import unittest
 
 import board_fixture as board
-import host
 import test_retrieval as fixtures
 from test_retrieval import PROJECT, action, link, view
+from testsupport import host
 
 
 def preview(task):

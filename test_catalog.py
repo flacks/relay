@@ -8,8 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import git_project
-import host
+from testsupport import git_project, host
 
 PIN = "a" * 40
 

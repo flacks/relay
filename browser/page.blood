@@ -1,0 +1,176 @@
+namespace page
+
+// All state lives in one Wasm instance per document. Large API responses
+// arrive as a separate UTF-8 buffer so the browser never parses source data.
+@derive(std.Json)
+struct Signal {
+    op: str
+    id: str = ""
+    name: str = ""
+    value: str = ""
+    checked: bool = false
+    key: str = ""
+    random: Vec<u8> = []
+    hash: str = ""
+    link: str = ""
+    status: u32 = 0
+    width: u32 = 0
+    modal: bool = false
+    hidden: bool = false
+    selecting: bool = false
+    typing: bool = false
+    repeat: bool = false
+    form: str = ""
+    cls: str = ""
+    fields: std.Map<str,str> = std.Map.new<str,str>()
+    meta: std.Map<str,str> = std.Map.new<str,str>()
+}
+
+@derive(std.Json)
+struct Command {
+    op: str
+    at: str = ""
+    value: str = ""
+    key: str = ""
+}
+
+fn emit(mut out: Vec<Command>, op: str, at: str = "", value: str = "", key: str = "") {
+    out.push(Command { op: op.clone(), at: at.clone(), value: value.clone(), key: key.clone() })
+}
+
+fn text(mut out: Vec<Command>, at: str, value: str) { emit(mut out,"text",at,value) }
+fn markup(mut out: Vec<Command>, at: str, move html: str) {
+    out.push(Command { op: "html", at: at.clone(), value: html })
+}
+
+fn flag(mut out: Vec<Command>, at: str, key: str, enabled: bool) {
+    emit(mut out,"flag",at,if enabled { "true" } else { "false" },key)
+}
+
+fn attr(mut out: Vec<Command>, at: str, key: str, value: str) { emit(mut out,"attr",at,value,key) }
+
+fn esc(value: str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+priv struct Page { model: Model, output: str = "" }
+
+@export("open_page")
+pub fn open_page() -> u64 { std.hot.box_new<Page>(Page { model: Model {} }) }
+
+@export("step_page")
+pub fn step_page(handle: u64, event: [u8], data: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Page>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Page>(handle, move s) }
+    let signal = std.json.decode_bytes<Signal>(event) catch { _ => return 0u32 }
+    let commands = Vec.new<Command>()
+    update(mut s.model,signal,data,mut commands)
+    s.output = std.json.encode(commands)
+    s.output.len().to_u32()
+}
+
+@export("read_page")
+pub fn read_page(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Page>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Page>(handle, move s) }
+    let n = s.output.len()
+    if out.len() < n { return 0u32 }
+    for i in 0..n { out[i] = s.output.byte(i) }
+    s.output = ""
+    n.to_u32()
+}
+
+fn field(data: std.Map<str,str>, key: str) -> str {
+    data.get(key) catch { _ => "" }
+}
+
+fn toggle(mut out: Vec<Command>, at: str, name: str, on: bool) {
+    emit(mut out,"class",at,if on { "true" } else { "false" },name)
+}
+
+fn checked(mut out: Vec<Command>, at: str, on: bool) {
+    emit(mut out,"checked",at,if on { "true" } else { "false" })
+}
+
+fn plain(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(t) { return t.clone() }
+    value.encode()
+}
+
+fn get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { _ => .Null }
+}
+
+fn string(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "" }
+    plain(item)
+}
+
+fn html(v: std.json.Value, key: str) -> str { esc(string(v,key)) }
+
+fn num(v: std.json.Value, key: str) -> u64 {
+    let .Some(item) = v.get_view(key) else { return 0u64 }
+    item.as_u64() ?? 0u64
+}
+
+fn enabled(v: std.json.Value, key: str) -> bool {
+    let .Some(item) = v.get_view(key) else { return false }
+    if item.is_bool() { return item.as_bool() ?? false }
+    if item.is_number() { return (item.as_u64() ?? 0u64) > 0 }
+    if item.as_str_view() is .Some(t) { return !t.is_empty() }
+    !item.is_null()
+}
+
+fn values(v: std.json.Value) -> Vec<std.json.Value> {
+    let array = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        for i in 0..items.len() { array.push(items[i].clone()) }
+    }
+    array
+}
+
+fn rows(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(item) = v.get_view(key) else { return [] }
+    values(item)
+}
+
+fn integer(value: str) -> u64 { std.num.parse_u64(value) ?? 0u64 }
+
+fn encode_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+fn encode_num(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+fn encode_flag(on: bool) -> std.json.Value { .Bool { value: on } }
+
+fn shorten(value: str, max: u64 = 9) -> str {
+    if value.len() <= max { return value.clone() }
+    value[0..value.floor_char_boundary(max)].clone()
+}
+
+fn capital(value: str) -> str {
+    let upper = ""
+    for c in value.chars() { upper.push_char(std.text.upper_char(c)) }
+    upper
+}
+
+
+fn component(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+                b == 45 || b == 46 || b == 95 || b == 126 || b == 33 ||
+                b == 39 || b == 40 || b == 41 || b == 42 {
+            out.push(path[i..i+1])
+        } else {
+            let h = b.to_u64() / 16
+            let l = b.to_u64() % 16
+            out.push("%")
+            out.push(hex[h..h+1])
+            out.push(hex[l..l+1])
+        }
+    }
+    out
+}

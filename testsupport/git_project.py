@@ -10,10 +10,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-import isolated_build as blood
-import parcel
 import project_bundle
-import worker_pipe
+from testsupport import isolated_build as blood
+from testsupport import parcel, worker_pipe
 
 DOCS = "Relay docs"
 DOC_PATHS = ("README.md", "peek/README.md")
@@ -77,7 +76,7 @@ def _plan(project, scope, files=()):
     # Only fixed presets and saved identifiers cross this pipe. Project
     # contents and results never enter the plan cache.
     return _review(
-        Path(__file__).parent,
+        Path(__file__).resolve().parents[1],
         "plan",
         {
             "project": project,
@@ -396,7 +395,7 @@ def verify(state, task, files, docs_suite=None):
 
 
 def _review(repo, action, request, *, checkout=None, suite=None):
-    root = Path(__file__).resolve().parent
+    root = Path(__file__).resolve().parents[1]
     binary = root / "relay-git"
     if not binary.is_file():
         binary = root / "build" / "relay-git"

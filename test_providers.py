@@ -17,11 +17,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-import adapters
 import board_fixture as fixture
-import clients
-import host
 from test_codex_rpc import ACCOUNT, MODEL, PARENT, TURN, wire_client
+from testsupport import adapters, clients, host
 
 ALERT = {"ID": "relay-18", "Project": "Relay docs", "Reason": "Review requested"}
 DEVICE = {
@@ -385,7 +383,7 @@ class Providers(unittest.TestCase):
                         self.assertEqual(response.headers["Cache-Control"], "no-store")
             ask.assert_not_called()
 
-    def test_wasm_policy_only_on_board_and_peek_documents(self):
+    def test_wasm_policy_only_on_application_documents(self):
         get = self.http()
         peek = host.DB.parent / "peek"
         peek.mkdir()
@@ -401,8 +399,8 @@ class Providers(unittest.TestCase):
                 ("/?task=1", "text/html", True),
                 ("/peek/", "text/html", True),
                 ("/peek/index.html?open=1", "text/html", True),
-                ("/library/?next=/peek/", "text/html", False),
-                ("/source.html", "text/html", False),
+                ("/library/?next=/peek/", "text/html", True),
+                ("/source.html", "text/html", True),
                 ("/app.js", "text/javascript", False),
                 ("/peek/window.js", "text/javascript", False),
                 ("/peek/surface.wasm", "application/wasm", False),

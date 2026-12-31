@@ -1,0 +1,366 @@
+"""Black-box tests for the shipped board. No provider or sender credentials."""
+
+import concurrent.futures
+import gzip
+import http.client
+import json
+import os
+import select
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+class NativeHost(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.base / "app"
+        self.root.mkdir()
+        binaries = Path(os.getenv("RELAY_NATIVE_DIR", ROOT / "build"))
+        for name in (
+            "host",
+            "peek",
+            "worker",
+            "bridge",
+            "verify",
+            "runner",
+            "http",
+            "git",
+            "skills",
+        ):
+            path = binaries / f"relay-{name}"
+            (self.root / path.name).symlink_to(path)
+        for name in ("relay", "web"):
+            (self.root / name).symlink_to(
+                (binaries if os.getenv("RELAY_NATIVE_DIR") else ROOT) / name
+            )
+        self.db = self.base / "relay.sqlite3"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "LANG": "C.UTF-8",
+            "STATE_DIRECTORY": str(self.base),
+        }
+        self.process = None
+        self.addCleanup(self.stop)
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [self.root / "relay-host", self.root, "0"],
+            cwd=self.root,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            umask=0o022,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.assertTrue(select.select([self.process.stdout], [], [], 15)[0])
+        line = self.process.stdout.readline()
+        self.assertRegex(line, r"^ready [1-9]\d*\n$")
+        self.port = int(line.split()[1])
+
+    def stop(self):
+        if self.process:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+            self.process.stdout.close()
+            self.process = None
+
+    def http(self, path, data=None, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            if data is not None:
+                headers.setdefault("Origin", f"http://127.0.0.1:{self.port}")
+                headers.update({"X-Relay": "1", "Content-Type": "application/json"})
+                raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+                conn.request("POST", path, raw, headers=headers)
+            else:
+                conn.request("GET", path, headers=headers)
+            with conn.getresponse() as response:
+                return response.status, response.headers, response.read()
+        finally:
+            conn.close()
+
+    def api(self, name, data=None, expected=200):
+        status, headers, raw = self.http("/api/" + name, data)
+        self.assertEqual(expected, status, (name, raw[:250]))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        return json.loads(raw)
+
+    def test_relative_state_with_unavailable_optional_library(self):
+        self.env.update(STATE_DIRECTORY=".relative-state", RELAY_LIBRARY="missing")
+        self.start()
+        self.assertIsNone(self.api("settings")["library"])
+        card = self.api(
+            "action", {"op": "add", "project": "Cadence", "text": "Check the timer"}
+        )
+        self.assertEqual(len(card["base"]), 40)
+        self.assertTrue((self.root / ".relative-state/relay.sqlite3").is_file())
+
+    def test_stalled_editor_cannot_block_the_board(self):
+        server = self.enterContext(socket.socket(socket.AF_UNIX))
+        path = str(self.root / "stalled.sock")
+        server.bind(path)
+        server.listen(1)
+        self.env["RELAY_LIBRARY_SOCKET"] = path
+        self.start()
+        self.assertEqual(self.api("settings")["library"], {"count": "…"})
+        self.assertTrue(select.select([server], [], [], 0)[0])
+        self.assertIsInstance(self.api("board"), list)
+
+    def test_private_http_and_asset_cache(self):
+        self.start()
+        for path in ("/", "/style.css", "/app.js"):
+            status, headers, raw = self.http(path, **{"Accept-Encoding": "gzip"})
+            self.assertEqual(status, 200)
+            if headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            self.assertTrue(raw)
+            self.assertEqual(
+                self.http(
+                    path,
+                    **{"Accept-Encoding": "gzip", "If-None-Match": headers["ETag"]},
+                )[0],
+                304,
+            )
+        self.assertEqual(self.db.stat().st_mode & 0o077, 0)
+        self.assertEqual(self.http("/source.html")[0], 409)
+        self.assertEqual(self.http("/library/")[0], 409)
+        self.assertEqual(self.http("/api/board", Host="other.invalid")[0], 403)
+        self.assertEqual(
+            self.http("/api/action", {}, Origin="https://other.invalid")[0], 403
+        )
+        self.assertEqual(
+            self.http("/api/board", **{"Accept-Encoding": "gzip"})[1].get(
+                "Content-Encoding"
+            ),
+            None,
+        )
+        self.assertEqual(self.api("settings")["providers"], self.api("providers"))
+        self.assertEqual(len(self.api("board")), 3)
+        self.assertEqual(len(self.api("peek")["tasks"]), 3)
+
+    def test_writer_queue_terminal_and_restart(self):
+        self.start()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            cards = list(
+                pool.map(
+                    lambda i: self.api(
+                        "action",
+                        {"op": "add", "project": "Sundial", "text": f"check {i}"},
+                    ),
+                    range(12),
+                )
+            )
+        ids = {card["id"] for card in cards}
+        self.assertEqual(len(ids), 12)
+        task = cards[0]
+        request = {"op": "priority", "id": task["id"], "rev": task["rev"]}
+        self.assertTrue(self.api("action", request)["priority"])
+        self.api("action", request, 409)
+        self.assertIn("theme.css", self.api("cli", ["files", str(task["id"])]))
+        self.assertIn(".clock", self.api("cli", ["read", str(task["id"]), "theme.css"]))
+        self.assertEqual(
+            self.api("cli", ["feedback"]), self.api("settings")["guideFeedback"]
+        )
+        before = self.api("board")
+        self.stop()
+        self.start()
+        self.assertEqual(self.api("board"), before)
+
+    def test_lost_launch_can_settle_with_original_executable(self):
+        self.start()
+        task = self.api("board")[0]
+        path = self.root / "relay-worker"
+        binary = path.resolve()
+        path.unlink()
+        # Lose a response *after* committing, then simulate removal of
+        # the worker during a rebuild. Recovery may never start inference.
+        path.write_text(
+            f"""#!/bin/sh
+if [ "$2" = launch ]; then
+  {binary} "$@" >/dev/null || exit 1
+  {shutil.which("unlink")} "$0"
+  echo '{{"runId":-1}}'
+  exit
+fi
+exec {binary} "$@"
+"""
+        )
+        path.chmod(0o700)
+        result = self.api(
+            "action",
+            {
+                "op": "start",
+                "id": task["id"],
+                "rev": task["rev"],
+                "expectedLive": False,
+                "confirm": True,
+            },
+        )
+        self.assertTrue(result["paused"])
+        path.symlink_to(binary)
+        self.assertEqual(self.api(f"task/{task['id']}")["task"], result)
+
+    def test_import_never_seeds_or_recovers(self):
+        message = {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Check the clock."}],
+            },
+        }
+        raw = (json.dumps(message) + "\n").encode()
+        result = subprocess.run(
+            [
+                self.root / "relay-host",
+                self.root,
+                "import",
+                "Sundial",
+                "Clock transcript",
+            ],
+            check=False,
+            input=raw,
+            env=self.env,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"Ready task #1\n")
+        self.start()
+        self.assertEqual(len(self.api("board")), 1)
+        self.assertIn("Check the clock.", json.dumps(self.api("task/1")))
+
+    @unittest.skipUnless(
+        os.getenv("RELAY_TEST_SOURCE"), "Set RELAY_TEST_SOURCE to a reviewed export"
+    )
+    def test_pinned_source_task(self):
+        path = self.base / "relay-source"
+        path.write_bytes(
+            gzip.compress(Path(os.environ["RELAY_TEST_SOURCE"]).read_bytes())
+        )
+        self.env["CREDENTIALS_DIRECTORY"] = str(self.base)
+        self.start()
+        source = self.api("source")
+        self.assertEqual(source["revision"], self.api("settings")["source"])
+        question = {
+            "question": "How is the task history saved?",
+            "revision": source["revision"],
+        }
+        answer = self.api("source/ask", question)
+        self.assertTrue(answer["simulated"])
+        self.assertTrue(answer["sources"])
+        data = {
+            "op": "from-source",
+            "query": question,
+            "refs": [1],
+            "text": "Check history",
+            "key": "00000000-1111-2222-3333-444444444444",
+        }
+        task = self.api("action", data)
+        self.assertEqual(task["stage"], "Ready")
+        self.assertEqual(task["worker"], "strata")
+        self.assertEqual(self.api("action", data)["id"], task["id"])
+        self.api("action", {**data, "refs": [1, 1]}, 409)
+        self.api("source/ask", {**question, "revision": "stale"}, 409)
+
+    def test_matrix_peer_and_retry_keep_one_receipt(self):
+        self.start()
+        self.stop()
+        message = {
+            "ID": "relay-7",
+            "Project": "Relay docs",
+            "Reason": "Review requested",
+        }
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute(
+                "INSERT INTO previews VALUES(7,1,'Matrix',?)", (json.dumps(message),)
+            )
+            db.execute("INSERT INTO matrix_outbox(preview) VALUES(7)")
+            db.commit()
+        path = str(self.base / "matrix.sock")
+        self.env["RELAY_MATRIX_SOCKET"] = path
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(path)
+        listener.listen(5)
+        listener.settimeout(10)
+        calls = []
+        done = threading.Event()
+        device = {
+            "id": "one",
+            "name": "Test",
+            "key": "A" * 43,
+            "state": "approved",
+            "optional": False,
+            "ready": True,
+        }
+
+        def reply():
+            for i in range(4):
+                with listener.accept()[0] as conn, conn.makefile("rb") as stream:
+                    pid = struct.unpack(
+                        "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    )[0]
+                    calls.append((pid, json.loads(stream.readline())))
+                    if i:
+                        body = {"OK": True}
+                        if i < 3:
+                            body["Review"] = {
+                                "version": str(i) * 64,
+                                "devices": [device],
+                            }
+                        conn.sendall(json.dumps(body).encode() + b"\n")
+                if not i:
+                    done.set()
+
+        sender = threading.Thread(target=reply, daemon=True)
+        sender.start()
+        self.start()
+        self.assertTrue(done.wait(5))
+        # The sender has dropped the first response. Wait for the host to
+        # persist its retry and release the Matrix request lock.
+        with closing(sqlite3.connect(self.db)) as db:
+            for _ in range(200):
+                if db.execute(
+                    "SELECT attempts FROM matrix_outbox WHERE preview=7"
+                ).fetchone() == (1,):
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("Missing retry")
+        self.assertEqual(self.api("matrix/devices", {})["version"], "1" * 64)
+        self.api("matrix/approve", b'{"version":"bad","version":"bad"}', 409)
+        self.assertEqual(
+            self.api("matrix/approve", {"version": "1" * 64})["version"], "2" * 64
+        )
+        sender.join(5)
+        self.assertFalse(sender.is_alive())
+        self.assertEqual([pid for pid, _ in calls], [self.process.pid] * 4)
+        self.assertEqual(
+            [row for _, row in calls],
+            [
+                message,
+                {"Action": "devices"},
+                {"Action": "approve", "Version": "1" * 64},
+                message,
+            ],
+        )
+        with closing(sqlite3.connect(self.db)) as db:
+            for _ in range(100):
+                row = db.execute(
+                    "SELECT due FROM matrix_outbox WHERE preview=7"
+                ).fetchone()
+                if row == (None,):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(row, (None,))

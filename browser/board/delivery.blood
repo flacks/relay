@@ -1,0 +1,196 @@
+namespace page
+
+// Keep approvals local to the modal. The board holds only the current
+// version and a digest to avoid replacing unchanged rows during polling.
+struct Delivery {
+    active: bool = false
+    sequence: u64 = 0
+    inflight: str = ""
+    version: str = ""
+    snapshot: str = ""
+    pending: bool = false
+    confirmed: bool = false
+}
+
+fn delivery_panel(s: Model) -> str {
+    let live = s.cfg.matrixProjects.contains(s.item.task.project) && provider_live(s.cfg.providers,selection(s.item.task))
+    let out = "<h3>Matrix alerts</h3>"
+    out.push(if live { "<p>Only the project and reason go to Matrix when a worker needs you.</p>" }
+        else { "<p>New alerts for this assignment stay on the board.</p>" })
+    if !s.cfg.matrixProjects.is_empty() { out.push(btn("matrix","Matrix devices")) }
+    out.push("<h3>Recent activity</h3>")
+    for row in s.item.previews {
+        if string(row,"channel") != "Matrix" {
+            out.push("<section class=\"event\"><strong>${html(row,"channel")} · Preview only</strong><pre>${html(row,"data")}</pre></section>")
+            continue
+        }
+        let alert = std.json.Value.parse(string(row,"data")) catch { _ => continue }
+        let (cls,label) = match string(row,"delivery") {
+            "queued" => ("report","Queued"),
+            "retrying" => ("blocked","Retry pending"),
+            "sent" => ("checks","Sent to Matrix"),
+            _ => ("","Preview only")
+        }
+        out.push("<section class=\"event $cls\"><strong>$label</strong><div class=\"prose\">${html(alert,"Project")} · ${html(alert,"Reason")}</div></section>")
+    }
+    if s.item.previews.is_empty() { out.push("<p>No alerts or memory previews yet.</p>") }
+    out
+}
+
+priv fn device_row(device: std.json.Value) -> str {
+    let state = string(device,"state")
+    let label = match state {
+        "approved" => "Approved", "changed" => "Key changed", "new" => "New", "removed" => "Removed", _ => "Unknown"
+    }
+    let cls = if state == "approved" { "recurring" } else { "removed" }
+    let name = if enabled(device,"name") { html(device,"name") } else { "Unnamed device" }
+    let id = html(device,"id")
+    let out = "<section><div><strong><bdi>$name</bdi></strong><span class=\"$cls\">$label</span></div><code dir=\"ltr\">$id</code>"
+    if state != "removed" {
+        let ready = if enabled(device,"ready") { "Session ready" } else { "Awaiting session" }
+        let optional = if enabled(device,"optional") { " · Optional" } else { "" }
+        out.push("<small>$ready$optional</small>")
+    }
+    let open = if state == "approved" { "" } else { " open" }
+    out.push("<details data-seq=\"$id\"$open><summary>Ed25519 fingerprint</summary><code dir=\"ltr\">${html(device,"key")}</code></details></section>")
+    out
+}
+
+priv fn query_devices(mut d: Delivery, approve: bool, quiet: bool, mut out: Vec<Command>) {
+    if !d.active || !d.inflight.is_empty() { return }
+    if approve && (!d.confirmed || !d.pending || d.version.is_empty()) { return }
+    d.sequence += 1
+    d.inflight = if approve { "matrix-approve:${d.sequence}" } else { "matrix-devices:${d.sequence}" }
+    flag(mut out,"#device-check","disabled",true)
+    flag(mut out,"#device-action","disabled",true)
+    if !quiet {
+        d.confirmed = false
+        checked(mut out,"#device-check",false)
+        flag(mut out,"#matrix-devices .check","hidden",true)
+        text(mut out,"#device-action",if approve { "Approving…" } else { "Checking…" })
+        text(mut out,"#matrix-devices p",if approve { "Confirming device changes…" } else { "Checking Matrix…" })
+    }
+    if approve {
+        request(mut out,d.inflight,"matrix/approve","{\"version\":${std.json.encode(d.version)}}")
+    } else { request(mut out,d.inflight,"matrix/devices","{}") }
+}
+
+priv fn show_devices(mut d: Delivery, e: Signal, data: [u8], mut out: Vec<Command>) {
+    if !d.active || d.inflight != e.id { return }
+    d.inflight = ""
+    flag(mut out,"#device-check","disabled",false)
+    let review = reply(data)
+    let devices = rows(review,"devices")
+    let version = string(review,"version")
+    if !ok(e) || devices.is_empty() || version.len() != 64 {
+        let message = if e.id.starts_with("matrix-approve:") {
+            "Approval unconfirmed. Review the latest devices before trying again."
+        } else { "Couldn’t check Matrix devices. Try again when the sender is available." }
+        d = Delivery { active: true, sequence: d.sequence }
+        text(mut out,"#matrix-devices p",message)
+        text(mut out,"#device-action","Review again")
+        markup(mut out,"#matrix-devices .device-list","")
+        toggle(mut out,"#device-action","primary",false)
+        flag(mut out,"#matrix-devices .check","hidden",true)
+        flag(mut out,"#device-action","disabled",false)
+        return
+    }
+    let snapshot = std.enc.hex_str(std.crypto.sha256(data))
+    let pending = ""
+    let others = ""
+    let optional = false
+    for row in devices {
+        let state = string(row,"state")
+        if state == "new" || state == "changed" { pending.push(device_row(row)) }
+        else { others.push(device_row(row)) }
+        if enabled(row,"optional") { optional = true }
+    }
+    d.pending = !pending.is_empty()
+    d.confirmed = false
+    d.version = version
+    checked(mut out,"#device-check",false)
+    flag(mut out,"#matrix-devices .check","hidden",!d.pending)
+    text(mut out,"#device-action",if d.pending { "Approve changes" } else { "Refresh devices" })
+    flag(mut out,"#device-action","disabled",d.pending)
+    toggle(mut out,"#device-action","primary",d.pending)
+    let status = if d.pending {
+        "Alerts paused for all projects. Compare IDs and fingerprints with your Matrix sessions."
+    } else { "Active devices approved. Refreshes every 30 seconds." }
+    status.push(" Signed-out devices are removed automatically.")
+    if !d.pending && optional { status.push(" Optional devices can join later.") }
+    text(mut out,"#matrix-devices p",status)
+    if snapshot == d.snapshot { return }
+    d.snapshot = snapshot
+    let list = "#matrix-devices .device-list"
+    if !d.pending { emit(mut out,"remember",list,"","device-changes") }
+    pending.push(others)
+    markup(mut out,list,move pending)
+    if d.pending { emit(mut out,"scroll",list,"0") }
+    else { emit(mut out,"restore",list,"","device-changes") }
+}
+
+fn device_event(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) -> bool {
+    let action = field(e.meta,"do")
+    if e.op == "click" && action == "matrix" {
+        if s.delivery.active || s.cfg.matrixProjects.is_empty() { return true }
+        s.delivery.active = true
+        emit(mut out,"append","body",r#"<dialog id="matrix-devices" aria-labelledby="devices-title">
+          <h2 id="devices-title">Matrix devices</h2><p role="status"></p>
+          <div class="device-list"></div>
+          <label class="check" hidden><input id="device-check" type="checkbox" autocomplete="off">I checked these changes in Matrix.</label>
+          <div class="buttons"><button data-do="devices-close">Close</button><button id="device-action" data-do="devices-act" disabled>Checking…</button></div>
+        </dialog>"#)
+        emit(mut out,"open","#matrix-devices")
+        emit(mut out,"interval","","30000","device-checks")
+        query_devices(mut s.delivery,false,false,mut out)
+        return true
+    }
+    if !s.delivery.active { return false }
+    if e.op == "click" && action == "devices-close" {
+        emit(mut out,"close","#matrix-devices")
+    } else if e.op == "close" && e.id == "matrix-devices" {
+        emit(mut out,"timer","","0","device-checks")
+        emit(mut out,"detach","#matrix-devices")
+        s.delivery = Delivery { sequence: s.delivery.sequence }
+    } else if e.op == "change" && e.id == "device-check" {
+        if s.delivery.pending && s.delivery.inflight.is_empty() {
+            s.delivery.confirmed = e.checked
+            flag(mut out,"#device-action","disabled",!e.checked)
+        }
+    } else if e.op == "click" && action == "devices-act" {
+        let approve = s.delivery.pending
+        query_devices(mut s.delivery,approve,false,mut out)
+    } else if e.op == "timer" && e.id == "device-checks" {
+        if !e.hidden && !s.delivery.confirmed && !s.delivery.version.is_empty() {
+            query_devices(mut s.delivery,false,true,mut out)
+        }
+    } else if e.op == "response" && e.id == s.delivery.inflight && !e.id.is_empty() {
+        show_devices(mut s.delivery,e,data,mut out)
+    } else { return false }
+    true
+}
+
+test "device approvals are explicit, versioned and forgotten on close" {
+    let s = Model {}
+    s.cfg.matrixProjects.push("demo")
+    let out = Vec.new<Command>()
+    let event = Signal { op: "click" }
+    event.meta.insert("do","matrix")
+    assert device_event(mut s,event,[],mut out)
+    assert !s.delivery.inflight.is_empty()
+    let payload = r#"{"version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","devices":[{"name":"<em>Tablet</em>","state":"changed","key":"sample","id":"device"}]}"#
+    let complete = Signal { op: "response", id: s.delivery.inflight.clone(), status: 200 }
+    assert device_event(mut s,complete,payload,mut out)
+    assert s.delivery.pending && !s.delivery.confirmed
+    assert out[out.len()-2].value.contains("&lt;em&gt;Tablet&lt;/em&gt;")
+    event.meta.insert("do","devices-act")
+    assert device_event(mut s,event,[],mut out) && s.delivery.inflight.is_empty()
+    let check = Signal { op: "change", id: "device-check", checked: true }
+    assert device_event(mut s,check,[],mut out)
+    assert device_event(mut s,Signal { op: "timer", id: "device-checks" },[],mut out) && s.delivery.inflight.is_empty()
+    assert device_event(mut s,event,[],mut out) && s.delivery.inflight.starts_with("matrix-approve:")
+    assert out[out.len()-1].value.contains(s.delivery.version)
+    assert device_event(mut s,Signal { op: "close", id: "matrix-devices" },[],mut out)
+    assert s.delivery.version.is_empty() && !s.delivery.active
+    assert !device_event(mut s,complete,payload,mut out)
+}

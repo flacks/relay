@@ -1,0 +1,638 @@
+namespace page
+
+// Paths, case choices and search results are local to this task revision.
+struct Explorer {
+    file: str = ""
+    line: u64 = 0
+    query: str = ""
+    closed: std.Map<str,bool> = std.Map.new<str,bool>()
+    selected: i64 = -1
+    history: std.json.Value = .Null
+    pending: str = ""
+    sequence: u64 = 0
+}
+
+fn source_label(rev: str) -> str { "Source <code title=\"${esc(rev)}\">${short_id(rev)}</code>" }
+
+fn docs_note(rev: str) -> str {
+    "<p>${source_label(rev)} · <code>README.md</code> and <code>peek/README.md</code>. Relay checks Markdown without running project code. The original checkout stays unchanged.</p>"
+}
+
+fn file_scope(scope: std.json.Value) -> bool {
+    let id = string(scope,"id")
+    id.starts_with("files-") || id.starts_with("ranges-")
+}
+
+fn range_scope(scope: std.json.Value) -> bool {
+    let id = string(scope,"id")
+    id == "context" || id.starts_with("expanded-") || id.starts_with("ranges-")
+}
+
+fn repository_access(scope: std.json.Value, choosing: bool = false) -> str {
+    let repo = get(scope,"repository")
+    if repo.is_null() { return "" }
+    let paths = rows(repo,"files")
+    let count = paths.len()
+    let label = if count == 1 { "file" } else { "files" }
+    let bytes = num(repo,"bytes")
+    let size = bytes / 1024 + (if bytes % 1024 == 0 { 0u64 } else { 1u64 })
+    let out = "<div class=\"repository-access\">"
+    if choosing {
+        out.push("<label class=\"check\"><input type=\"checkbox\" name=\"repository\" value=\"${html(repo,"version")}\"> Allow read-only repository access</label>")
+    } else { out.push("<strong>Read-only repository access</strong>") }
+    out.push("<details data-seq=\"repository-files\"><summary>$count $label · $size KiB</summary><div>")
+    for path in paths { out.push("<code>${esc(plain(path))}</code>") }
+    out.push("</div></details><div>")
+    out.push(if choosing { "If enabled, the" } else { "The" })
+    out.push(" worker can list and search these files after you confirm the run. Paths and requested excerpts go to the selected provider. Forks keep this access.</div>")
+    let key = string(scope,"id")
+    if range_scope(scope) || file_scope(scope) || key == "markdown" || key == "navigation" {
+        out.push("<div>After reading a file, the worker can request edit access. Adding files to the task copy requires separate approval.</div>")
+    }
+    if !range_scope(scope) { out.push("<div>To leave room for results, editable files and paths can total 11,000 UTF-8 bytes.</div>") }
+    out.push("</div>")
+    out
+}
+
+fn scope_info(scope: std.json.Value, choosing: bool = false) -> str {
+    let files = rows(scope,"files")
+    let out = "<div class=\"scope-info\"><div class=\"scope-files\">Editable"
+    for path in files { out.push(" <code>${esc(plain(path))}</code>") }
+    out.push("</div><div>")
+    if !file_scope(scope) { out.push("Checks · ") }
+    out.push(html(scope,"checks"))
+    out.push("</div>")
+    if range_scope(scope) {
+        out.push("<div>Editable files and paths share a 128 KiB limit. The worker can change only exact text on lines it read in full during this run.</div><div>")
+        out.push("The model receives file paths, requested excerpts and tool results alongside task context. Each prompt fits 20,000 bytes.")
+        if !enabled(scope,"repository") { out.push(" Other project files stay local.") }
+    } else if enabled(scope,"repository") {
+        out.push("<div>The model receives the editable files and task context.")
+    } else {
+        let subject = if files.len() == 1 { "this file" } else { "these files" }
+        out.push("<div>The model sees only $subject and task context. Other project files stay local.")
+    }
+    out.push(if file_scope(scope) { " Relay skips builds and test runs.</div>" } else { " Relay runs the build and checks in isolation.</div>" })
+    out.push(repository_access(scope,choosing))
+    out.push("</div>")
+    out
+}
+
+fn scope_note(rev: str, scope: std.json.Value, choosing: bool = false) -> str {
+    "<div class=\"scope-title\"><strong>${html(scope,"label")}</strong><span>${source_label(rev)}</span></div>${scope_info(scope,choosing)}"
+}
+
+fn code_scope(s: Model, rev: str = "") -> str {
+    if s.item.scope.is_null() { return "" }
+    let title = if rev.is_empty() { "Edit scope" } else { source_label(rev) }
+    "<details class=\"code-scope\" data-seq=\"code-scope\"><summary>$title · ${html(s.item.scope,"label")}</summary>${scope_info(s.item.scope)}</details>"
+}
+
+// A case compares two recorded outputs. No project code or diagram script
+// runs in the browser. Measurements must agree on input, order and paths.
+priv fn sample_changed(before: std.json.Value, after: std.json.Value, files: std.Map<str,str>) -> Option<bool> {
+    let .Some(input) = get(before,"input").as_str() else { return .None }
+    if get(after,"input").as_str() != .Some(input) { return .None }
+    let base = rows(before,"values")
+    let values = rows(after,"values")
+    if base.is_empty() || base.len() != values.len() { return .None }
+    let changed = false
+    for i in 0..base.len() {
+        let .Some(path) = get(values[i],"path").as_str() else { return .None }
+        if !files.contains(path) || get(base[i],"path") != get(values[i],"path") ||
+            get(base[i],"label") != get(values[i],"label") { return .None }
+        let .Some(was) = get(base[i],"actual").as_str() else { return .None }
+        let .Some(now) = get(values[i],"actual").as_str() else { return .None }
+        if was != now { changed = true }
+    }
+    .Some(changed)
+}
+
+priv fn review_view(review: std.json.Value, files: std.Map<str,str>, selected: i64 = -1, direction: i64 = 0) -> Review {
+    let before = rows(review,"before")
+    let tests = rows(review,"tests")
+    let checks = Vec.new<Check>()
+    for i in 0..tests.len() {
+        let base = if i < before.len() { before[i].clone() } else { std.json.Value.Null }
+        let change = sample_changed(get(base,"sample"),get(tests[i],"sample"),files)
+        checks.push(Check {
+            pass: enabled(tests[i],"pass"), skipped: enabled(tests[i],"skipped"),
+            basePass: enabled(base,"pass"), baseSkipped: enabled(base,"skipped"),
+            sample: change.is_some(), changed: change ?? false
+        })
+    }
+    let req = ReviewRequest { op: "review", checks, selected, direction }
+    review_projection(std.json.encode(req)) ?? Review {}
+}
+
+fn result_card(review: std.json.Value) -> str {
+    let passed = enabled(review,"passed")
+    let commit = string(review,"commit")
+    let note = if passed { "Read-only check" } else { "No commit created" }
+    if !commit.is_empty() {
+        let fixed = review_view(review,std.Map.new<str,str>()).fixed
+        note = "Commit ${short_id(commit)}"
+        if fixed > 0 { note.push(" · $fixed fixed") }
+    }
+    let cls = if passed { "" } else { "failure" }
+    let icon = if passed { ico("done") } else { ico("error") }
+    let link = btn("tab","View changes →","","Changes")
+    "<div class=\"checked result $cls\">$icon<div><strong>${html(review,"summary")}</strong>$note</div>$link</div>"
+}
+
+priv fn sorted_files(item: Item) -> Vec<str> {
+    let names = item.files.keys()
+    names.sort()
+    names
+}
+
+priv fn file_id(files: Vec<str>, name: str) -> str {
+    for i in 0..files.len() { if files[i] == name { return "$i" } }
+    ""
+}
+
+priv struct FileDiff { jump: str, patch: str }
+
+priv fn git_diff(files: Vec<str>, name: str, diff: str, index: u64) -> FileDiff {
+    let lines = diff.split("\n")
+    let body = ""
+    let plus = 0u64
+    let minus = 0u64
+    for i in 0..lines.len() {
+        if i < 4 || (i+1 == lines.len() && lines[i].is_empty()) { continue }
+        let cls = ""
+        if lines[i].starts_with("@@") { cls = "hunk" }
+        else if lines[i].starts_with("+") { plus += 1; cls = "ins" }
+        else if lines[i].starts_with("-") { minus += 1; cls = "del" }
+        body.push("<span class=\"$cls\">${esc(lines[i])}</span>")
+    }
+    let counts = "<span class=\"added\">+$plus</span><span class=\"removed\">−$minus</span>"
+    let path = esc(name)
+    let id = file_id(files,name)
+    let label = "${ico("file")}$path"
+    let link = if id.is_empty() { label.clone() } else { btn("file",label,"path-link",id) }
+    let jump = btn("jump","<span>${ico("jump")}$path</span>$counts","","patch-$index")
+    let patch = "<section id=\"patch-$index\" aria-label=\"$path\" tabindex=\"-1\" class=\"patch\"><div class=\"path\">$link$counts</div><pre>$body</pre></section>"
+    FileDiff { jump, patch }
+}
+
+
+priv fn draw_case(item: Item, index: u64) -> str {
+    let before = rows(item.review,"before")
+    let tests = rows(item.review,"tests")
+    if index >= before.len() || index >= tests.len() { return "" }
+    let sample = get(tests[index],"sample")
+    let base = rows(get(before[index],"sample"),"values")
+    let change = rows(sample,"values")
+    let names = sorted_files(item)
+    let wide = false
+    let fields = ""
+    if change.len() != base.len() { return "" }
+    for i in 0..change.len() {
+        let value = change[i].clone()
+        let path = string(value,"path")
+        let id = file_id(names,path)
+        if id.is_empty() { return "" }
+        let was = string(base[i],"actual")
+        let now = string(value,"actual")
+        let expected = string(value,"expected")
+        if was.len() > 10 || now.len() > 10 { wide = true }
+        let prev = if was == expected { "" } else { "removed" }
+        let cls = if now != expected { "removed" } else if was == now { "" } else { "added" }
+        fields.push("<button data-do=\"file\" data-id=\"$id\" title=\"Open ${esc(path)}\"><span>${html(value,"label")}${ico("file")}</span>")
+        fields.push("<span class=\"pair\"><b class=\"$prev\">${esc(was)}</b><span class=\"arrow\">→</span><b class=\"$cls\">${esc(now)}</b></span>")
+        if now != expected { fields.push("<small>Expected ${esc(expected)}</small>") }
+        fields.push("</button>")
+    }
+    let cls = if wide { " wide" } else { "" }
+    let target = if enabled(item.review,"commit") { "Commit" } else { "Task copy" }
+    "<div class=\"sample-in\"><span>${html(sample,"label")}</span><b>${html(sample,"input")}</b></div><div class=\"sample-out$cls\">$fields</div><small>Base → $target</small>"
+}
+
+priv fn case_view(item: Item, view: Review) -> str {
+    if view.cases.is_empty() || view.index < 0 { return "" }
+    let tests = rows(item.review,"tests")
+    let options = ""
+    for i in 0..view.cases.len() {
+        let choice = if i.to_i64() == view.index { " selected" } else { "" }
+        options.push("<option value=\"$i\"$choice>${html(tests[view.cases[i]],"name")}</option>")
+    }
+    let body = draw_case(item,view.cases[view.index.to_u64()])
+    let out = "<section class=\"walkthrough\"><div class=\"case-head\"><strong>Test cases</strong><div>"
+    out.push("<button data-do=\"step\" data-id=\"-1\" aria-label=\"Previous case\">${ico("back")}</button>")
+    out.push("<select aria-label=\"Test case\" id=\"case-picker\">$options</select>")
+    out.push("<button data-do=\"step\" data-id=\"1\" aria-label=\"Next case\">${ico("back")}</button></div></div>")
+    out.push("<div class=\"case-body\" aria-live=\"polite\">$body</div></section>")
+    out
+}
+
+priv fn revisions(task: Task, commit: str) -> str {
+    let summary = "<details class=\"revisions\" data-seq=\"revisions\"><summary>${ico("commit")}"
+    let lines = Vec.new<str>()
+    for (label,oid) in [("Source",task.sourceRev.clone()),("Base",task.base.clone()),("Commit",commit.clone())] {
+        if label != "Base" && oid.is_empty() { continue }
+        if !lines.is_empty() { summary.push(" → ") }
+        summary.push("<span>$label <code>${short_id(oid)}</code></span>")
+        let pad = if label == "Base" { "    " } else { "  " }
+        lines.push("$label$pad${esc(oid)}")
+    }
+    summary.push("</summary><pre>${std.text.join(lines,"\n")}</pre></details>")
+    summary
+}
+
+priv fn full_revision(oid: str) -> bool {
+    if oid.len() != 40 { return false }
+    for i in 0..40 {
+        let b = oid.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn review_index(item: Item, files: Vec<FileDiff>, view: Review) -> str {
+    let counts = Vec.new<str>()
+    if view.passed > 0 { counts.push("${view.passed} passed") }
+    if !view.failures.is_empty() { counts.push("${view.failures.len()} failed") }
+    if view.skipped > 0 { counts.push("${view.skipped} skipped") }
+    let passed = enabled(item.review,"passed")
+    let approved = item.task.stage == "Done" && item.task.edit && passed && enabled(item.review,"diff") &&
+        item.task.commit == string(item.review,"commit") && full_revision(item.task.commit)
+    let icon = if passed { ico("done") } else { ico("error") }
+    let cls = if passed { "added" } else { "removed" }
+    let out = "<div class=\"review-actions\">"
+    out.push(btn("jump","$icon${std.text.join(counts," · ")}",cls,"checks"))
+    if approved {
+        out.push("<a href=\"/api/patch/${item.task.id}/${item.task.commit}\" download>${ico("download")}Download patch</a>")
+    }
+    out.push("</div>")
+    if approved && item.task.parent > 0 {
+        out.push("<small>This patch covers only changes since base <code>${short_id(item.task.base)}</code>.</small>")
+    }
+    if !view.failures.is_empty() {
+        let tests = rows(item.review,"tests")
+        let failed = Vec.new<str>()
+        for index in view.failures { failed.push(html(tests[index],"name")) }
+        out.push("<p class=\"failed-checks\">Failed · ${std.text.join(failed,", ")}</p>")
+    }
+    if files.len() > 1 {
+        out.push("<div class=\"review-index\" role=\"group\" aria-label=\"Jump to a changed file\">")
+        for file in files { out.push(file.jump) }
+        out.push("</div>")
+    }
+    out
+}
+
+priv fn verdict(check: std.json.Value) -> str {
+    if enabled(check,"skipped") || check.is_null() { return "<span class=\"skipped\">Skipped</span>" }
+    if enabled(check,"pass") { return "<span class=\"added\">${ico("check")}Pass</span>" }
+    "<span class=\"removed\">${ico("close")}Fail</span>"
+}
+
+priv fn compare_rows(item: Item) -> str {
+    let title = if enabled(item.review,"suite") { html(item.review,"suite") } else { "Timer tests" }
+    let target = if enabled(item.review,"commit") { "Commit" } else { "Task copy" }
+    let out = "<div class=\"compare\" id=\"checks\" tabindex=\"-1\"><h3>$title</h3><small>Base</small><small>$target</small>"
+    let tests = rows(item.review,"tests")
+    let before = rows(item.review,"before")
+    let details = Vec.new<str>()
+    for i in 0..tests.len() {
+        let base = if i < before.len() { before[i].clone() } else { std.json.Value.Null }
+        let name = html(tests[i],"name")
+        out.push("<div class=\"name\">$name</div>${verdict(base)}${verdict(tests[i])}")
+        details.push("$name\n  Base    ${html(base,"detail")}\n  Result  ${html(tests[i],"detail")}")
+    }
+    let label = if file_scope(item.scope) { "Check details" } else { "Test output" }
+    out.push("</div><details data-seq=\"test-log\" class=\"test-log\"><summary>$label</summary><pre>${std.text.join(details,"\n\n")}</pre></details>")
+    out
+}
+
+fn changes(s: Model) -> str {
+    let out = revisions(s.item.task,string(s.item.review,"commit"))
+    out.push(code_scope(s))
+    if file_scope(s.item.scope) { out.push("<p>Static checks only. Run the project tests before merging.</p>") }
+    let snapshot = "<p>${btn("tab","Browse files","","Files")}</p>"
+    if s.item.review.is_null() {
+        out.push(snapshot)
+        if !s.item.scope.is_null() { return out }
+        if !s.item.task.sourceRev.is_empty() { out.push(docs_note(s.item.task.sourceRev)) }
+        else {
+            out.push("<p>Relay compares this copy with the base in a temporary Git worktree when the worker finishes. Only an edited copy that passes every test gets a local commit.</p>")
+        }
+        return out
+    }
+    let files = Vec.new<FileDiff>()
+    if enabled(s.item.review,"diff") {
+        let names = sorted_files(s.item)
+        for patch in rows(s.item.review,"patches") {
+            files.push(git_diff(names,string(patch,"path"),string(patch,"diff"),files.len()))
+        }
+        if files.is_empty() && !names.is_empty() {
+            files.push(git_diff(names,names[0],string(s.item.review,"diff"),0))
+        }
+    }
+    let view = review_view(s.item.review,s.item.files,s.explorer.selected)
+    out.push(review_index(s.item,files,view))
+    out.push(case_view(s.item,view))
+    if files.is_empty() { out.push(snapshot) }
+    for file in files { out.push(file.patch) }
+    out.push(compare_rows(s.item))
+    out
+}
+
+
+// Map a lowercase byte position back to the original UTF-8 boundary.
+// Case changes may change the byte count even before the match.
+priv fn original_byte(line: str, at: u64) -> u64 {
+    let original = 0u64
+    let folded = 0u64
+    while original < line.len() && folded < at {
+        let size = std.text.decode_char(line,original).len
+        folded += std.text.lower(line[original..original+size]).len()
+        original += size
+    }
+    original
+}
+
+priv fn mark_match(line: str, query: str) -> str {
+    if query.is_empty() { return esc(line) }
+    let lower = std.text.lower(line)
+    let at = lower.find(query) catch { _ => return esc(line) }
+    let start = original_byte(line,at)
+    let end = original_byte(line,at+query.len())
+    "${esc(line[0..start].clone())}<mark>${esc(line[start..end].clone())}</mark>${esc(line[end..line.len()].clone())}"
+}
+
+priv fn file_range(item: Item, path: str) -> std.json.Value {
+    for span in rows(item.investigation,"ranges") {
+        if string(span,"name") == path { return span.clone() }
+    }
+    .Null
+}
+
+priv fn first_line(span: std.json.Value) -> u64 {
+    let n = num(span,"first")
+    if n > 0 { n } else { 1u64 }
+}
+
+priv fn file_hits(item: Item, index: u64, path: str, query: str) -> str {
+    if query.is_empty() { return "" }
+    let first = first_line(file_range(item,path))
+    let body = item.files.get(path) catch { _ => return "" }
+    let lines = body.split("\n")
+    let out = ""
+    let count = 0u64
+    for i in 0..lines.len() {
+        if !std.text.lower(lines[i]).contains(query) { continue }
+        let label = "<span>${first+i}</span><code>${mark_match(lines[i],query)}</code>"
+        out.push(btn("file",label,"hit","$index-${i+1}"))
+        count += 1
+        if count == 6 { break }
+    }
+    out
+}
+
+priv fn file_rows(s: Model) -> str {
+    let query = std.text.lower(s.explorer.query.trim())
+    let files = sorted_files(s.item)
+    let changed = Vec.new<str>()
+    for patch in rows(s.item.review,"patches") { changed.push(string(patch,"path")) }
+    let groups = std.Map.new<str,Vec<str>>()
+    let dirs = Vec.new<str>()
+    for i in 0..files.len() {
+        let path = files[i].clone()
+        let slash = 0u64
+        for j in 0..path.len() { if path.byte(j) == 47 { slash = j+1 } }
+        let dir = path[0..slash].clone()
+        let name = if query.is_empty() { path[slash..path.len()].clone() } else { path.clone() }
+        let found = file_hits(s.item,i,path,query)
+        if !query.is_empty() && found.is_empty() && !std.text.lower(name).contains(query) { continue }
+        let note = if s.item.readonly.contains(path) { "Read only" } else if changed.contains(path) { "Changed" } else { "" }
+        let label = "${ico("file")}<span>${mark_match(name,query)}</span><small>$note</small>"
+        let row = btn("file",label,"entry","$i")
+        row.push(found)
+        if !groups.contains(dir) { dirs.push(dir.clone()) }
+        let entries = groups.get(dir) ?? Vec.new<str>()
+        entries.push(row)
+        groups.insert(dir,entries)
+    }
+    if dirs.is_empty() { return "<p>No matching files or lines.</p>" }
+    let out = ""
+    for dir in dirs {
+        let .Some(entries) = groups.get_view(dir) else { continue }
+        let nested = !dir.is_empty() && query.is_empty()
+        if nested {
+            let closed = s.explorer.closed.get(dir) ?? false
+            let arrow = if closed { "▸" } else { "▾" }
+            let label = "$arrow${ico("folder")}${esc(dir)}<small>${entries.len()}</small>"
+            out.push(btn("folder",label,"folder",dir))
+            if closed { continue }
+        }
+        let cls = if nested { "nested" } else { "" }
+        out.push("<div class=\"$cls\">")
+        for entry in entries { out.push(entry) }
+        out.push("</div>")
+    }
+    out
+}
+
+priv fn open_file(s: Model, path: str, body: str, back: str) -> str {
+    let span = file_range(s.item,path)
+    let first = first_line(span)
+    let revision = string(s.item.investigation,"revision")
+    let note = if s.item.readonly.contains(path) { "Read only" } else { "Task copy" }
+    let out = "<div class=\"file-bar\">$back<strong>${esc(path)}</strong><small>$note</small></div>"
+    if !span.is_null() && !revision.is_empty() && s.cfg.source == .Some(revision.clone()) {
+        let dest = component(string(span,"path"))
+        let last = num(span,"last")
+        let url = "/source.html#${component(revision)}/file/$dest/$first-$last"
+        out.push("<a class=\"open-source\" href=\"${esc(url)}\" target=\"_blank\" rel=\"noopener\">Open in source map ↗</a>")
+    }
+    let query = std.text.lower(s.explorer.query.trim())
+    let lines = body.split("\n")
+    out.push("<pre class=\"code-view\">")
+    for i in 0..lines.len() {
+        if span.is_null() && i+1 == lines.len() && lines[i].is_empty() { break }
+        if i > 0 { out.push("\n") }
+        let cls = if i+1 == s.explorer.line { "focus-line" } else { "" }
+        let content = if lines[i].is_empty() { " " } else { mark_match(lines[i],query) }
+        out.push("<span data-line=\"${first+i}\" class=\"$cls\">$content</span>")
+    }
+    out.push("</pre>")
+    out
+}
+
+fn files_panel(s: Model) -> str {
+    let back = btn("tree","${ico("back")}Files")
+    if s.item.files.get_view(s.explorer.file) is .Some(body) {
+        return open_file(s,s.explorer.file,body,back)
+    }
+    if !s.explorer.history.is_null() {
+        let out = "<div class=\"file-bar\">$back<strong>Git history</strong></div>"
+        out.push("<p>Latest commits on this task’s revision.</p><div class=\"git-list\">")
+        for row in values(s.explorer.history) {
+            let oid = string(row,"oid")
+            let paths = Vec.new<str>()
+            for path in rows(row,"paths") { paths.push(esc(plain(path))) }
+            out.push("<details data-seq=\"git-${esc(oid)}\"><summary><code>${short_id(oid)}</code> ${html(row,"title")}</summary>")
+            out.push("<pre>${esc(oid)}\n\n${std.text.join(paths,"\n")}</pre></details>")
+        }
+        out.push("</div>")
+        return out
+    }
+    let query = esc(s.explorer.query)
+    let out = "<div class=\"file-bar\"><input type=\"search\" id=\"code-search\" aria-label=\"Find a file or code\" placeholder=\"Find a file or code…\" maxlength=\"100\" value=\"$query\">"
+    if !s.item.task.base.is_empty() { out.push(btn("commits","${ico("commit")}History")) }
+    out.push("</div><div id=\"file-rows\">${file_rows(s)}</div>")
+    out
+}
+
+priv fn show_files(mut s: Model, mut out: Vec<Command>) {
+    s.explorer.pending = ""
+    s.tab = "Files"
+    reading(mut s,true,mut out)
+    detail(mut s,mut out)
+    bookmark(s,mut out)
+    if s.explorer.line > 0 { emit(mut out,"jump",".focus-line","nearest") }
+}
+
+priv fn choose_case(mut s: Model, selected: i64, direction: i64, mut out: Vec<Command>) {
+    let view = review_view(s.item.review,s.item.files,selected,direction)
+    if view.index < 0 { return }
+    s.explorer.selected = view.index
+    emit(mut out,"value","#case-picker","${view.index}")
+    markup(mut out,".case-body",draw_case(s.item,view.cases[view.index.to_u64()]))
+}
+
+fn review_event(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) -> bool {
+    if e.op == "input" && e.id == "code-search" {
+        s.explorer.query = e.value.clone()
+        s.explorer.pending = ""
+        markup(mut out,"#file-rows",file_rows(s))
+        return true
+    }
+    if e.op == "change" && e.id == "case-picker" {
+        choose_case(mut s,integer(e.value).to_i64(),0,mut out)
+        return true
+    }
+    if e.op == "response" && e.id.starts_with("commits:") {
+        if s.tab != "Files" || s.explorer.pending != e.id { return true }
+        s.explorer.pending = ""
+        let commits = reply(data)
+        if !ok(e) || !(commits is .List { .. }) {
+            say(mut out,problem(data))
+            return true
+        }
+        s.explorer.history = commits
+        s.explorer.file = ""
+        s.explorer.line = 0
+        show_files(mut s,mut out)
+        return true
+    }
+    if e.op != "click" { return false }
+    let id = field(e.meta,"id")
+    match field(e.meta,"do") {
+        "step" => {
+            let direction = if id == "-1" { -1i64 } else { 1i64 }
+            let current = s.explorer.selected
+            choose_case(mut s,current,direction,mut out)
+        },
+        "jump" => {
+            if id != "checks" {
+                if !id.starts_with("patch-") { return false }
+                let index = std.num.parse_u64(id[6..id.len()]) catch { _ => return false }
+                if id != "patch-$index" { return false }
+            }
+            emit(mut out,"focus","#$id")
+            emit(mut out,"jump","#$id","start")
+        },
+        "file" => {
+            let parts = id.split("-")
+            let files = sorted_files(s.item)
+            if parts.is_empty() || parts.len() > 2 { return true }
+            let index = std.num.parse_u64(parts[0]) catch { _ => return true }
+            if index >= files.len() { return true }
+            if e.cls.split(" ").contains("citation") { s.explorer.query = "" }
+            s.explorer.file = files[index].clone()
+            s.explorer.line = if parts.len() == 2 { integer(parts[1]) } else { 0u64 }
+            s.explorer.history = .Null
+            show_files(mut s,mut out)
+        },
+        "folder" => {
+            let closed = s.explorer.closed.get(id) ?? false
+            s.explorer.closed.insert(id,!closed)
+            markup(mut out,"#file-rows",file_rows(s))
+        },
+        "tree" => {
+            s.explorer.file = ""
+            s.explorer.line = 0
+            s.explorer.history = .Null
+            show_files(mut s,mut out)
+        },
+        "commits" => {
+            s.explorer.sequence += 1
+            let tid = s.item.task.id
+            s.explorer.pending = "commits:$tid:${s.epoch}:${s.explorer.sequence}"
+            request(mut out,s.explorer.pending,"commits/$tid")
+        },
+        _ => return false
+    }
+    true
+}
+
+
+test "a walkthrough only compares matched measurements in this task" {
+    let files = std.Map.new<str,str>()
+    files.insert("count.blood","")
+    let base = std.json.Value.parse(r#"{"input":"12","values":[{"path":"count.blood","label":"Count","actual":"1"}]}"#)?
+    let changed = std.json.Value.parse(r#"{"input":"12","values":[{"path":"count.blood","label":"Count","actual":"2"}]}"#)?
+    assert sample_changed(base,base,files) == .Some(false)
+    assert sample_changed(base,changed,files) == .Some(true)
+    assert sample_changed(base,changed,std.Map.new<str,str>()) == .None
+    let different = std.json.Value.parse(r#"{"input":"13","values":[{"path":"count.blood","label":"Count","actual":"2"}]}"#)?
+    assert sample_changed(base,different,files) == .None
+}
+
+test "patch download requires an accepted edit bound to the reviewed commit" {
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+    let s = Model {}
+    s.item.task = Task { id: 7, edit: true, stage: "Review", commit: commit.clone() }
+    s.item.files.insert("a.md","new\n")
+    s.item.review = std.json.Value.parse(r#"{
+        "commit":"0123456789abcdef0123456789abcdef01234567",
+        "passed":true,"diff":"diff\nindex\n--- a\n+++ b\n@@ -1 +1 @@\n-<old>\n+new\n",
+        "tests":[{"name":"<test>","pass":true}],"before":[{"pass":false}]
+    }"#)?
+    let view = changes(s)
+    assert !view.contains("/api/patch/") && view.contains("−1") && view.contains("+1")
+    assert view.contains("&lt;old&gt;") && view.contains("&lt;test&gt;")
+    assert result_card(s.item.review).contains("1 fixed")
+    s.item.task.stage = "Done"
+    assert changes(s).contains("/api/patch/7/$commit")
+    s.item.task.commit = "1123456789abcdef0123456789abcdef01234567"
+    assert !changes(s).contains("/api/patch/")
+}
+
+test "file search respects excerpts, escapes markup and limits hit count" {
+    let s = Model {}
+    s.item.files.insert("sample","before\n<Café>\nCafé\nCafé\nCafé\nCafé\nCafé\nCafé")
+    s.item.investigation = std.json.Value.parse(r#"{"ranges":[{"name":"sample","first":20,"last":27,"path":"a/café.md"}],"revision":"abc"}"#)?
+    s.item.readonly.push("sample")
+    s.explorer.query = "café"
+    let hits = files_panel(s)
+    assert hits.contains("Read only") && hits.contains("<span>21</span>")
+    assert hits.contains("&lt;<mark>Café</mark>&gt;") && !hits.contains("<span>27</span>")
+    s.explorer.file = "sample"
+    s.explorer.line = 2
+    let stale = files_panel(s)
+    assert !stale.contains("Open in source map") && stale.contains("data-line=\"21\" class=\"focus-line\"")
+    s.cfg.source = .Some("abc")
+    assert files_panel(s).contains("/source.html#abc/file/a%2Fcaf%C3%A9.md/20-27")
+}
+
+test "read-only sharing is opt-in even when a repository is available" {
+    let scope = std.json.Value.parse(r#"{"id":"ranges-0123456789abcdef","files":["doc.txt"],"repository":{"files":["guide.txt"],"bytes":1025,"version":"test"}}"#)?
+    let offer = scope_info(scope,true)
+    assert offer.contains("type=\"checkbox\"") && !offer.contains("checked")
+    assert offer.contains("1 file · 2 KiB") && offer.contains("128 KiB")
+    assert offer.contains("Relay skips builds") && !scope_info(scope).contains("type=\"checkbox\"")
+}

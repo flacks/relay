@@ -1,0 +1,188 @@
+namespace page
+
+fn count(n:u64, noun:str) -> str {
+    let suffix=if n==1 {""} else if noun=="match" {"es"} else {"s"}
+    "$n $noun$suffix"
+}
+
+fn valid_file(skill: Skill, path: str) -> bool {
+    !skill.id.is_empty() && (path=="SKILL.md" || skill.references.contains(path))
+}
+
+fn path_button(path:str, label:str) -> str {
+    "<button data-path=\"${esc(path)}\">${esc(label)}</button>"
+}
+
+priv struct Span { end:u64, body:str }
+
+// Only manifest entries become buttons. Everything else, including external
+// links, pasted HTML and code fences, is rendered as inert document text.
+priv fn link_span(line:str, at:u64, skill:Skill) -> Option<Span> {
+    let code=line.byte(at)==96
+    let rest=line[at+1..line.len()]
+    let label=""
+    let start=at+1
+    if !code {
+        let close=rest.find("]") catch {_=>return .None}
+        if close==0 || close>960 || close+1>=rest.len() || rest.byte(close+1)!=40 {return .None}
+        label=rest[0..close].clone()
+        if label.char_count()>240 {return .None}
+        start+=close+2
+    }
+    let tail=line[start..line.len()]
+    let n=tail.find(if code {"`"} else {")"}) catch {_=>return .None}
+    if n==0 {return .None}
+    let path=tail[0..n].clone()
+    let clean=if path.starts_with("./") {path[2..path.len()].clone()} else {path.clone()}
+    let end=start+n+1
+    let body=if valid_file(skill,clean) {path_button(clean,if code {clean.clone()} else {label.clone()})}
+        else if code {"<code>${esc(path)}</code>"}
+        else {esc(line[at..end].clone())}
+    .Some(Span{body,end})
+}
+
+fn prose(line:str, skill:Skill) -> str {
+    let at:u64=0
+    let start:u64=0
+    let result=""
+    while at<line.len() {
+        if line.byte(at)==91 || line.byte(at)==96 {
+            if link_span(line,at,skill) is .Some(span) {
+                result.push(esc(line[start..at].clone()))
+                result.push(span.body)
+                at=span.end
+                start=at
+                continue
+            }
+        }
+        at+=1
+    }
+    result.push(esc(line[start..line.len()].clone()))
+    result
+}
+
+fn article(skill:Skill,path:str,body:str,first:u64,last:u64) -> str {
+    let lines=body.split("\n")
+    let header:u64=0
+    if !lines.is_empty() && lines[0]=="---" {
+        for i in 1..lines.len() {if lines[i]=="---" {header=i+1;break}}
+    }
+    let title=skill.name.clone()
+    let heading:u64=0
+    for i in header..lines.len() {
+        if lines[i].trim().is_empty() {continue}
+        if lines[i].starts_with("# ") && lines[i].len()>2 {
+            title=lines[i][2..lines[i].len()].clone()
+            heading=i+1
+        }
+        break
+    }
+    let result="<h2 id=\"name\""
+    if heading>0 {
+        result.push(" data-line=\"$heading\"")
+        if first==heading {result.push(" class=\"match\"")}
+    }
+    result.push(">${esc(title)}</h2>")
+    if path=="SKILL.md" && !skill.description.is_empty() {
+        result.push("<p id=\"purpose\">${esc(skill.description)}</p>")
+    }
+    if header>0 {
+        let opened=if first>0 && first<=header {" open"} else {""}
+        result.push("<details$opened><summary>Metadata</summary>")
+    }
+    let fence=""
+    for i in 0..lines.len() {
+        let line=lines[i]
+        let n=i+1
+        if n==heading {continue}
+        let cls=""
+        let row=""
+        if n<=header {row=esc(line)}
+        else {
+            let left=line.trim_start()
+            let marker=if left.starts_with("\u{60}\u{60}\u{60}") {"\u{60}\u{60}\u{60}"} else if left.starts_with("~~~") {"~~~"} else {""}
+            if !marker.is_empty() || !fence.is_empty() {
+                cls="literal"
+                row=esc(line)
+                if !marker.is_empty() {
+                    if marker==fence {fence=""} else if fence.is_empty() {fence=marker.clone()}
+                }
+            } else {
+                let hashes:u64=0
+                while hashes<line.len() && line.byte(hashes)==35 {hashes+=1}
+                if hashes>0 && hashes<=6 && hashes+1<line.len() && line.byte(hashes)==32 {
+                    cls="heading"
+                    row=prose(line[hashes+1..line.len()].clone(),skill)
+                } else {row=prose(line,skill)}
+            }
+        }
+        if n>=first && n<=last {if !cls.is_empty(){cls.push(" ")};cls.push("match")}
+        result.push("<div data-line=\"$n\" class=\"$cls\">$row</div>")
+        if n==header {result.push("</details>")}
+    }
+    result
+}
+
+fn display(s: Model, mut out:Vec<Command>) {
+    if s.index>=s.catalog.skills.len() {return}
+    markup(mut out,"#content",article(s.catalog.skills[s.index],s.path,s.original,s.first,s.last))
+    emit(mut out,"focus","#page")
+    emit(mut out,"scroll","#page","0")
+    if s.first>0 {emit(mut out,"jump","#content [data-line=\"${s.first}\"].match","center")}
+}
+
+fn mark_current(s:Model, mut out:Vec<Command>) {
+    emit(mut out,"remove","#results [aria-current]","","aria-current")
+    if !s.path.is_empty() {
+        attr(mut out,"#results button[data-index=\"${s.index}\"][data-path=\"${s.path}\"]","aria-current","true")
+    }
+}
+
+fn result_button(skill:Skill,index:u64,path:str,line:u64,snippet:str) -> str {
+    let hit=if line>0 {"<small>${esc(path)} · $line</small>"} else {""}
+    let description=if snippet.is_empty() || snippet=="---" {skill.description.clone()} else {snippet.clone()}
+    "<button data-id=\"${esc(skill.id)}\" data-index=\"$index\" data-path=\"${esc(path)}\" data-line=\"$line\"><strong>${esc(skill.name)}</strong>$hit<span>${esc(description)}</span></button>"
+}
+
+fn show_results(s:Model, page:SearchResults, mut out:Vec<Command>) {
+    let result=""
+    let total:u64=0
+    let status=""
+    if s.query.is_empty() {
+        let previous=""
+        for i in 0..s.catalog.skills.len() {
+            let skill=s.catalog.skills[i]
+            if !s.category.is_empty() && skill.category!=s.category {continue}
+            if s.category.is_empty() && previous!=skill.category {
+                previous=skill.category.clone()
+                result.push("<h3>${esc(previous)}</h3>")
+            }
+            result.push(result_button(skill,i,"SKILL.md",0,""))
+            total+=1
+        }
+        status=count(total,"skill")
+    } else {
+        for hit in page.hits {
+            let .Some(i)=skill_index(s.catalog,hit.id) else {continue}
+            let skill=s.catalog.skills[i]
+            if valid_file(skill,hit.path) {result.push(result_button(skill,i,hit.path,hit.line,hit.snippet))}
+        }
+        total=page.total
+        status=if page.hits.len()<total {"${page.hits.len()} of $total"} else {count(total,"match")}
+    }
+    text(mut out,"#status",if total==0 {"No matches"} else {status.clone()})
+    markup(mut out,"#results",result)
+    emit(mut out,"scroll","#results","0")
+    mark_current(s,mut out)
+}
+
+test "Only known references become local navigation and literal HTML stays inert" {
+    let skill=Skill{id:"testing/clock",name:"clock",category:"testing",description:"",references:["references/date.md"]}
+    let row=prose("<b>[Date & time](references/date.md)</b> [remote](https://example.org/) \u{60}<em>\u{60}",skill)
+    assert row.contains("&lt;b&gt;<button data-path=\"references/date.md\">Date &amp; time</button>&lt;/b&gt;")
+    assert row.contains("[remote](https://example.org/) <code>&lt;em&gt;</code>")
+    let page=article(skill,"SKILL.md","---\nname: clock\n---\n# Now\n~~~\n[Date](references/date.md)\n~~~",2,3)
+    assert page.contains("<details open>")
+    assert page.contains("data-line=\"2\" class=\"match\"")
+    assert !page.contains("<button")
+}

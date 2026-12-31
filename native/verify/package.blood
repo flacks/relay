@@ -1,0 +1,6 @@
+Package {
+    name: "verify"
+    src: "."
+    entry: "verify.main"
+    ffi: Ffi {}
+}

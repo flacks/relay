@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import board_fixture as board
-import host
+from testsupport import host
 
 CONTENT = "Private sample · l'été 🪶"
 

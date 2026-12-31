@@ -1,0 +1,124 @@
+namespace page
+
+// Every fragment derived from source, including comments and search matches,
+// passes through this function before it can enter markup.
+fn escape_into(mut dst: str, value: str) {
+    let start = 0u64
+    for i in 0..value.len() {
+        let entity = match value.byte(i) {
+            38 => "&amp;", 60 => "&lt;", 62 => "&gt;", _ => continue
+        }
+        dst.push(value[start..i])
+        dst.push(entity)
+        start = i + 1
+    }
+    dst.push(value[start..value.len()])
+}
+
+fn file_link(rev: str, path: str, line: u64 = 1) -> str { "#$rev/file/${component(path)}/$line" }
+
+priv fn word(b: u8) -> bool {
+    b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+priv fn keyword(token: str) -> bool {
+    match token {
+        "fn" | "let" | "if" | "else" | "pub" | "return" | "def" | "elif" | "for" | "while" |
+        "from" | "import" | "in" | "true" | "false" | "True" | "False" | "None" | "const" |
+        "function" | "struct" | "namespace" | "continue" | "break" | "async" | "await" |
+        "try" | "catch" | "except" | "with" | "class" | "assert" | "raise" => true,
+        _ => false
+    }
+}
+
+priv fn span(mut dst: str, cls: str, line: str) {
+    dst.push("<span class=\"$cls\">")
+    escape_into(mut dst,line)
+    dst.push("</span>")
+}
+
+// A lowercased string can have different byte offsets from its source. Map
+// match positions to original UTF-8 boundaries before cutting an excerpt.
+priv fn original_offset(line: str, offset: u64) -> u64 {
+    let at = 0u64
+    let mapped = 0u64
+    while at < line.len() && mapped < offset {
+        let n = std.text.decode_char(line,at).len
+        mapped += std.text.lower(line[at..at+n]).len()
+        at += n
+    }
+    at
+}
+
+fn highlight(mut dst: str, line: str, query: str, excerpt: bool = false) -> bool {
+    if query.is_empty() { return false }
+    let lower = std.text.lower(line)
+    let at = lower.find(query) catch { _ => return false }
+    let i = original_offset(line,at)
+    let j = original_offset(line,at+query.len())
+    let begin = if excerpt && i > 36 { line.floor_char_boundary(i-36) } else { 0u64 }
+    let end = if excerpt && line.len()-j > 75 { line.floor_char_boundary(j+75) } else { line.len() }
+    escape_into(mut dst,line[begin..i])
+    dst.push("<mark>")
+    escape_into(mut dst,line[i..j])
+    dst.push("</mark>")
+    escape_into(mut dst,line[j..end])
+    true
+}
+
+priv fn paint(mut dst: str, line: str, comment: str, query: str) {
+    if highlight(mut dst,line,query) { return }
+    if comment.is_empty() { escape_into(mut dst,line); return }
+    if std.text.trim_start_view(line).starts_with(comment) { span(mut dst,"comment",line); return }
+    let from = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        let start = i
+        i += 1
+        let cls = if word(b) {
+            while i < line.len() && word(line.byte(i)) { i += 1 }
+            if !keyword(line[start..i]) { continue }
+            "keyword"
+        } else if b == 34 || b == 39 {
+            while i < line.len() && line.byte(i) != b {
+                if line.byte(i) == 92 && i+1 < line.len() { i += 1 }
+                i += 1
+            }
+            if i == line.len() { break }
+            i += 1
+            "literal"
+        } else { continue }
+        escape_into(mut dst,line[from..start])
+        span(mut dst,cls,line[start..i])
+        from = i
+    }
+    escape_into(mut dst,line[from..line.len()])
+}
+
+fn source_rows(lines: Vec<str>, rev: str, path: str, first: u64, last: u64, query: str) -> str {
+    let prefix = "#$rev/file/${component(path)}/"
+    let comment = if path.ends_with(".py") { "#" } else if path.ends_with(".blood") ||
+        path.ends_with(".js") || path.ends_with(".cjs") { "//" } else { "" }
+    let out = ""
+    for i in 0..lines.len() {
+        let line = i+1
+        if i > 0 { out.push("\n") }
+        let cls = if line == first { "target" } else if line > first && line <= last { "cited" } else { "" }
+        let tab = if line == first { "0" } else { "-1" }
+        out.push("<span data-line=\"$line\" class=\"$cls\"><a class=\"gutter\" data-line=\"$line\" href=\"$prefix$line\" aria-label=\"Link to line $line\" tabindex=\"$tab\"></a>")
+        paint(mut out,lines[i],comment,query)
+        out.push("</span>")
+    }
+    out
+}
+
+test "source links, markup and Unicode matches preserve bytes" {
+    assert file_link("rev","src/tree 例.go",7) == "#rev/file/src%2Ftree%20%E4%BE%8B.go/7"
+    let out = ""
+    paint(mut out,"let a = \"📚<a>\"","//","")
+    assert out == r#"<span class="keyword">let</span> a = <span class="literal">"📚&lt;a&gt;"</span>"#
+    out = ""
+    assert highlight(mut out,"桜 <&> Café","café")
+    assert out == "桜 &lt;&amp;&gt; <mark>Café</mark>"
+}

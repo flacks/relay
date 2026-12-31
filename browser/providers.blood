@@ -1,0 +1,153 @@
+namespace page
+
+// The catalog controls both selection and disclosure. Never silently route a
+// missing model to a different provider, or carry paid modes between models.
+@derive(std.Json)
+struct Selection {
+    worker: str = ""
+    model: str = ""
+    effort: str = ""
+    speed: str = "standard"
+}
+
+@derive(std.Json)
+struct Provider {
+    worker: str
+    model: str
+    label: str
+    efforts: Vec<str> = []
+    speeds: Vec<str> = ["standard"]
+    live: bool = false
+}
+@derive(std.Json)
+struct Catalog { models: Vec<Provider> = [], default: Selection = Selection {} }
+
+fn provider_name(worker: str) -> str {
+    match worker { "openai" => "OpenAI", "strata" => "Strata", "subq" => "SubQ", _ => worker.clone() }
+}
+
+fn provider_index(c: Catalog, t: Selection) -> Option<u64> {
+    for i in 0..c.models.len() {
+        let m = c.models[i]
+        if m.worker == t.worker && m.model == t.model { return .Some(i) }
+    }
+    .None
+}
+
+fn provider_live(c: Catalog, t: Selection) -> bool {
+    let .Some(i) = provider_index(c,t) else { return false }
+    c.models[i].live
+}
+
+fn provider_route(c: Catalog, t: Selection) -> str {
+    let .Some(i) = provider_index(c,t) else { return "Unavailable" }
+    if !c.models[i].live { return "Simulation" }
+    if t.worker == "strata" { "Local" } else { "Cloud" }
+}
+
+priv fn mode_label(value: str) -> str {
+    if value == "xhigh" { return "Extra high" }
+    let label = ""
+    for ch in value.chars() {
+        label.push_char(if label.is_empty() { std.text.upper_char(ch) } else { ch })
+    }
+    label
+}
+
+fn provider_summary(c: Catalog, t: Selection) -> str {
+    let label = t.model.clone()
+    if provider_index(c,t) is .Some(i) { label = c.models[i].label.clone() }
+    let effort = if t.effort.is_empty() && t.worker == "openai" { "medium" } else { t.effort.clone() }
+    if !effort.is_empty() { label.push(" · ${mode_label(effort)}") }
+    if t.speed != "standard" || !effort.is_empty() { label.push(" · ${mode_label(t.speed)}") }
+    label
+}
+
+fn provider_valid(c: Catalog, t: Selection) -> bool {
+    let .Some(i) = provider_index(c,t) else { return false }
+    let m = c.models[i]
+    (if m.efforts.is_empty() { t.effort.is_empty() } else { m.efforts.contains(t.effort) }) && m.speeds.contains(t.speed)
+}
+
+fn configure_provider(c: Catalog, t: Selection) -> Selection {
+    let .Some(i) = provider_index(c,t) else { return Selection {} }
+    let m = c.models[i]
+    let effort = if t.effort.is_empty() && t.worker == "openai" { "medium" } else { t.effort.clone() }
+    Selection {
+        worker: m.worker.clone(), model: m.model.clone(),
+        effort: if m.efforts.is_empty() { "" } else if m.efforts.contains(effort) { effort.clone() } else { m.efforts[0].clone() },
+        speed: if m.speeds.is_empty() { "" } else if m.speeds.contains(t.speed) { t.speed.clone() } else { m.speeds[0].clone() },
+    }
+}
+
+fn change_provider(c: Catalog, mut t: Selection, name: str, value: str) {
+    if name == "model" {
+        for m in c.models {
+            if "${m.worker}|${m.model}" == value {
+                t = configure_provider(c,Selection { worker: m.worker.clone(), model: m.model.clone() })
+                return
+            }
+        }
+        t = Selection {}
+    } else if name == "effort" { t.effort = value.clone() }
+    else if name == "speed" { t.speed = value.clone() }
+}
+
+priv fn option(mut html: str, value: str, label: str, selected: bool) {
+    let checked = if selected { " selected" } else { "" }
+    html.push("<option value=\"${esc(value)}\"$checked>${esc(label)}</option>")
+}
+
+priv fn modes(mut html: str, label: str, name: str, choices: Vec<str>, selected: str) {
+    let hide = if choices.len() < 2 { " hidden" } else { "" }
+    html.push("<label$hide>$label<select name=\"$name\">")
+    for value in choices { option(mut html,value,mode_label(value),selected == value) }
+    html.push("</select></label>")
+}
+
+fn provider_info(c: Catalog, t: Selection, asking: bool = false) -> str {
+    if !provider_valid(c,t) { return "<div class=\"provider-route\">Unavailable. Choose another model or mode.</div>" }
+    let name = esc(provider_name(t.worker))
+    let content = if asking { "Your question and up to 8 code excerpts" } else { "Task context and code" }
+    let html = "<div class=\"provider-route\"><strong>$name · ${provider_route(c,t)}</strong>"
+    if !provider_live(c,t) { html.push("No external call.") }
+    else if t.worker == "strata" { html.push("$content stay local.") }
+    else { html.push("$content go to $name.") }
+    if t.speed != "standard" || t.effort == "max" || t.effort == "ultra" {
+        html.push("<span class=\"provider-usage\">May use more of your allowance.</span>")
+    }
+    html.push("</div>")
+    html
+}
+
+fn provider_picker(c: Catalog, t: Selection, asking: bool = false) -> str {
+    let model = provider_index(c,t)
+    let html = "<label>Model<select name=\"model\" required>"
+    if !model.is_some() { option(mut html,"","Choose a model…",true) }
+    for m in c.models { option(mut html,"${m.worker}|${m.model}",m.label,m.worker == t.worker && m.model == t.model) }
+    html.push("</select></label>")
+    if model is .Some(i) {
+        modes(mut html,"Effort","effort",c.models[i].efforts,t.effort)
+        modes(mut html,"Speed","speed",c.models[i].speeds,t.speed)
+    }
+    html.push("<div class=\"provider-info\" aria-live=\"polite\">${provider_info(c,t,asking)}</div>")
+    html
+}
+
+test "changing providers resets paid modes and never substitutes a removed model" {
+    let catalog = Catalog { models: [
+        Provider { worker: "openai", model: "x", label: "Example", efforts: ["max","medium"], speeds: ["fast","standard"], live: true },
+        Provider { worker: "strata", model: "y", label: "Local", efforts: [], speeds: ["standard"], live: false }
+    ] }
+    let t = Selection { worker: "strata", model: "y" }
+    change_provider(catalog,mut t,"model","openai|x")
+    assert provider_summary(catalog,t) == "Example · Medium · Standard"
+    assert provider_live(catalog,t)
+    change_provider(catalog,mut t,"speed","fast")
+    assert provider_info(catalog,t,true).contains("allowance")
+    change_provider(catalog,mut t,"model","strata|y")
+    assert provider_summary(catalog,t) == "Local"
+    assert !provider_live(catalog,t)
+    change_provider(catalog,mut t,"model","strata|unknown")
+    assert !provider_valid(catalog,t)
+}

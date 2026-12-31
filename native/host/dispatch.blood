@@ -1,0 +1,85 @@
+namespace web
+
+// Queue only the committed launch identity. No task text or credentials
+// travel with the signal. At restart the worker recovers unfinished runs
+// before any HTTP slots open, so pending turns can never be replayed.
+@derive(Copy)
+struct Job { task: i64, run: i64 }
+struct Pending {
+    jobs: Vec<Job>
+    tickets: str = ""
+    alert: bool = true
+    compare: bool = true
+    until: u64 = 0
+    catalog: std.json.Value = .Null
+}
+service Dispatch {
+    fn enqueue(job: Job) -> bool;
+    fn next() -> Option<Job>;
+    fn library_tickets() -> str;
+    fn set_library_tickets(raw: str);
+    fn wake(compare: bool);
+    fn notified(compare: bool) -> bool;
+    fn models(now: u64) -> std.json.Value;
+    fn cache(until: u64, models: std.json.Value);
+}
+layer Dispatcher(q: std.sync.Shared<std.sync.Mutex<Pending>>): Dispatch {
+    fn enqueue(job: Job) -> bool {
+        q.with_mutex(|mut p: Pending| -> bool {
+            if p.jobs.len() >= 32 { return false }
+            p.jobs.push(job)
+            true
+        })
+    }
+    fn library_tickets() -> str {
+        q.with_mutex(|mut p: Pending| -> str { p.tickets.clone() })
+    }
+    fn set_library_tickets(raw: str) {
+        q.with_mutex(|mut p: Pending| -> () { p.tickets = raw.clone() })
+    }
+    fn next() -> Option<Job> {
+        q.with_mutex(|mut p: Pending| -> Option<Job> {
+            if p.jobs.is_empty() { return .None }
+            .Some(p.jobs.remove(0) catch { _ => return .None })
+        })
+    }
+    fn wake(compare: bool) {
+        q.with_mutex(|mut p: Pending| -> () {
+            if compare { p.compare = true } else { p.alert = true }
+        })
+    }
+    fn notified(compare: bool) -> bool {
+        q.with_mutex(|mut p: Pending| -> bool {
+            let on = if compare { p.compare } else { p.alert }
+            if compare { p.compare = false } else { p.alert = false }
+            on
+        })
+    }
+    fn models(now: u64) -> std.json.Value {
+        q.with_mutex(|mut p: Pending| -> std.json.Value {
+            if now < p.until { p.catalog.clone() } else { .Null }
+        })
+    }
+    fn cache(until: u64, models: std.json.Value) {
+        q.with_mutex(|mut p: Pending| -> () {
+            p.until = until
+            p.catalog = models.clone()
+        })
+    }
+}
+
+test "launch receipts are drained in order, signals coalesce separately" {
+    let q = std.sync.Shared.new_mutex(Pending { jobs: Vec.new<Job>() })
+    defer q.release_mutex()
+    provide { Dispatcher(q) } {
+        assert Dispatch.enqueue(Job { task: 5, run: 7 })
+        assert Dispatch.enqueue(Job { task: 7, run: 9 })
+        assert (Dispatch.next() ?? Job { task: 0, run: 0 }).run == 7
+        assert (Dispatch.next() ?? Job { task: 0, run: 0 }).run == 9
+        assert Dispatch.next() is .None
+        assert Dispatch.notified(false) && !Dispatch.notified(false)
+        assert Dispatch.notified(true) && !Dispatch.notified(true)
+        Dispatch.wake(true)
+        assert Dispatch.notified(true)
+    }
+}

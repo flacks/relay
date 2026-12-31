@@ -1,0 +1,179 @@
+namespace page
+
+fn project_plan(s: Model,project: str) -> std.json.Value {
+    for plan in s.cfg.plans { if string(plan,"project") == project { return plan.clone() } }
+    .Null
+}
+
+fn plan_button(s: Model) -> str {
+    let p = project_plan(s,s.filter)
+    if p.is_null() { return "" }
+    let m = get(p,"current")
+    let content = "<span>Project plan</span>"
+    if !m.is_null() {
+        let title = html(m,"title")
+        content.push("<small>${num(m,"done")}/${num(m,"total")} accepted</small><span title=\"$title\">$title</span>")
+    } else { content.push(ico("board")) }
+    btn("plan",content,"plan-button")
+}
+
+fn plan_snapshot(plan: std.json.Value,preview: bool = false) -> str {
+    if plan.is_null() { return "" }
+    let title = if preview { html(get(plan,"current"),"title") } else { html(plan,"title") }
+    let brief = html(plan,"brief")
+    if brief.is_empty() && title.is_empty() { return "" }
+    let body = ""
+    if preview { body.push("<label class=\"check\"><input type=\"checkbox\" name=\"plan\"> Include project plan</label>") }
+    let name = if preview { "Preview plan" } else { "Project plan" }
+    body.push("<details class=\"plan-snapshot\" data-seq=\"plan\"><summary>$name · Revision ${html(plan,"rev")}</summary>")
+    if !brief.is_empty() { body.push("<div>Brief</div><div class=\"plan-text\">$brief</div>") }
+    if !title.is_empty() { body.push("<div>Milestone</div><div class=\"plan-text\">$title</div>") }
+    body.push("</details>")
+    body
+}
+
+priv fn progress(m: std.json.Value) -> str {
+    let count = num(m,"total")
+    let what = if count == 1 { "review" } else { "reviews" }
+    "${num(m,"done")}/$count $what accepted"
+}
+
+priv fn milestone(m: std.json.Value, current: bool = false) -> str {
+    let id = num(m,"id")
+    let title = if current { "Summary" } else { html(m,"title") }
+    "<details class=\"milestone\" data-action=\"milestone\" data-milestone=\"$id\" data-seq=\"milestone-$id\"><summary>$title <small>${progress(m)}</small></summary><div aria-live=\"polite\"></div></details>"
+}
+
+priv fn milestone_tasks(data: std.json.Value) -> str {
+    let tasks = rows(data,"tasks")
+    if tasks.is_empty() { return "No tasks attached." }
+    let counts = get(data,"counts")
+    let parts = Vec.new<str>()
+    for key in ["Review","Working","Paused","Blocked","Ready","Done"] {
+        let n = num(counts,key)
+        if n > 0 {
+            let label = if key == "Review" { "in review" } else { std.text.lower(key) }
+            parts.push("$n $label")
+        }
+    }
+    let body = "<small>${joined(parts)}</small>"
+    for task in tasks {
+        let n = num(task,"checks")
+        let tab = if n > 0 { "changes" } else { "activity" }
+        let stage = html(task,"stage")
+        body.push("<a href=\"#task/${num(task,"id")}/$tab\" target=\"_blank\" rel=\"noopener\" title=\"Open task in a new tab\"><span class=\"worker\"><i class=\"$stage\"></i>$stage")
+        if enabled(task,"priority") { body.push(ico("star")) }
+        if n > 0 { body.push(" · ${num(task,"passed")}/$n checks passed") }
+        body.push("</span><strong>${html(task,"title")} ↗</strong>")
+        let files = Vec.new<str>()
+        for path in rows(task,"files") { files.push(esc(plain(path))) }
+        if !files.is_empty() { body.push("<small>${joined(files)}</small>") }
+        body.push("</a>")
+    }
+    let omitted = num(data,"omitted")
+    if omitted > 0 { body.push("<small>Showing ${tasks.len()} of ${tasks.len()+omitted} tasks</small>") }
+    body
+}
+
+priv fn validate_plan(s: Model, plan: std.json.Value,mut out: Vec<Command>) {
+    let current = get(plan,"current")
+    let draft = s.dialog
+    let changed = draft.brief != string(plan,"brief") || draft.title != string(current,"title")
+    let n = draft.brief.len()
+    let m = draft.title.len()
+    text(mut out,"#brief-count","$n/480 bytes")
+    text(mut out,"#title-count","$m/160 bytes")
+    toggle(mut out,"#brief-count","removed",n > 480)
+    toggle(mut out,"#title-count","removed",m > 160)
+    flag(mut out,"#submit","disabled",s.dialog.busy || !changed || n > 480 || m > 160 || (!current.is_null() && draft.title.trim().is_empty()))
+    flag(mut out,"#close-milestone","disabled",changed || s.dialog.busy)
+    text(mut out,"#close-milestone",if changed { "Save before closing" } else { "Close milestone…" })
+}
+
+priv fn open_plan(mut s: Model,mut out: Vec<Command>) {
+    let plan = project_plan(s,s.filter)
+    if plan.is_null() { return }
+    let current = get(plan,"current")
+    let body = "<small class=\"plan-hint\">${esc(s.filter)} · New tasks include this plan only when you choose it.</small>"
+    body.push(r#"<label class="plan-field"><span>Project brief<small id="brief-count"></small></span><textarea rows="4" name="brief"></textarea></label>
+      <label class="plan-field"><span>Current milestone<small id="title-count"></small></span><input type="text" name="title"></label>"#)
+    if !current.is_null() {
+        body.push("<div class=\"milestone-actions\">${milestone(current,true)}<button type=\"button\" id=\"close-milestone\">Close milestone…</button></div>")
+    }
+    let history = rows(plan,"history")
+    if !history.is_empty() {
+        body.push("<details class=\"past-plans\" data-seq=\"past\"><summary>Past milestones · ${history.len()}</summary>")
+        for m in history { body.push(milestone(m)) }
+        body.push("</details>")
+    }
+    body.push(handoff_panel("Project handoff",true))
+    body.push("<div role=\"alert\" class=\"plan-error\"></div>")
+    dialog(mut s,"plan","Project plan","Save plan",body,mut out)
+    s.dialog.brief = string(plan,"brief")
+    s.dialog.title = string(current,"title")
+    emit(mut out,"value","#fields [name=brief]",s.dialog.brief)
+    emit(mut out,"value","#fields [name=title]",s.dialog.title)
+    validate_plan(s,plan,mut out)
+    emit(mut out,"open","#dialog")
+}
+
+fn plan_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    if e.op == "click" && field(e.meta,"do") == "plan" { open_plan(mut s,mut out); return true }
+    let op = s.dialog.op.clone()
+    if !e.modal || (op != "plan" && op != "close-milestone") { return false }
+    let rev = s.dialog.generation
+    let plan = project_plan(s,s.filter)
+    if e.op == "input" {
+        if e.name == "brief" { s.dialog.brief = e.value.clone() }
+        if e.name == "title" { s.dialog.title = e.value.clone() }
+        validate_plan(s,plan,mut out)
+    }
+    if e.op == "toggle" && field(e.meta,"action") == "milestone" && e.checked {
+        let id = integer(field(e.meta,"milestone"))
+        text(mut out,".milestone[data-milestone='$id'] div","Loading tasks…")
+        request(mut out,"milestone:$rev:$id","milestone/$id?project=${component(s.filter)}")
+    }
+    if e.op == "response" && e.id.starts_with("milestone:$rev:") {
+        let parts = e.id.split(":")
+        let id = integer(parts[2])
+        let sel = ".milestone[data-milestone='$id']"
+        if ok(e) {
+            let result = reply(data)
+            text(mut out,"$sel summary small",progress(result))
+            markup(mut out,"$sel div",milestone_tasks(result))
+        } else { text(mut out,"$sel div",problem(data)) }
+    }
+    if e.op == "click" && e.id == "close-milestone" && !s.dialog.busy {
+        let current = get(plan,"current")
+        let content = "<p class=\"plan-text\">${html(current,"title")}</p><small>${progress(current)}</small><p>This moves the milestone into history. The project brief and all tasks stay unchanged.</p><div role=\"alert\" class=\"plan-error\"></div>"
+        dialog(mut s,"close-milestone","Close milestone?","Confirm close",content,mut out)
+    }
+    if e.op == "submit" && e.id == "form" && !s.dialog.busy {
+        s.dialog.busy = true
+        flag(mut out,"#submit,#close-milestone","disabled",true)
+        let payload = task_action(Task {},op)
+        payload.insert("project",encode_text(s.filter))
+        payload.insert("rev",get(plan,"rev"))
+        if op == "plan" {
+            payload.insert("brief",encode_text(field(e.fields,"brief")))
+            payload.insert("title",encode_text(field(e.fields,"title")))
+        }
+        request(mut out,"plan:$rev","action",std.json.encode(payload))
+    }
+    if e.op == "response" && e.id == "plan:$rev" {
+        let saved = reply(data)
+        if !ok(e) || string(saved,"project") != s.filter {
+            s.dialog.busy = false
+            flag(mut out,"#submit","disabled",false)
+            text(mut out,"#fields .plan-error",problem(data))
+        } else {
+            for i in 0..s.cfg.plans.len() {
+                if string(s.cfg.plans[i],"project") == s.filter { s.cfg.plans[i] = saved.clone() }
+            }
+            list(s,board_view(s),mut out)
+            close_dialog(mut s,mut out)
+            say(mut out,if op == "plan" { "Plan saved" } else { "Milestone closed" })
+        }
+    }
+    true
+}

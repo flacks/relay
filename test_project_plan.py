@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-import host
+from testsupport import host
 
 
 class ProjectPlan(unittest.TestCase):

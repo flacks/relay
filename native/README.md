@@ -2,10 +2,7 @@
 
 ## Loopback server
 
-`relay-web` is an internal HTTP/1.1 server. Run `python3 host.py` to bind
-one IPv4 loopback socket and start four Blood processes sharing it. Each
-handles one connection at a time. Slow source questions occupy one slot.
-Each request gets a new connection, with a 10-second request deadline.
+Run `build/relay-host "$PWD/build" 8492` from the checkout after the [release build](../README.md#run-locally). The application directory holds the CLI, native helpers and static assets. The host binds a single IPv4 loopback socket before startup recovery. Four HTTP threads each serve one connection at a time. An idle connection expires after ten seconds.
 
 Blood checks the host, origin, allowed POST paths and body limits. Matrix
 device operations require an exact origin and path. Blood selects fixed
@@ -21,10 +18,7 @@ checks `--repository` against the task before starting a worker. A skill
 read from the terminal uses the current library revision. Edits still
 require the revision the user reviewed.
 
-Each server has its own pipe pair for requests and application replies. The host
-sends an eight-digit decimal header length, JSON metadata and the raw body.
-An interrupted operation is never replayed. Losing a server stops the pool
-so a service manager can restart it.
+A launcher commits the run and receipt before passing only task and run IDs to a queue shared by four worker threads. Failed launches are reconciled by receipt. A full queue pauses the affected task. Compilation takes a separate lock, so other workers can still request inference and accept guidance. If a thread exits unexpectedly the service manager can restart the host and recover interrupted runs.
 
 Only fixed application assets get private caching and optional compression.
 Only the board and Peek HTML pages allow WebAssembly compilation with
@@ -117,8 +111,7 @@ using an approval. Review search processes 128 approval events at a time
 and keeps the eight best matches. A handoff keeps up to six candidates per section so a
 burst of new tasks cannot crowd out decisions or failures.
 
-The host supplies the skill catalog in batches and tokenizes Unicode with
-Python case folding. Blood ranks the guides, selects an exact passage and
+The skill helper tokenizes the catalog, ranks the guides, selects an exact passage and
 binds its preview to the task and library revisions. Only feedback from
 approved work in the same project can break a tie. Manual search ignores it.
 
@@ -164,7 +157,7 @@ For project checks, the host sends an operation and task ID to
 that operation. The worker closes the read transaction before the host
 inspects a checkout. Approval and fork operations pass back the original
 JSON so Blood can detect a changed task or receipt byte for byte. The
-read-only board list also works with just the worker in a source checkout.
+read-only board list comes from the native SQLite reader.
 
 For a live project that opts in, the task change and Matrix ticket commit
 together. The host asks `relay-worker PATH outbox` for the next ticket
@@ -337,8 +330,7 @@ The build checks the Blood package and runs its projection test. The separate
 fixture test checks compatibility with SQLite rollback journals and WAL, legacy
 records, invalid inputs and the output field list. It never opens a real board.
 
-Omit the second output path to build just Peek. The host detects tools next to
-`host.py` or under `build/` at startup.
+Omit the second output path to build just Peek. The host resolves all helpers inside the supplied application directory.
 Rebuild the helpers with each engine change. The board requires `relay-worker`
 for startup recovery, task launches and tool writes. If the binary is
 missing, startup stops before opening the database. The offline transcript
@@ -355,15 +347,9 @@ bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/r
 python3 -m unittest test_codex_rpc test_providers test_sessions
 ~~~
 
-The host starts a fresh bridge for each operation. The command selects
-one protocol. The host sends each request over a private pipe. Credentials and prompts
-stay off the command line. The board's
-shared process channel checks frame sizes, deadlines and exit status.
+The host starts a fresh Codex bridge for each operation. Private pipes keep prompts and credentials off the command line. The channel checks frame sizes, deadlines and exit status.
 
-In Matrix mode the bridge inherits a new, unconnected Unix socket.
-Blood checks the original request before asking the board to connect.
-This lets the sender verify the board process ID with SO_PEERCRED.
-The board closes its copy and Blood handles the entire exchange.
+For Matrix the board validates the original request, then connects directly to the paired sender over its private Unix socket. The sender can verify the board process ID with SO_PEERCRED.
 The browser can request a device list or approve a specific version. The outbox can send a delivery ID, registered project and reason.
 The bridge validates the single reply within 75 seconds. Only the paired
 sender handles room access and encryption.
@@ -379,7 +365,7 @@ setup closes the pipe without sending its prompt. The client accepts only
 a final answer on the expected completed turn. It rejects unexpected tools,
 server requests, provider reroutes and incomplete frames.
 
-The Python host uses the binary beside `host.py` or in `build/`. A configured
+The host uses `relay-bridge` in the application directory. A configured
 Codex route with an unavailable client stays unavailable. Offline simulation
 does not require the client. The wire tests use disposable sockets and
 scripted responses, with no sign-in or model requests.
@@ -413,3 +399,23 @@ ID, project and active status before returning bounded text. Unselected
 matches are never added to the task. The worker checks the mapped project
 and prepared task before search. It verifies the selected text against the
 fresh results and checks the revision again when saving the excerpt. The worker reads this snapshot on every turn.
+
+## Verify changes
+
+For development, Python 3.12+ runs the offline snapshot tools and integration tests. Set `RELAY_TEST_WEB="$PWD/build/relay-web"` when running `bash native/release.sh` to include the test-only pipe adapter. Run `python3 -m unittest` to check the native service and compare the workers with the reference fixtures under `testsupport/`. For responsive browser tests, make Node, Playwright and Chromium available and run `python3 browser_test.py`. Set `CHROMIUM` to the browser executable if needed. The test runs a temporary loopback server with simulated providers.
+
+Try **Cadence** with “Fix the 25-minute focus timer”. The host checks the original and edited JSON in a detached Git worktree. Passing edits create local review commits under `refs/relay/reviews/TASK/RUN`. New tasks start from the original fixture. A follow-up can build on the reviewed commit.
+
+**Folio** and **Parcel** add isolated Blood builds on x86-64 NixOS. Put Blood, Bubblewrap, `prlimit` and `nix-store` on PATH. Regenerate the host-specific manifest after toolchain changes. Run the host with the same exported variable.
+
+```sh
+mkdir -p build
+python3 build_tools.py > build/tools.json
+export RELAY_BUILD_TOOLS="$PWD/build/tools.json"
+python3 -m unittest -v
+python3 browser_test.py
+```
+
+Folio checks page counts. Parcel checks shipping costs across two files. The diagram compares actual output before and after a change. Strata can optionally attempt one repair within the call limit. Compilation and execution use separate sandboxes with time and output limits. They share the host kernel. Use a dedicated service user with resource limits and only the supplied fixtures.
+
+A source bundle enables **Relay docs** for both READMEs. With the build manifest, **Relay code** offers three scopes. **Markdown checker** checks links in `docs.blood`. **Task search and reading** tests `navigation.blood` and `tools.blood`. **Worker prompts** reads and edits selected lines in `context.blood` and `contracts.blood` and checks provider requests. The host builds and tests the pinned package in isolation. Enable **Allow read-only repository access** to let the worker request excerpts from the remaining source files.

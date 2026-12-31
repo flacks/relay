@@ -10,12 +10,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-import adapters
-import clients
-import host
-import related
-import source_ask
 from test_ask import REQ, SOURCE
+from testsupport import adapters, clients, host, related, source_ask
 
 CHAT = "/v1/chat/completions"
 PROMPT = 'Private fixture · "quoted" Δ 🪶\nnext line\twith \\literal\\n'

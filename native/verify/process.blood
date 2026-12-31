@@ -1,0 +1,84 @@
+namespace verify
+
+struct Failure { message: str }
+
+// Run only the operator's installed helper programs. The child sees no
+// service configuration. Git needs PATH and a fixed scratch identity.
+fn git_env() -> Vec<str> needs { std.sys.Env } fails { Failure } {
+    let .Some(path) = std.sys.Env.var("PATH") else { fail Failure { message: "Missing Git PATH." } }
+    [
+        "PATH=$path","LANG=C.UTF-8","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0","GIT_NO_REPLACE_OBJECTS=1","GIT_NO_LAZY_FETCH=1",
+        "GIT_AUTHOR_NAME=Relay Lab","GIT_AUTHOR_EMAIL=lab@example.test",
+        "GIT_COMMITTER_NAME=Relay Lab","GIT_COMMITTER_EMAIL=lab@example.test"
+    ]
+}
+
+fn failed() -> Failure { Failure { message: "Incomplete verification response." } }
+
+fn launch(program: str, args: Vec<str>, env: Vec<str>, seconds: u64) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    std.sys.spawn_io(cmd,pipes) catch { _ => fail Failure { message: "Could not start verification helper." } }
+}
+
+// Reads are bounded and strict UTF-8. A compare callback completes on
+// newline and all other replies must reach EOF before being accepted.
+fn response(mut child: std.sys.IoChild, callback: bool) -> str
+    needs { std.sys.Process } fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = if callback {
+            child.read_stdout_within(mut out,30_000_000_000) catch { _ => fail failed() }
+        } else {
+            child.read_stdout_some(mut out) catch { _ => fail failed() }
+        }
+        if out.len() > 8000000 { fail failed() }
+        if n == 0 { break }
+        if callback && out.view_of()[out.len()-1] == 10 { break }
+    }
+    out.to_str() catch { _ => fail failed() }
+}
+
+fn once(program: str, args: Vec<str>, env: Vec<str>, seconds: u64, request: str) -> str
+    needs { std.sys.Process } fails { Failure } {
+    let child = launch(program,args,env,seconds)?
+    child.write_all("$request\n") catch { _ => {
+        child.abort()
+        fail failed()
+    } }
+    child.close_stdin()
+    let raw = response(mut child,false) catch { e => {
+        child.abort()
+        fail e
+    } }
+    let status = child.close_exit() catch { _ => fail failed() }
+    if status != (.Code { code: 0 }) { fail failed() }
+    raw
+}
+
+@derive(std.Json)
+struct Message {
+    op: str
+    phase: str = ""
+    result: std.json.Value = .Null
+}
+
+fn checked(message: Message) -> std.json.Value fails { Failure } {
+    if message.op != "done" || !(message.result is .Object { .. }) { fail failed() }
+    if (try message.result.get("error")) is .Ok(error) {
+        let .Some(text) = error.as_str() else { fail failed() }
+        fail Failure { message: text.clone() }
+    }
+    message.result.clone()
+}
+
+fn result(raw: str) -> std.json.Value fails { Failure } {
+    let msg = std.json.decode<Message>(raw) catch { _ => fail failed() }
+    checked(msg)?
+}

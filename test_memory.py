@@ -11,10 +11,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 import board_fixture as board
-import clients
-import host
 import test_retrieval as fixtures
 from test_retrieval import PROJECT, action, view
+from testsupport import clients, host
 
 PHRASE = 'fixed "clock" · Δ'
 CHOICE = "Use a deterministic clock."

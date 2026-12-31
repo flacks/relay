@@ -220,11 +220,32 @@ const csp =
     );
     await page.locator("li a").first().tap();
     await page.waitForURL(site + "/#task/1/activity");
+    const fallbackTasks = tasks;
     tasks = [];
     wasm = true;
     await page.goto(site + "/peek/");
     await page.getByRole("button", { name: "Review · 0" }).waitFor();
     await page.getByText("All caught up.").waitFor();
+    // A missing 2D context leaves the read-only controller and links usable.
+    tasks = fallbackTasks;
+    await page.addInitScript(() => {
+      HTMLCanvasElement.prototype.getContext = () => null;
+    });
+    await page.reload();
+    await page.locator("#notice").waitFor();
+    assert.deepEqual(await ids(), [1, 2, 3, 4, 5, 6]);
+    assert.ok(await project.isHidden());
+    // Without WebAssembly the static page still offers the JSON snapshot.
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "WebAssembly", { value: undefined });
+    });
+    await page.reload();
+    await page.locator("#unavailable").waitFor();
+    assert.equal(
+      await page.getByRole("link", { name: "Open the task list as JSON" }).getAttribute("href"),
+      "/api/peek",
+    );
+    assert.equal(await page.locator("li").count(), 0);
     assert.deepEqual(errors, []);
     console.log(
       "Peek project and stage filters, priority, touch, keys, refresh, offline, fallback and empty board passed",

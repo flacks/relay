@@ -10,9 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import git_project
-import host
-import isolated_build
+from testsupport import git_project, host, isolated_build
 
 NAME = "Demo Gateway"
 KEY = "subq-routing"

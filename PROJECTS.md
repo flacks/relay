@@ -155,7 +155,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
 python3 project_bundle.py --repo "$repo" --revision "$revision" \
   --project "Example" --profile files --file README.md --file web/Cargo.toml \
   --output "$bundles/relay-project-example"
-RELAY_PROJECTS_DIR="$bundles" python3 host.py
+RELAY_PROJECTS_DIR="$bundles" build/relay-host "$PWD/build" 8492
 ```
 
 The worker receives the selected files and task context. Relay’s Git helper checks for merge conflict markers and parses JSON and TOML files. JSON allows up to 128 levels of nesting. The TOML 1.0 parser accepts signed 64-bit integers. These are static checks only. Run the project's build and tests independently before integrating a patch. The server never loads build instructions from a bundle.
@@ -199,7 +199,7 @@ For a local model omit `--confirm-cloud`. CLI starts are read-only. For a second
 
 External bundles allow up to 96 references totaling 512 KiB including paths, with 768 KiB for the encoded JSON. For the `files` profile with references, initial edit targets including paths must fit 11,000 UTF-8 bytes. Whole-file tasks with repository access keep that limit throughout the run to reserve room for results within each 20,000-byte prompt. Navigation counts toward the call limit.
 
-For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 2 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
+For systemd, compress the reviewed source export with `gzip -n -c build/REV.json > build/REV.json.gz` before installing the credential. Relay accepts up to 4 MiB of uncompressed source. Keep the total of installed credentials within the service manager's budget.
 
 ### Review additional files
 
@@ -229,7 +229,7 @@ python3 project_bundle.py --repo "$repo" --revision "$revision" \
   --project "SubQ Proxy" --profile subq-routing --dry-run
 python3 project_bundle.py --repo "$repo" --revision "$revision" \
   --project "SubQ Proxy" --profile subq-routing --output "$bundles/relay-project-subq"
-RELAY_PROJECTS_DIR="$bundles" python3 host.py
+RELAY_PROJECTS_DIR="$bundles" build/relay-host "$PWD/build" 8492
 ```
 
 ### Updating a registration

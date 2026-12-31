@@ -7,10 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
-import host
-import library
-import library_export
-from git_project import git
+from testsupport import host, library, library_export
+from testsupport.git_project import git
 
 REV = "f" * 40
 SKILL = "testing/time"

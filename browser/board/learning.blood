@@ -1,0 +1,432 @@
+namespace page
+
+// Reopening an unchanged rule keeps its draft and in-flight skill search.
+// A different revision, approval count or capacity starts a fresh panel.
+struct Lessons {
+    view: Learning = Learning{pending:0,compare:false,hint:false}
+    key: str = ""
+    selected: u64 = 0
+    comparison: Option<u64> = .None
+    choice: str = ""
+    draft: str = ""
+    saved: str = ""
+    query: str = ""
+    guides_open: bool = false
+    feedback_open: bool = false
+    results: str = ""
+    status: str = ""
+    serial: u64 = 0
+    lookup: str = ""
+    busy: str = ""
+}
+
+// Replies for an inactive Learning panel are ignored. Drop only the pending
+// tags, keeping the rule draft and any completed results for the same key.
+fn leave_lessons(mut lessons: Lessons) {
+    lessons.busy = ""
+    if !lessons.lookup.is_empty() {
+        lessons.lookup = ""
+        lessons.status = ""
+    }
+}
+
+priv fn learning_view(cfg:Config) -> Learning {
+    let groups=std.Map.new<str,u64>()
+    let skills=Vec.new<Lesson>()
+    for row in cfg.skills {
+        let name=string(row,"project")
+        let group=groups.get(name) ?? groups.len()
+        groups.insert(name,group)
+        skills.push(Lesson{group,state:string(row,"state"),accepted:num(row,"accepted")>0,
+            recurring:enabled(row,"recurring"),corrected:num(row,"corrections")>0})
+    }
+    let input=LearningRequest{op:"learning",pairs:rows(cfg.related,"pairs").len().to_u32(),
+        editable:enabled(cfg.library,"editable"),skills}
+    learning_projection(std.bytes.of_str(std.json.encode(input))) ?? Learning{pending:0,compare:false,hint:false}
+}
+
+fn choose_lesson(mut s:Model,id:u64) {
+    let view=learning_view(s.cfg)
+    let fresh=Lessons{serial:s.lessons.serial+1,feedback_open:s.lessons.feedback_open}
+    if id==0 && view.compare {
+        fresh.comparison=.Some(0)
+    } else {
+        for i in 0..s.cfg.skills.len() {
+            if i>=view.rows.len() {break}
+            let rule=s.cfg.skills[i]
+            let value=num(rule,"id")
+            if id!=0 && value!=id {continue}
+            let row=view.rows[i]
+            let key="$value/${num(rule,"rev")}/${num(rule,"accepted")}/${row.active}/${row.library}/${string(s.cfg.library,"revision")}"
+            if key==s.lessons.key {
+                s.lessons.view=view.clone()
+                s.lessons.selected=i
+                return
+            }
+            fresh.key=key
+            fresh.selected=i
+            fresh.guides_open=row.library=="proposal"
+            fresh.saved=string(rule,"text").replace("\r\n","\n").replace("\r","\n")
+            fresh.draft=fresh.saved.clone()
+            break
+        }
+    }
+    fresh.view=view
+    s.lessons=fresh
+}
+
+priv fn related_rows(s:Model) -> str {
+    let pairs=rows(s.cfg.related,"pairs")
+    let note=match string(s.cfg.related,"state") {
+        "checking"=>"Local Ollama is checking for related corrections. Reopen Learning for results.",
+        "unavailable"=>"Local comparison unavailable. Exact matches still work.",
+        _=>""
+    }
+    if pairs.is_empty() && note.is_empty() {return ""}
+    let result="<div class=\"group\"><h3>Related corrections <b>${pairs.len()}</b></h3>"
+    if !note.is_empty() {result.push("<p class=\"skill-hint\">$note</p>")}
+    for i in 0..pairs.len() {
+        let pair=pairs[i]
+        let left=get(pair,"left")
+        let a=num(left,"task")
+        let b=num(get(pair,"right"),"task")
+        let cls=if s.lessons.comparison==.Some(i) {"row selected"} else {"row"}
+        let label="<span class=\"meta\">${project(string(pair,"project"))}<b>#$a · #$b</b></span><strong>${html(left,"text")}</strong><span class=\"worker\">Compare wording →</span>"
+        result.push(btn("compare",label,cls,"$i"))
+    }
+    result.push("</div>")
+    result
+}
+
+priv fn feedback_history(s:Model) -> str {
+    if s.cfg.guideFeedback.is_empty() {return ""}
+    let opened=if s.lessons.feedback_open {" open"} else {""}
+    let result="<details id=\"guide-feedback\" data-action=\"feedback\" class=\"guide\"$opened><summary><strong>Skill feedback</strong><small>Recent ratings · ${s.cfg.guideFeedback.len()}</small></summary>"
+    for row in s.cfg.guideFeedback {
+        let task=num(row,"task")
+        let state=if enabled(row,"accepted") {"Accepted"} else {"Pending review"}
+        let rating=if string(row,"rating")=="helpful" {"Helpful"} else {"Not useful"}
+        let first=num(row,"line")
+        let end=num(row,"end")
+        let lines=if first==end {"Line $first"} else {"Lines $first–$end"}
+        result.push("<a class=\"feedback-item\" href=\"#task/$task/context\" target=\"_blank\" rel=\"noopener\"><span><strong>$rating</strong> · $state</span><small>${html(row,"id")} · $lines</small><span>${html(row,"project")} · #$task ${html(row,"title")} ↗</span></a>")
+    }
+    result.push("</details>")
+    result
+}
+
+fn lesson_list(s:Model) -> str {
+    let result=related_rows(s)
+    let related=!result.is_empty()
+    result.push(feedback_history(s))
+    if related && !s.cfg.skills.is_empty() {result.push("<div class=\"group\"><h3>Project skills</h3></div>")}
+    if s.lessons.view.hint {result.push("<p class=\"skill-hint\">No repeats yet. Rules from two accepted reviews appear first.</p>")}
+    for i in 0..s.cfg.skills.len() {
+        if i>=s.lessons.view.rows.len() {break}
+        let rule=s.cfg.skills[i]
+        let badge=s.lessons.view.rows[i].badge
+        let label="<span class=\"meta\">${project(string(rule,"project"))} <b>${html(rule,"state")}</b></span><strong>${code(string(rule,"text"))}</strong>"
+        if !badge.is_empty() {
+            let text=if badge=="correction" {"Repeated correction · ${num(rule,"corrections")} tasks"}
+                else {"Recurring · ${num(rule,"accepted")} accepted reviews"}
+            label.push("<span class=\"worker recurring\">${ico("learn")} $text</span>")
+        }
+        let cls=if i==s.lessons.selected && !s.lessons.key.is_empty() {"row selected"} else {"row"}
+        result.push(btn("skillview",label,cls,string(rule,"id")))
+    }
+    if result.is_empty() {return "<p class=\"empty\">Suggestions appear here after a verified run.</p>"}
+    result
+}
+
+priv fn decimal_score(n:u64) -> str {
+    let whole=n/1000
+    let part=n%1000
+    let prefix=if part<10 {"00"} else if part<100 {"0"} else {""}
+    "$whole.$prefix$part"
+}
+
+priv fn compare_panel(pair:std.json.Value) -> str {
+    let result="<article class=\"learning\" id=\"comparison\"><h2>Compare corrections</h2><p class=\"meta\">${project(string(pair,"project"))} · 2 accepted tasks</p>"
+    result.push("<p id=\"wording-hint\">If both corrections mean the same thing, choose the wording to keep.</p><div role=\"radiogroup\" aria-labelledby=\"wording-hint\">")
+    for side in ["left","right"] {
+        let row=get(pair,side)
+        let id=num(row,"task")
+        result.push("<div class=\"review-card\"><a href=\"#task/$id/activity\" class=\"open-source\" target=\"_blank\" rel=\"noopener\">#$id · ${html(row,"title")} ↗</a>")
+        result.push("<label class=\"check\"><input type=\"radio\" name=\"wording\" value=\"$side\"><span class=\"review-quote\">${html(row,"text")}</span></label></div>")
+    }
+    result.push("</div><div class=\"buttons\">${btn("separate","Keep separate")}<button class=\"primary\" data-do=\"suggest\" disabled>Suggest rule</button></div>")
+    result.push("<p>You can review the suggested rule before enabling it or updating a skill.</p><h3>Why Relay paired these</h3><p>${html(pair,"reason")}</p>")
+    result.push("<small>Local Ollama · Cosine similarity ${decimal_score(num(pair,"score"))} · Minimum ${decimal_score(num(pair,"threshold"))}</small></article>")
+    result
+}
+
+priv fn lesson_evidence(rule:std.json.Value) -> str {
+    let evidence=rows(rule,"evidence")
+    let accepted=num(rule,"accepted")
+    if !enabled(rule,"recurring") {
+        let source=if evidence.is_empty() {num(rule,"task")} else {num(evidence[0],"task")}
+        let meta=if accepted>0 {"<small>1 accepted review</small>"} else {""}
+        return "<div class=\"review-tools\">${btn("source","Open source task #$source","","$source")}$meta</div>"
+    }
+    let result="<h3>Recurring · $accepted accepted reviews"
+    if accepted>evidence.len() {
+        let label=if enabled(rule,"corrections") {"showing"} else {"latest"}
+        result.push(" · $label ${evidence.len()}")
+    }
+    result.push("</h3>")
+    for row in evidence {
+        let id=num(row,"task")
+        let meta=if enabled(row,"paraphrase") {"Confirmed paraphrase"} else if enabled(row,"correction") {"Your correction"} else {"Worker suggestion"}
+        if enabled(row,"revision") {meta.push(" · ${source_label(string(row,"revision"))}")}
+        if num(row,"checks")>0 {meta.push(" · ${num(row,"passed")}/${num(row,"checks")} checks passed")}
+        if enabled(row,"milestone") {meta.push(" · ${html(row,"milestone")}")}
+        result.push("<div class=\"review-card\"><div class=\"review-quote\">${html(row,"rule")}</div><div class=\"review-tools\"><a class=\"open-source\" href=\"#task/$id/activity\" target=\"_blank\" rel=\"noopener\">#$id · ${html(row,"title")} ↗</a><small>$meta</small></div></div>")
+    }
+    result
+}
+
+priv fn rule_library(s:Model,proposal:bool) -> str {
+    let open=if s.lessons.guides_open {" open"} else {""}
+    let result="<details id=\"lesson-guides\" class=\"guide\" data-action=\"lesson-guides\"$open><summary><strong>Update library</strong></summary>"
+    if proposal {
+        let text=s.lessons.saved.trim().replace("\n"," ")
+        result.push("<div class=\"review-quote\">- ${esc(text)}</div><small>Review the diff before adding this lesson to a skill shared across projects.</small>")
+    } else {
+        result.push("<small>Draft this rule in an existing skill. You can edit it and review the diff before committing locally.</small>")
+    }
+    result.push("<form id=\"lesson-search\"><input id=\"lesson-query\" type=\"search\" aria-label=\"Find a skill or topic\" placeholder=\"Skill or topic\" maxlength=\"120\" autocomplete=\"off\"><button>Find skill</button></form>")
+    result.push("<div role=\"status\">${esc(s.lessons.status)}</div><div id=\"lesson-results\">${s.lessons.results}</div></details>")
+    result
+}
+
+priv fn rule_panel(s:Model,rule:std.json.Value,row:LessonRow) -> str {
+    let state=string(rule,"state")
+    let active=state=="Enabled"
+    let corrections=num(rule,"corrections")
+    let title=if corrections>0 {"Repeated correction"} else {"Project skill"}
+    let result="<article class=\"learning\"><h2>$title</h2><p class=\"meta\">${project(string(rule,"project"))} · ${esc(state)} · rev ${num(rule,"rev")} · ${row.active}/3 active</p><p>"
+    if corrections>0 {result.push("You requested this change on $corrections tasks you accepted. ")}
+    result.push("Future workers on this project receive enabled rules. Evidence stays here.")
+    if active {result.push(" Saving an edit returns the rule to review.")}
+    result.push("</p><label>Rule<textarea id=\"rule\" rows=\"4\" aria-describedby=\"rule-size rule-hint\"></textarea></label>")
+    result.push("<div class=\"review-tools\"><small id=\"rule-size\"></small><strong id=\"rule-hint\" role=\"status\"></strong></div><div class=\"buttons\">")
+    if state=="Suggested" {result.push(btn("dismiss","Dismiss"))}
+    result.push(btn("save","Save edit"))
+    result.push(if active {btn("disable","Disable")} else {btn("enable","Enable skill","primary")})
+    result.push("</div>")
+    if !row.library.is_empty() {result.push(rule_library(s,row.library=="proposal"))}
+    result.push(lesson_evidence(rule))
+    if active {
+        result.push("<h3>Shared memory</h3><p>Preview only. Nothing is written to shared memory.</p>${btn("memory","Preview memory-mcp")}<pre id=\"memory\"></pre>")
+    }
+    result.push("</article>")
+    result
+}
+priv fn rule_check(s:Model,rule:std.json.Value,mut out:Vec<Command>) -> RuleControls {
+    let limit=if enabled(rule,"limit") {num(rule,"limit")} else {1200}
+    let bytes=s.lessons.draft.trim().len()
+    let changed=s.lessons.draft!=s.lessons.saved
+    let active=s.lessons.view.rows[s.lessons.selected].active
+    let input=RuleRequest{op:"rule",bytes,limit,active,enabled:string(rule,"state")=="Enabled",changed}
+    let controls=rule_projection(std.bytes.of_str(std.json.encode(input))) ?? RuleControls{hint:"limit",save:false,enable:false}
+    let hint=match controls.hint {
+        "empty"=>"Enter a rule.",
+        "long"=>"Shorten to 1,200 bytes to save.",
+        "limit"=>"Shorten and save before enabling.",
+        "save"=>"Save edit first.",
+        "full"=>"Disable a skill in this project first.",
+        _=>""
+    }
+    let busy=!s.lessons.busy.is_empty()
+    text(mut out,"#rule-size","$bytes/$limit bytes")
+    text(mut out,"#rule-hint",hint)
+    flag(mut out,"#lesson-guides","hidden",changed)
+    flag(mut out,".learning [data-do=save]","disabled",busy || !controls.save)
+    flag(mut out,".learning [data-do=enable]","disabled",busy || !controls.enable)
+    flag(mut out,".learning [data-do=dismiss],.learning [data-do=disable],.learning [data-do=memory]","disabled",busy || changed)
+    if changed {text(mut out,"#memory","")}
+    controls
+}
+
+fn lesson_panel(mut s:Model,mut out:Vec<Command>) {
+    let result="<div class=\"bar\">${back()}<div class=\"meta\">${ico("learn")} Learning</div></div>"
+    if s.lessons.comparison is .Some(i) {
+        let pairs=rows(s.cfg.related,"pairs")
+        if i<pairs.len() {result.push(compare_panel(pairs[i]))}
+    } else if !s.lessons.key.is_empty() {
+        let index=s.lessons.selected
+        result.push(rule_panel(s,s.cfg.skills[index],s.lessons.view.rows[index]))
+    } else {
+        result.push("<article class=\"learning\"><h2>Learn from verified work</h2><p>After a review, propose a rule from the task. Enabled rules are included in future work for the same project.</p></article>")
+    }
+    markup(mut out,"#detail",result)
+    if !s.lessons.key.is_empty() {
+        emit(mut out,"value","#rule",s.lessons.draft)
+        emit(mut out,"value","#lesson-query",s.lessons.query)
+        let _=rule_check(s,s.cfg.skills[s.lessons.selected],mut out)
+    }
+}
+
+priv fn lesson_search(mut s:Model,mut out:Vec<Command>) {
+    if s.lessons.key.is_empty() || s.lessons.draft!=s.lessons.saved {return}
+    s.lessons.serial+=1
+    s.lessons.lookup="lesson-search:${s.lessons.serial}"
+    let rule=s.cfg.skills[s.lessons.selected]
+    let payload=std.json.object()
+    for key in ["rev","accepted"] {payload.push(key,get(rule,key))}
+    payload.push("lesson",get(rule,"id"))
+    payload.push("query",encode_text(s.lessons.query.trim()))
+    s.lessons.status="Matching skills locally…"
+    s.lessons.results=""
+    text(mut out,"#lesson-results","")
+    text(mut out,"#lesson-guides [role=status]",s.lessons.status)
+    request(mut out,s.lessons.lookup,"lesson-guides",payload.finish().encode())
+}
+
+priv fn lesson_results(mut s:Model,e:Signal,data:[u8],mut out:Vec<Command>) {
+    if s.lessons.key.is_empty() || e.id!=s.lessons.lookup {return}
+    s.lessons.lookup=""
+    let result=reply(data)
+    let matches=rows(result,"rows")
+    let query=!s.lessons.query.trim().is_empty()
+    s.lessons.status=if !ok(e) {problem(data)}
+        else if matches.is_empty() {if query {"No matching skills."} else {"No suggestions. Try a skill name or topic."}}
+        else if query {"Matching skills"} else {"Suggested for this rule"}
+    let rule=s.cfg.skills[s.lessons.selected]
+    let path="${num(rule,"id")}/${num(rule,"rev")}/${num(rule,"accepted")}/${html(result,"revision")}"
+    let content=""
+    if ok(e) {
+        for row in matches {
+            let id=html(row,"id")
+            let terms=Vec.new<str>()
+            for reason in rows(row,"reasons") {terms.push(esc(plain(reason)))}
+            let action=if enabled(row,"included") {"<small>Already included</small>"}
+                else {"<a class=\"open-source\" href=\"/library/#lesson/$path/$id\" target=\"_blank\" rel=\"noopener\" title=\"Open a draft in a new tab\">Draft edit</a>"}
+            content.push("<div class=\"review-tools\"><div><strong>$id</strong><small>${std.text.join(terms," · ")}</small></div>$action</div>")
+        }
+    }
+    s.lessons.results=content.clone()
+    text(mut out,"#lesson-guides [role=status]",s.lessons.status)
+    markup(mut out,"#lesson-results",content)
+}
+
+priv fn lesson_action(mut s:Model,action:str,mut out:Vec<Command>) {
+    if !s.lessons.busy.is_empty() {return}
+    let payload=std.json.object()
+    if s.lessons.comparison is .Some(i) {
+        let pairs=rows(s.cfg.related,"pairs")
+        if i>=pairs.len() || (action!="separate" && action!="suggest") {return}
+        let choice=if action=="separate" {"separate"} else {s.lessons.choice.clone()}
+        if choice.is_empty() {return}
+        payload.push("op",encode_text("related"))
+        payload.push("choice",encode_text(choice))
+        for side in ["left","right"] {payload.push(side,get(get(pairs[i],side),"task"))}
+    } else {
+        if s.lessons.key.is_empty() {return}
+        let rule=s.cfg.skills[s.lessons.selected]
+        let controls=rule_check(s,rule,mut out)
+        if action!="save" && s.lessons.draft!=s.lessons.saved {
+            say(mut out,"Save your edit before continuing.")
+            return
+        }
+        if action=="save" && !controls.save || action=="enable" && !controls.enable {return}
+        payload.push("op",encode_text("skill"))
+        payload.push("action",encode_text(action))
+        payload.push("id",get(rule,"id"))
+        payload.push("rev",get(rule,"rev"))
+        payload.push("text",encode_text(s.lessons.draft))
+    }
+    s.lessons.serial+=1
+    s.lessons.busy="lesson-action:$action:${s.lessons.serial}"
+    flag(mut out,".learning input,.learning button,#rule","disabled",true)
+    request(mut out,s.lessons.busy,"action",payload.finish().encode())
+}
+
+priv fn lesson_outcome(mut s:Model,e:Signal,data:[u8],mut out:Vec<Command>) {
+    if s.lessons.busy!=e.id {return}
+    let parts=e.id.split(":")
+    s.lessons.busy=""
+    flag(mut out,".learning input,.learning button,#rule","disabled",false)
+    let pair=s.lessons.comparison.is_some()
+    if !pair && !s.lessons.key.is_empty() {let _=rule_check(s,s.cfg.skills[s.lessons.selected],mut out)}
+    if !ok(e) {
+        if pair {refresh(mut s,0,mut out)}
+        say(mut out,problem(data))
+        return
+    }
+    let result=reply(data)
+    if pair {
+        let id=num(result,"id")
+        refresh(mut s,id,mut out,false,s.reading)
+        say(mut out,if id>0 {"Rule suggested in Learning."} else {"Kept these corrections separate."})
+    } else if parts[1]=="memory" {
+        if s.lessons.saved==s.lessons.draft {text(mut out,"#memory",std.json.encode_pretty(result))}
+    } else {
+        let id=if parts[1]=="dismiss" {0} else {num(s.cfg.skills[s.lessons.selected],"id")}
+        refresh(mut s,id,mut out,false,s.reading)
+        say(mut out,"Skill updated")
+    }
+}
+
+fn lesson_event(mut s:Model,e:Signal,data:[u8],mut out:Vec<Command>) -> bool {
+    if s.mode!="Learning" {return false}
+    if e.op=="response" {
+        if e.id.starts_with("lesson-search:") {lesson_results(mut s,e,data,mut out);return true}
+        if e.id.starts_with("lesson-action:") {lesson_outcome(mut s,e,data,mut out);return true}
+        return false
+    }
+    if e.op=="toggle" && e.id=="guide-feedback" {s.lessons.feedback_open=e.checked;return true}
+    if e.op=="click" && field(e.meta,"do")=="compare" {
+        reading(mut s,true,mut out)
+        if s.lessons.draft!=s.lessons.saved {
+            emit(mut out,"focus","#rule")
+            say(mut out,"Save or undo your edit before comparing corrections.")
+            return true
+        }
+        let index=integer(field(e.meta,"id"))
+        if s.lessons.comparison==.Some(index) || index>=rows(s.cfg.related,"pairs").len() {return true}
+        s.lessons=Lessons{serial:s.lessons.serial+1,view:s.lessons.view.clone(),comparison:.Some(index),feedback_open:s.lessons.feedback_open}
+        list(s,board_view(s),mut out)
+        lesson_panel(mut s,mut out)
+        return true
+    }
+    if e.op=="change" && e.name=="wording" && (e.value=="left" || e.value=="right") {
+        s.lessons.choice=e.value.clone()
+        flag(mut out,"#comparison [data-do=suggest]","disabled",false)
+        return true
+    }
+    if e.op=="click" {
+        let action=field(e.meta,"do")
+        for kind in ["suggest","separate","save","enable","disable","dismiss","memory"] {
+            if action==kind {lesson_action(mut s,action,mut out);return true}
+        }
+    }
+    if s.lessons.key.is_empty() {return false}
+    if e.op=="input" && e.id=="rule" {
+        s.lessons.draft=e.value.clone()
+        let _=rule_check(s,s.cfg.skills[s.lessons.selected],mut out)
+        return true
+    }
+    if e.op=="toggle" && e.id=="lesson-guides" {
+        let was=s.lessons.guides_open
+        s.lessons.guides_open=e.checked
+        if e.checked && (!was || s.lessons.status.is_empty()) {lesson_search(mut s,mut out)}
+        return true
+    }
+    if e.op=="input" && e.id=="lesson-query" {
+        s.lessons.query=e.value.clone()
+        s.lessons.lookup=""
+        if e.value.is_empty() {lesson_search(mut s,mut out)}
+        return true
+    }
+    if e.op=="submit" && e.id=="lesson-search" {lesson_search(mut s,mut out);return true}
+    false
+}
+
+test "Comparison, recurring evidence and project capacity belong to the same settings snapshot" {
+    let cfg=std.json.decode<Config>(r#"{"skills":[{"state":"Enabled","project":"a","text":"A"},{"state":"Suggested","project":"a","text":"B","accepted":2,"recurring":true,"corrections":2},{"state":"Enabled","project":"b","text":"C"}],"related":{"pairs":[{}]},"library":{"editable":true}}"#)?
+    let view=learning_view(cfg)
+    assert view.pending==2 && view.compare
+    assert view.rows[1].active==1 && view.rows[1].badge=="correction" && view.rows[1].library=="proposal"
+    assert decimal_score(807)=="0.807" && decimal_score(1000)=="1.000"
+}

@@ -1,0 +1,228 @@
+namespace page
+
+// Bind the confirmation to both the parent task and the registered snapshot
+// shown in this dialog. A later preview always needs a fresh ticket.
+struct Rebase {
+    id: u64 = 0
+    rev: u64 = 0
+    target: str = ""
+    source: str = ""
+    pending: str = ""
+    token: str = ""
+    canInherit: bool = false
+}
+
+@derive(std.Json)
+priv struct RebasePreview {
+    status: str
+    id: u64
+    rev: u64
+    project: str
+    source: str
+    target: str
+    files: Vec<str> = []
+    diff: str = ""
+    patchFiles: Vec<str> = []
+    patch: str = ""
+    token: str
+    canInherit: bool = false
+}
+
+fn rebase_target(cfg: Config,t: Task) -> str {
+    if t.id == 0 || t.stage == "Working" || !t.pendingScope.is_empty() || !t.repository.is_empty() ||
+        !cfg.refreshProjects.contains(t.project) || !hex_id(t.sourceRev,40) ||
+        !t.registration.is_empty() { return "" }
+    let key = t.scope
+    if key.starts_with("files-") { if !hex_id(key[6..key.len()],16) { return "" } }
+    else if key.starts_with("ranges-") { if !hex_id(key[7..key.len()],16) { return "" } }
+    else { return "" }
+    for offer in cfg.registered {
+        if string(offer,"project") != t.project { continue }
+        let target = string(offer,"revision")
+        let scopes = rows(offer,"scopes")
+        if hex_id(target,40) && target != t.sourceRev && scopes.len() == 1 &&
+            string(scopes[0],"id") == t.scope && get(scopes[0],"repository").is_null() { return target }
+    }
+    ""
+}
+
+fn rebase_offer(s: Model) -> str {
+    let t = s.item.task
+    let target = rebase_target(s.cfg,t)
+    if target.is_empty() { return "" }
+    let button = btn("rebase","Rebase task…","","${t.id}:${t.rev}:$target")
+    "<div class=\"rebase-offer\"><span>New snapshot <code title=\"$target\">${short_id(target)}</code></span>$button</div>"
+}
+
+priv fn rebase_summary(r: RebasePreview) -> str {
+    let body = "<div class=\"snapshot-revisions\"><strong>Snapshot</strong><code title=\"${r.source}\">${short_id(r.source)}</code> → <code title=\"${r.target}\">${short_id(r.target)}</code></div>"
+    body.push("<p>Create a separate <strong>Ready</strong> task with the same title and model. Earlier activity and reports remain available as history.</p>")
+    body.push("<p>The original task keeps its plan, skills, attached context and approvals. Relay won’t start a worker, contact a model or edit your checkout.</p>")
+    if !r.patchFiles.is_empty() {
+        let files = if r.patchFiles.len() == 1 { "1 file" } else { "${r.patchFiles.len()} files" }
+        body.push("<div class=\"carried-edits\"><strong>Unapproved edits in $files</strong><br>These edits will carry over. Run the new task with edits enabled and review the changes again.</div>")
+    }
+    if r.canInherit {
+        body.push(r#"<label class="check"><input name="inheritSession" type="checkbox" aria-describedby="inherit-note">Fork saved Codex history</label>
+          <div id="inherit-note">Codex copies the conversation only when you start the new task with this history.</div>"#)
+    }
+    if r.files.is_empty() { body.push("<p>The selected files are unchanged.</p>") }
+    else {
+        body.push("<details open><summary>Snapshot changes</summary>")
+        body.push(changed_files(r.files,r.diff,"Snapshot diff"))
+        body.push("</details>")
+    }
+    if !r.patchFiles.is_empty() {
+        body.push("<details open><summary>Task edits carried forward</summary>")
+        body.push(changed_files(r.patchFiles,r.patch,"Carried patch"))
+        body.push("</details>")
+    }
+    body
+}
+
+priv fn rebase_request(mut s: Model,apply: bool,inherit: bool,mut out: Vec<Command>) {
+    let op = if apply { "apply" } else { "preview" }
+    let payload = task_action(s.item.task,op)
+    payload.insert("target",encode_text(s.dialog.rebase.target))
+    if apply {
+        payload.insert("token",encode_text(s.dialog.rebase.token))
+        payload.insert("inheritSession",encode_flag(inherit && s.dialog.rebase.canInherit))
+        s.dialog.rebase.token = ""
+        text(mut out,"#rebase-info","Creating the Ready task… Closing this window won’t cancel it.")
+        text(mut out,"#form [data-do=cancel]","Close")
+        flag(mut out,"#submit","hidden",true)
+    }
+    s.dialog.rebase.pending = "rebase:$op:${s.dialog.generation}"
+    request(mut out,s.dialog.rebase.pending,"rebase",std.json.encode(payload))
+}
+
+priv fn accept_rebase(mut s: Model,apply: bool,data: [u8],mut out: Vec<Command>) -> bool {
+    let d = s.dialog.rebase
+    if apply {
+        let child = std.json.decode_bytes<Task>(data) catch { _ => return false }
+        if child.id == 0 || child.id == d.id || child.parent != d.id || child.sourceRev != d.target ||
+            child.stage != "Ready" || child.project != s.dialog.project { return false }
+        open_result(mut s,child.id,child.stage,mut out)
+        return true
+    }
+    let r = std.json.decode_bytes<RebasePreview>(data) catch { _ => return false }
+    if r.status != "ready" || r.id != d.id || r.rev != d.rev || r.project != s.dialog.project ||
+        r.source != d.source || r.target != d.target || !hex_id(r.token,64) ||
+        r.files.is_empty() != r.diff.is_empty() || r.patchFiles.is_empty() != r.patch.is_empty() { return false }
+    s.dialog.rebase.token = r.token.clone()
+    s.dialog.rebase.canInherit = r.canInherit
+    markup(mut out,"#rebase-info",rebase_summary(r))
+    flag(mut out,"#submit","hidden",false)
+    true
+}
+
+fn rebase_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    if e.op == "click" && field(e.meta,"do") == "rebase" {
+        if e.modal || (s.loading && !s.pending.soft) { return true }
+        let t = s.item.task.clone()
+        let target = rebase_target(s.cfg,t)
+        if target.is_empty() || field(e.meta,"id") != "${t.id}:${t.rev}:$target" { return true }
+        let body = "<div id=\"rebase-task\">${esc(t.project)} · ${esc(t.title)}</div><div id=\"rebase-info\" role=\"status\">Comparing snapshots…</div>"
+        dialog(mut s,"rebase","Rebase task","Create Ready task",body,mut out)
+        s.dialog.project = t.project.clone()
+        s.dialog.rebase = Rebase { id:t.id, rev:t.rev, source:t.sourceRev.clone(), target }
+        rebase_request(mut s,false,false,mut out)
+        emit(mut out,"open","#dialog")
+        return true
+    }
+    if s.dialog.op != "rebase" || !e.modal { return false }
+    if e.op != "submit" && e.op != "response" { return true }
+    let d = s.dialog.rebase
+    let t = s.item.task
+    let same = d.id == t.id && d.rev == t.rev && t.project == s.dialog.project &&
+        d.source == t.sourceRev && d.target == rebase_target(s.cfg,t)
+    if e.op == "submit" && e.id == "form" && d.pending.is_empty() && !d.token.is_empty() {
+        if !same {
+            s.dialog.rebase = Rebase {}
+            flag(mut out,"#submit","hidden",true)
+            text(mut out,"#form [data-do=cancel]","Close")
+            text(mut out,"#rebase-info","Task or snapshot changed. Close this window and preview the rebase again.")
+            return true
+        }
+        rebase_request(mut s,true,e.fields.contains("inheritSession"),mut out)
+        return true
+    }
+    if e.op == "response" && !d.pending.is_empty() && e.id == d.pending {
+        let apply = e.id.starts_with("rebase:apply:")
+        let id = t.id
+        s.dialog.rebase.pending = ""
+        if ok(e) && same && accept_rebase(mut s,apply,data,mut out) { return true }
+        let unknown = if apply { "Creation unconfirmed. Check the board before trying again." }
+            else { "Couldn’t confirm this preview. Close the window and reopen the task." }
+        text(mut out,"#rebase-info",if e.status == 409 { problem(data) } else { unknown })
+        text(mut out,"#form [data-do=cancel]","Close")
+        if e.status == 409 || apply { refresh(mut s,id,mut out,false,s.reading) }
+    }
+    true
+}
+
+test "only fixed stale snapshots without active work or expanded scope offer a rebase" {
+    let s = Model {}
+    let target = "1123456789abcdef0123456789abcdef01234567"
+    let t = Task { id:7,project:"Sample",scope:"files-0123456789abcdef",sourceRev:"0123456789abcdef0123456789abcdef01234567" }
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Sample","revision":"1123456789abcdef0123456789abcdef01234567","scopes":[{"id":"files-0123456789abcdef"}]}"#)?]
+    assert rebase_target(s.cfg,t).is_empty()
+    s.cfg.refreshProjects = ["Sample"]
+    assert rebase_target(s.cfg,t) == target
+    t.repository = "repo"
+    assert rebase_target(s.cfg,t).is_empty()
+    t.repository = ""
+    t.registration = t.scope.clone()
+    assert rebase_target(s.cfg,t).is_empty()
+    t.registration = ""
+    t.stage = "Working"
+    assert rebase_target(s.cfg,t).is_empty()
+    t.stage = "Blocked"
+    t.pendingScope = "scope"
+    assert rebase_target(s.cfg,t).is_empty()
+    t.pendingScope = ""
+    assert rebase_target(s.cfg,t) == target
+    t.scope = "ranges-0123456789abcdef"
+    assert rebase_target(s.cfg,t).is_empty()
+}
+
+test "a rebase ticket is consumed once and stale replies cannot opt into Codex history" {
+    let s = Model {}
+    let out = Vec.new<Command>()
+    let target = "1123456789abcdef0123456789abcdef01234567"
+    let t = Task { id:7,rev:2,project:"Sample",scope:"ranges-0123456789abcdef",sourceRev:"0123456789abcdef0123456789abcdef01234567" }
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Sample","revision":"1123456789abcdef0123456789abcdef01234567","scopes":[{"id":"ranges-0123456789abcdef"}]}"#)?]
+    s.cfg.refreshProjects = ["Sample"]
+    s.item.task = t.clone()
+    let preview = Signal {op:"click"}
+    preview.meta.insert("do","rebase")
+    preview.meta.insert("id","7:2:$target")
+    update(mut s,preview,[],mut out)
+    let first = Signal {op:"response",id:s.dialog.rebase.pending.clone(),status:200,modal:true}
+    update(mut s,Signal { op:"close",id:"dialog" },[],mut out)
+    update(mut s,preview,[],mut out)
+    let second = Signal {op:"response",id:s.dialog.rebase.pending.clone(),status:200,modal:true}
+    let result = RebasePreview { status:"ready",project:"Sample",id:7,rev:2,source:t.sourceRev.clone(),target:target.clone(),
+        token:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+    let json = std.json.encode(result)
+    update(mut s,first,std.bytes.of_str(json),mut out)
+    assert s.dialog.rebase.pending == second.id && s.dialog.rebase.token.is_empty()
+    update(mut s,second,std.bytes.of_str(json),mut out)
+    let apply = Signal { op:"submit",id:"form",modal:true }
+    apply.fields.insert("inheritSession","on")
+    s.item.task.rev = 3
+    update(mut s,apply,[],mut out)
+    assert s.dialog.rebase.pending.is_empty() && s.dialog.rebase.token.is_empty()
+    s.item.task.rev = 2
+    update(mut s,Signal { op:"close",id:"dialog" },[],mut out)
+    update(mut s,preview,[],mut out)
+    let fresh = Signal {op:"response",id:s.dialog.rebase.pending.clone(),status:200,modal:true}
+    update(mut s,fresh,std.bytes.of_str(json),mut out)
+    update(mut s,apply,[],mut out)
+    let pending = s.dialog.rebase.pending.clone()
+    assert pending.starts_with("rebase:apply:") && s.dialog.rebase.token.is_empty()
+    let size = out.len()
+    assert out[size-1].at == "/api/rebase" && out[size-1].value.contains("\"inheritSession\":false")
+    update(mut s,apply,[],mut out)
+    assert s.dialog.rebase.pending == pending && out.len() == size
+}

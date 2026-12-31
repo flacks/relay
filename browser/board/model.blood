@@ -234,6 +234,7 @@ fn refresh_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
     let .Some(tasks) = s.pending.board else { return }
     let .Some(cfg) = s.pending.settings else { return }
     let changed = !soft || cfg.skills != s.cfg.skills || cfg.source != s.cfg.source ||
+        rebase_target(cfg,s.item.task) != rebase_target(s.cfg,s.item.task) ||
         cfg.matrixProjects != s.cfg.matrixProjects || cfg.integrationProjects != s.cfg.integrationProjects ||
         provider_live(cfg.providers,selection(s.item.task)) != provider_live(s.cfg.providers,selection(s.item.task))
     s.cfg = cfg.clone()

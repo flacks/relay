@@ -10,6 +10,7 @@ struct Pending {
     tickets: str = ""
     integrations: Vec<IntegrationTicket> = []
     refreshes: Vec<RefreshTicket> = []
+    rebases: Vec<RebaseTicket> = []
     alert: bool = true
     compare: bool = true
     until: u64 = 0
@@ -23,6 +24,8 @@ service Dispatch {
     fn issue_integration(ticket: IntegrationTicket);
     fn take_integration(key: str) -> Option<IntegrationTicket>;
     fn issue_refresh(ticket: RefreshTicket);
+    fn issue_rebase(ticket: RebaseTicket);
+    fn take_rebase(key: str) -> Option<RebaseTicket>;
     fn take_refresh(key: str) -> Option<RefreshTicket>;
     fn wake(compare: bool);
     fn notified(compare: bool) -> bool;
@@ -63,6 +66,30 @@ layer Dispatcher(q: std.sync.Shared<std.sync.Mutex<Pending>>): Dispatch {
                 }
             }
             .None
+        })
+    }
+    fn issue_rebase(ticket: RebaseTicket) {
+        q.with_mutex(|mut p: Pending| -> () {
+            if p.rebases.len() >= 32 { p.rebases = p.rebases.slice(1,32) }
+            p.rebases.push(ticket.clone())
+        })
+    }
+    fn take_rebase(key: str) -> Option<RebaseTicket> {
+        q.with_mutex(|mut p: Pending| -> Option<RebaseTicket> {
+            // A second open browser must re-preview after a confirmation,
+            // even though creating a child leaves the original task unchanged.
+            let saved: Option<RebaseTicket> = .None
+            for ticket in p.rebases {
+                if ticket.token == key { saved = .Some(ticket.clone()) }
+            }
+            if saved is .Some(current) {
+                let keep = Vec.new<RebaseTicket>()
+                for other in p.rebases {
+                    if other.task != current.task { keep.push(other.clone()) }
+                }
+                p.rebases = keep
+            }
+            saved
         })
     }
     fn issue_refresh(ticket: RefreshTicket) {

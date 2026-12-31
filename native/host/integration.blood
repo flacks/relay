@@ -72,7 +72,7 @@ priv fn integration_checks(c: Settings, task: std.json.Value, files: std.json.Va
     path_array(checks)
 }
 
-priv fn integration_files(c: Settings, task: std.json.Value) -> std.json.Value
+fn integration_files(c: Settings, task: std.json.Value) -> std.json.Value
     needs {std.sys.Process} fails { Problem } {
     let project = field(task,"project")
     let files = member(member(c.bundles,project),"files")

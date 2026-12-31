@@ -345,6 +345,22 @@ case the saved revision stays at the approved commit until the next refresh.
 The packaged Relay source and fixed verification profiles remain deployment
 inputs.
 
+### Task rebasing
+
+The host compares a task’s original seed and saved files with the registered
+snapshot. The checkout socket rechecks ancestry and the exact bytes at both
+revisions. Temporary Git trees hold the two diffs and clean merge result.
+The one-use preview is bound to the task row, receipt, activity cutoff,
+saved turn fingerprint, branch and full file contents. The host repeats the
+comparison before creating the child. A second preview in another window
+expires when a client claims the task’s ticket.
+
+The child starts at the new unedited seed with any carried edits in its
+private files. The worker verifies the parent again inside the same SQLite
+transaction that copies its activity and optional session cutoff. It records
+a fork boundary and a rebase event. Prior reports remain readable but cannot
+supply a new approval or fresh learning evidence.
+
 ## Isolated builds
 
 

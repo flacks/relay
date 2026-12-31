@@ -44,6 +44,10 @@ priv struct Card {
     parent: i64 = 0
     tracked: bool = false
     inheritSession: bool = false
+    rebase: bool = false
+    priorFiles: str = ""
+    cutoff: i64 = 0
+    sessionKey: str = ""
     proof: CheckedSource = CheckedSource {}
 }
 
@@ -55,7 +59,8 @@ priv fn parent_card(mut db: bsqlite.Database, card: Card) -> BoardResult
     let row = rows.rows[0].vals
     let .Some(data) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
     let job = stored_task(data)?
-    if job.id != id.to_u64() || row[1].as_str() != .Some(card.files.clone()) ||
+    let previous = if card.rebase { card.priorFiles.clone() } else { card.files.clone() }
+    if job.id != id.to_u64() || row[1].as_str() != .Some(previous) ||
         !source_matches(mut db,id,data,!job.commit.is_empty(),card.proof)? {
         return BoardResult { error: "Task changed. Refresh and try again." }
     }
@@ -69,6 +74,20 @@ priv fn parent_card(mut db: bsqlite.Database, card: Card) -> BoardResult
         worker: job.worker.clone(), model: job.model.clone(), effort: job.effort.clone(), speed: job.speed.clone(),
         sourceRev: job.sourceRev.clone(), scope: card.scope.clone(), registration: job.registration.clone(),
         repository: job.repository.clone(), base: if job.commit.is_empty() { job.base.clone() } else { job.commit.clone() } }
+    if card.rebase {
+        // New inputs are authorized only by the host's snapshot operation.
+        // Recheck both the history cutoff and the private turn in this write.
+        if !card.tracked || !selected_scope(job.scope) || job.scope != card.scope ||
+            !job.registration.is_empty() || !job.repository.is_empty() || !card.repository.is_empty() ||
+            !card.references.is_empty() || card.withPlan || !card.key.is_empty() || job.title != card.title ||
+            card.sourceRev == job.sourceRev || card.sourceRev.len() != 40 || card.base.len() != 40 ||
+            card.cutoff != rebase_cutoff(mut db,id)? || card.sessionKey != rebase_session(mut db,job)? ||
+            (card.inheritSession && card.sessionKey.is_empty()) {
+            return BoardResult { error: "Task changed. Preview the rebase again." }
+        }
+        child.base = card.base.clone()
+        child.sourceRev = card.sourceRev.clone()
+    }
     if !card.tracked { child.brief = job.brief.clone() }
     BoardResult { task: child }
 }
@@ -108,7 +127,7 @@ priv fn insert_card(mut db: bsqlite.Database, card: Card) -> BoardResult
         let result = parent_card(mut db,card)?
         if !result.error.is_empty() { return result }
         job = result.task.clone()
-    } else if card.parent < 0 || card.worker.is_empty() || card.inheritSession {
+    } else if card.parent < 0 || card.worker.is_empty() || card.inheritSession || card.rebase {
         return BoardResult { error: "Invalid request" }
     }
     if !card.key.is_empty() {
@@ -144,6 +163,11 @@ priv fn insert_card(mut db: bsqlite.Database, card: Card) -> BoardResult
         if !error.is_empty() { return BoardResult { error } }
     }
     append_observation(mut db,id,if card.parent > 0 { "fork" } else { "created" },card.title)?
+    if card.rebase {
+        let old = stored_task(card.proof.data)?
+        let note = "Task #${old.id} rebased from ${old.sourceRev} to ${job.sourceRev}. Read the current files and recheck earlier findings."
+        append_observation(mut db,id,"rebased",note)?
+    }
     if card.withPlan {
         let error = attach_plan(mut db,id,job.project,card.planRev)?
         if !error.is_empty() { return BoardResult { error } }

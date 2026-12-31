@@ -165,6 +165,7 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
     let result = match call.op {
         "read" => read_api(c,call.path)?,
         "ask" => ask_source(c,parse(call.body)?)?,
+        "rebase" => rebase_task(c,tid,parse(call.body)?)?,
         "refresh" => refresh_project(c,parse(call.body)?)?,
         "integration" => integrate(c,tid,parse(call.body)?)?,
         "matrix" => matrix(c,call.path,call.body)?,

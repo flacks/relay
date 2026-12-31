@@ -16,7 +16,7 @@ fn refresh_projects(c: Settings) -> Vec<str> {
     names
 }
 
-priv fn digest_text(text: str) -> str {
+fn digest_text(text: str) -> str {
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
 }
 
@@ -29,7 +29,7 @@ priv fn registration_path(c: Settings, project: str) -> str {
     "${c.state}/registration-$key.json"
 }
 
-priv fn same_paths(first: std.json.Value, second: std.json.Value) -> bool {
+fn same_paths(first: std.json.Value, second: std.json.Value) -> bool {
     let paths = file_keys(first)
     if paths.is_empty() || paths.len() != file_keys(second).len() { return false }
     for path in paths {
@@ -72,7 +72,7 @@ priv fn refresh_expired() -> Problem {
     invalid("The preview expired or the branch changed. Check for updates again.")
 }
 
-priv fn read_snapshot(socket: str, project: str, source: str, expected: str, paths: Vec<str>, status: bool = false) -> std.json.Value
+fn read_snapshot(socket: str, project: str, source: str, expected: str, paths: Vec<str>, status: bool = false) -> std.json.Value
     needs { std.os.Libc, std.sys.Clock } fails { Problem } {
     let action = if status { "status" } else { "snapshot" }
     let query = obj([("op",js(action)),("project",js(project)),("source",js(source)),

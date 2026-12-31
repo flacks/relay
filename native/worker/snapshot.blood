@@ -17,6 +17,33 @@ priv struct ProjectSnapshot {
     pending: str = ""
     run: i64 = 0
     report: str = ""
+    cutoff: i64 = 0
+    sessionKey: str = ""
+}
+
+// Bind an optional saved turn without disclosing private provider identifiers.
+// The caller gets a fingerprint only for a session it can actually fork.
+fn rebase_session(mut db: bsqlite.Database, job: Task) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if job.worker != "openai" || job.model.is_empty() { return "" }
+    let rows = db.query_params(r#"SELECT thread,turn,turns FROM codex_sessions
+        WHERE task=? AND mode='saved' AND model=? AND turns>0"#,
+        [.Int(job.id.to_i64()),bsqlite.OwnedVal.text(job.model)])?
+    if rows.len() == 0 { return "" }
+    let row = rows.rows[0].vals
+    let .Some(thread) = row[0].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(turn) = row[1].as_str() else { fail bsqlite.Error.Mismatch }
+    let .Some(turns) = row[2].as_i64() else { fail bsqlite.Error.Mismatch }
+    if thread.is_empty() || turn.is_empty() { return "" }
+    let state = Checkpoint { model:job.model.clone(), mode:"saved", thread, turn, turns }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(state))))
+}
+
+fn rebase_cutoff(mut db: bsqlite.Database, id: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT coalesce(max(seq),0) FROM events WHERE task=?", [.Int(id)])?
+    let .Some(seq) = rows.rows[0].vals[0].as_i64() else { fail bsqlite.Error.Mismatch }
+    seq
 }
 
 priv fn snapshot_text(mut db: bsqlite.Database, sql: str, key: bsqlite.OwnedVal) -> str
@@ -62,8 +89,8 @@ fn project_snapshot(path: str, raw: str) -> str
     let board = op == "board" && req.id == 0
     let decision = op == "scope" || op == "decline"
     if !decision && (req.rev != -1 || !req.version.is_empty()) { return invalid }
-    let files = op == "launch" || op == "inspect" || decision || op == "fork"
-    let review = op == "review" || op == "patch" || op == "fork"
+    let files = op == "launch" || op == "inspect" || decision || op == "fork" || op == "rebase"
+    let review = op == "review" || op == "patch" || op == "fork" || op == "rebase"
     if !board && !files && !review && op != "task" && op != "run" { return invalid }
     let id = req.id
     let missing = r#"{"error":"Unknown task"}"#
@@ -79,6 +106,10 @@ fn project_snapshot(path: str, raw: str) -> str
     let job = stored_task(data)?
     if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
     let result = ProjectSnapshot { data }
+    if op == "rebase" {
+        result.cutoff = rebase_cutoff(mut db,id)?
+        result.sessionKey = rebase_session(mut db,job)?
+    }
     if decision {
         let stale = r#"{"error":"Reopen the task and check the current scope request."}"#
         if req.rev < 0 || job.rev != req.rev.to_u64() || req.version.is_empty() || job.pendingScope != req.version {

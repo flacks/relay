@@ -91,6 +91,15 @@ priv fn snapshot_diff(diff: str) -> str {
     body
 }
 
+fn changed_files(files: Vec<str>,diff: str,label: str) -> str {
+    let body = "<div class=\"snapshot-files\">"
+    for file in files { body.push("<div>${ico("file")}<code>${esc(file)}</code></div>") }
+    body.push("</div><pre tabindex=\"0\" aria-label=\"${esc(label)}\">")
+    body.push(snapshot_diff(diff))
+    body.push("</pre>")
+    body
+}
+
 priv fn show_snapshot(r: SnapshotReply) -> str {
     let body = "<div class=\"snapshot-revisions\"><strong>${esc(r.branch)}</strong> <code title=\"${r.source}\">${short_id(r.source)}</code> → <code title=\"${r.head}\">${short_id(r.head)}</code></div>"
     body.push("<p>Only new tasks use this snapshot. Existing tasks and their forks stay pinned.</p>")
@@ -98,12 +107,7 @@ priv fn show_snapshot(r: SnapshotReply) -> str {
     if r.files.is_empty() {
         body.push("<p><strong>The branch advanced.</strong> The selected files are unchanged.</p>")
     } else {
-        body.push("<div class=\"snapshot-files\">")
-        for file in r.files { body.push("<div>${ico("file")}<code>${esc(file)}</code></div>") }
-        body.push("</div>")
-        body.push("<pre tabindex=\"0\" aria-label=\"Snapshot diff\">")
-        body.push(snapshot_diff(r.diff))
-        body.push("</pre>")
+        body.push(changed_files(r.files,r.diff,"Snapshot diff"))
     }
     body
 }

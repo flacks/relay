@@ -8,7 +8,7 @@ fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoErr
     // Integration repeats the project checks before writing to a local branch.
     let op = if args.is_empty() { "board" } else { args[0].clone() }
     let timeout = match op {
-        "preview-integration" | "integrate" | "preview-refresh" | "refresh" => "90",
+        "preview-integration" | "integrate" | "preview-refresh" | "refresh" | "preview-rebase" | "rebase" => "90",
         "memories" | "include-memory" => "40",
         _ => "15",
     }
@@ -45,17 +45,34 @@ fn client(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoErr
 }
 
 @derive(std.Json)
-priv struct ConfirmationReply { status: str = "" }
+priv struct ConfirmationReply { status: str = "", stage: str = "", id: i64 = 0 }
 
 priv fn confirmed_response(op: str, raw: str) -> bool {
-    if op != "integrate" && op != "preview-integration" && op != "refresh" && op != "preview-refresh" { return true }
+    if op != "integrate" && op != "preview-integration" && op != "refresh" && op != "preview-refresh" &&
+        op != "preview-rebase" && op != "rebase" { return true }
     let result = std.json.decode<ConfirmationReply>(raw) catch { _ => return false }
     match op {
         "preview-integration" => result.status == "ready" || result.status == "integrated",
         "integrate" => result.status == "integrated",
         "preview-refresh" => result.status == "ready" || result.status == "current",
         "refresh" => result.status == "refreshed",
+        "preview-rebase" => result.status == "ready",
+        "rebase" => result.stage == "Ready" && result.id > 0,
         _ => false,
+    }
+}
+
+test "rebase requires a new Ready task while preview is read-only" {
+    let preview = r#"{"status":"ready","token":"example"}"#
+    let task = r#"{"id":2,"stage":"Ready","parent":1}"#
+    assert confirmed_response("preview-rebase",preview)
+    assert !confirmed_response("rebase",preview)
+    assert confirmed_response("rebase",task)
+    assert !confirmed_response("preview-rebase",task)
+    for op in ["preview-rebase","rebase"] {
+        assert !confirmed_response(op,r#"{"error":"Project snapshot changed."}"#)
+        assert !confirmed_response(op,r#"{"stage":"Ready"}"#)
+        assert !confirmed_response(op,r#"{"id":2,"stage":"Working"}"#)
     }
 }
 
@@ -141,7 +158,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.
         return
     }
     if args.len()>0 && (args[0]=="--help" || args[0]=="help") {
-        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | fork ID REV TITLE [--inherit-session]\n")?
+        std.sys.Stdio.write_out("relay board | source [map|files|history|read PATH [LINE]|search TEXT] | show ID | files ID [DIR [OFFSET]] | read ID PATH[:LINE] [END] | search ID TEXT [OFFSET] | history ID | projects | preview-refresh PROJECT SOURCE | refresh PROJECT SOURCE --confirm TOKEN | library [search TEXT|read CATEGORY/SKILL [PATH]|history CATEGORY/SKILL [PATH]] | feedback | related [OLDER NEWER left|right|separate] | rate-guide ID REV SKILL VERSION PREVIOUS RATING | skills [PROJECT] | skill ID REV save TEXT | skill ID REV enable|disable|dismiss | plan PROJECT | milestone PROJECT [ID] | handoff PROJECT | preview-handoff ID | include-handoff ID REV VERSION | remove-handoff ID REV VERSION | memories ID REV QUERY | include-memory ID REV VERSION QUERY | remove-memory ID REV VERSION | guides ID REV [QUERY] | include-guide ID REV SKILL LINE VERSION | remove-guide ID REV SKILL LINE VERSION | reviews ID [QUERY] | include-review ID REV SOURCE SOURCE_REV | remove-review ID REV SOURCE SOURCE_REV | scopes | add PROJECT TITLE [--scope NAME] [--plan REV] [--repository] | note ID REV TEXT | guide ID REV TEXT | checkpoint ID REV TEXT | priority ID REV | providers | assign ID REV WORKER MODEL [EFFORT SPEED] | start ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] | resume ID REV [--budget 6|12|24] [--confirm-cloud] [--with-memory] [--session save|continue|temporary] [--repository] [--edit] | approve-scope ID REV VERSION | deny-scope ID REV VERSION | stop ID REV | accept ID REV [COMMIT] | patch ID COMMIT | preview-integration ID COMMIT | integrate ID COMMIT --confirm TOKEN | preview-rebase ID REV TARGET | rebase ID REV TARGET --confirm TOKEN [--inherit-session] | fork ID REV TITLE [--inherit-session]\n")?
         return
     }
     let raw=client(args)?

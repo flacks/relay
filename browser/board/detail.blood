@@ -236,7 +236,7 @@ priv fn task_html(s: Model) -> str {
     let worker = selection(t)
     body.push("<span title=\"${esc(t.model)}\">${ico("bolt")}${esc(provider_name(t.worker))} · ${provider_route(s.cfg.providers,worker)}</span>${session_fact(s.item.session)}<span>${esc(provider_summary(s.cfg.providers,worker))}</span></div><div class=\"tabs\">")
     for name in tabs(t) { body.push(btn("tab",name,if s.tab == name { "active" } else { "" },name)) }
-    body.push("</div></div><article>${panel(s,v)}</article><footer><form id=\"note\"><select id=\"note-type\" name=\"kind\" aria-label=\"Note type\">")
+    body.push("</div></div><article>${rebase_offer(s)}${panel(s,v)}</article><footer><form id=\"note\"><select id=\"note-type\" name=\"kind\" aria-label=\"Note type\">")
     let guide = note_kind(t) == "guide"
     let choices: Vec<str> = if guide { ["guide","note","checkpoint"] } else { ["note","checkpoint","learn"] }
     let draft = s.drafts.get(t.id) catch { _ => Draft {} }

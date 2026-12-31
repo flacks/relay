@@ -49,6 +49,7 @@ priv fn dispatch(repo: str, action: str) -> str
     let raw = frame()?
     match action {
         "seed" => seed(repo,raw)?,
+        "rebase" => task_rebase(repo,raw)?,
         "select" => selection(raw),
         "register" => register_bundle(raw),
         "catalog" => project_catalog(raw),

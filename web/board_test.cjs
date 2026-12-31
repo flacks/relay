@@ -279,6 +279,159 @@ async function projectRefresh(p, settings, navigate, layout) {
   await button("Cancel").click();
 }
 
+async function taskRebase(p, settings, tasks, layout) {
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const source = "1".repeat(40);
+  const target = "2".repeat(40);
+  const token = "a".repeat(64);
+  const project = "Sample";
+  const scope = "ranges-0123456789abcdef";
+  const title = "Check <marked> notes";
+  const original = {
+    ...task(31, project, "Ready", title),
+    sourceRev: source,
+    scope,
+    base: "3".repeat(40),
+    worker: "openai",
+    model: "fixture",
+  };
+  tasks.push(original);
+  const file = "docs/" + "long-path-".repeat(8) + ".md";
+  const offer = {
+    project,
+    revision: source,
+    scopes: [{ id: scope, label: "Notes", files: [file] }],
+  };
+  settings.registered = [offer];
+  const summary = { id: original.id, rev: original.rev, target };
+  const preview = { ...summary, op: "preview" };
+  const apply = { ...summary, op: "apply", token, inheritSession: false };
+  const unchanged = {
+    ...summary,
+    project,
+    source,
+    status: "ready",
+    token,
+    canInherit: false,
+  };
+  const diff =
+    "@@ -1 +1 @@\n-old\n+<summary>new</summary>" + "x".repeat(92) + "\n";
+  const patch = "@@ -2 +2 @@\n-before\n+after\n";
+  const ready = {
+    ...unchanged,
+    files: [file],
+    diff,
+    patchFiles: [file],
+    patch,
+    canInherit: true,
+  };
+  const child = {
+    ...original,
+    id: 32,
+    parent: original.id,
+    base: "4".repeat(40),
+    sourceRev: target,
+  };
+  const sent = [];
+  let reply = unchanged;
+  await p.route(site + "/api/rebase", (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: reply.error ? 409 : 200, json: reply });
+  });
+  await p.goto(site + "/#task/" + original.id + "/activity");
+  await p.locator("#detail h2").filter({ hasText: title }).waitFor();
+  const trigger = button("Rebase task…");
+  const confirm = button("Create Ready task");
+  const info = p.locator("#rebase-info");
+  const checkbox = info.getByRole("checkbox");
+  const note = p.locator("#note-text");
+  assert.equal(await trigger.count(), 0);
+  await note.fill("Parent draft");
+  offer.revision = target;
+  await p.clock.fastForward(4100);
+  await trigger.waitFor();
+  assert.equal(await note.inputValue(), "Parent draft");
+  assert.ok(await button("Fork").isVisible());
+  assert.deepEqual(sent, []);
+
+  await trigger.click();
+  await confirm.waitFor();
+  await info.filter({ hasText: "selected files are unchanged" }).waitFor();
+  assert.equal(await checkbox.count(), 0);
+  await button("Cancel").click();
+  assert.deepEqual(sent, [preview]);
+  for (const width of [1280, 320]) {
+    reply = ready;
+    await layout(width);
+    await trigger.click();
+    await confirm.waitFor();
+    await layout(width);
+    const caption = p.locator("#rebase-task");
+    assert.equal(await caption.textContent(), project + " · " + title);
+    assert.ok(
+      await caption.evaluate((n) => n.clientHeight >= n.scrollHeight),
+      "The task caption must not shrink when the diffs scroll",
+    );
+    const body = await info.textContent();
+    for (const label of [
+      source.slice(0, 9),
+      target.slice(0, 9),
+      file,
+      "same title and model",
+      "Unapproved edits in 1 file",
+      "edits enabled",
+      "review the changes again",
+      "history",
+      "approvals",
+      "checkout",
+    ])
+      assert.ok(body.includes(label), label);
+    assert.deepEqual(await info.locator("pre").allTextContents(), [
+      diff,
+      patch,
+    ]);
+    assert.equal(await info.locator("pre summary").count(), 0);
+    assert.ok(!(await p.locator("#form").innerHTML()).includes(token));
+    assert.equal(await checkbox.isChecked(), false);
+    if (width === 1280) {
+      reply = { error: "Merge conflict in " + file };
+      await confirm.click();
+      await info.filter({ hasText: "Merge conflict in " + file }).waitFor();
+      await layout(width);
+      assert.equal(await confirm.count(), 0);
+      await button("Close").click();
+      await p
+        .locator("#detail:not([aria-busy])")
+        .waitFor({ state: "attached" });
+      assert.equal(await note.inputValue(), "Parent draft");
+      assert.deepEqual(sent, [preview, preview, apply]);
+    } else {
+      await checkbox.check();
+      reply = child;
+      tasks.push(child);
+      await confirm.click();
+    }
+  }
+  await p.waitForURL(site + "/#task/" + child.id + "/activity");
+  await p.locator("#dialog").waitFor({ state: "hidden" });
+  assert.deepEqual(sent, [
+    preview,
+    preview,
+    apply,
+    preview,
+    { ...apply, inheritSession: true },
+  ]);
+  assert.equal(await trigger.count(), 0);
+  assert.equal(await note.inputValue(), "");
+  assert.ok(await button("Start worker").isVisible());
+  await button("Fork").click();
+  assert.ok(await button("Create fork").isVisible());
+  await button("Cancel").click();
+  await p.goto(site + "/#task/" + original.id + "/activity");
+  await trigger.waitFor();
+  assert.equal(await note.inputValue(), "Parent draft");
+}
+
 async function exercise(browser, engine) {
   const tasks = [
     task(1, "Cadence", "Review", "Confirm the fix"),
@@ -375,7 +528,7 @@ async function exercise(browser, engine) {
     const overflow = await p.evaluate(() =>
       [
         ...document.querySelectorAll(
-          "html, body, #queue, #queue header, #filter, #stage, #list, #list .group, #list .row, .snapshot-button, #snapshot, #snapshot-info, #snapshot pre",
+          "html, body, #queue, #queue header, #filter, #stage, #list, #list .group, #list .row, .snapshot-button, #snapshot, #snapshot-info, #snapshot pre, .rebase-offer, #dialog, #rebase-info, #rebase-info pre",
         ),
       ]
         .filter((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1)
@@ -480,6 +633,7 @@ async function exercise(browser, engine) {
   await p.locator('#form [data-do="cancel"]').click();
   await p.locator('#detail [data-do="back"]').click();
   await projectRefresh(p, settings, navigate, layout);
+  await taskRebase(p, settings, tasks, layout);
   assert.deepEqual(errors, []);
   await p.close();
   return trace;
@@ -493,7 +647,7 @@ async function exercise(browser, engine) {
   try {
     await exercise(browser, "blood");
     console.log(
-      "Board projection, filtering, project snapshots and refresh races passed.",
+      "Board projection, filtering, project snapshots, task rebase and refresh races passed.",
     );
   } finally {
     await browser.close();

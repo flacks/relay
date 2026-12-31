@@ -75,6 +75,18 @@ fn cli_call(raw: str) -> Call fails { BadView } {
     if op == "related" && n == 1 { return Call { op: "related" } }
     match op {
         "library" => return library_command(args)?,
+        "preview-rebase" => {
+            if n == 4 {
+                return rebase_call(.Preview { id: cli_number(args[1])?, rev: cli_number(args[2])?, target: args[3].clone() })?
+            }
+        }
+        "rebase" => {
+            if (n != 6 && n != 7) || args[4] != "--confirm" || (n == 7 && args[6] != "--inherit-session") {
+                fail BadView { reason: "Use rebase ID REV TARGET --confirm TOKEN [--inherit-session] after preview-rebase." }
+            }
+            return rebase_call(.Apply { id: cli_number(args[1])?, rev: cli_number(args[2])?,
+                target: args[3].clone(), token: args[5].clone(), inheritSession: n == 7 })?
+        }
         "preview-refresh" => {
             if n == 3 {
                 return refresh_call(.Preview { project: args[1].clone(), source: args[2].clone() })?

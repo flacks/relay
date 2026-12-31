@@ -33,7 +33,7 @@ fn json_type(value: str) -> bool {
 fn post_routes() -> Vec<(str,str)> {
     [
         ("/api/action","action"), ("/api/cli","cli"),
-        ("/api/integration","integration"), ("/api/refresh","refresh"),
+        ("/api/integration","integration"), ("/api/refresh","refresh"), ("/api/rebase","rebase"),
         ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
         ("/api/reviews","reviews"), ("/api/guides","guides"),
         ("/api/memories","memories"), ("/api/source/ask","ask"),
@@ -101,9 +101,36 @@ fn refresh_call(request: RefreshIntent) -> Call fails { BadView } {
     Call { op: "refresh", body: std.json.encode(request) }
 }
 
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+enum RebaseIntent {
+    Preview { id: i64, rev: i64, target: str },
+    Apply { id: i64, rev: i64, target: str, token: str, inheritSession: bool = false },
+}
+
+fn rebase_call(request: RebaseIntent) -> Call fails { BadView } {
+    let (task_id, rev, target) = match request {
+        .Preview { id, rev, target } => (id,rev,target.clone()),
+        .Apply { id, rev, target, token, .. } => {
+            if !route_hex(token,64) { fail BadView { reason: "Confirm the exact rebase preview." } }
+            (id,rev,target.clone())
+        }
+    }
+    if task_id < 1 || rev < 0 || !route_hex(target,40) {
+        fail BadView { reason: "Choose a task, its revision and the full target snapshot." }
+    }
+    Call { op: "rebase", task_id, rev, body: std.json.encode(request) }
+}
+
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
     match op {
         "cli" => cli_call(body)?,
+        "rebase" => {
+            let req = std.json.decode<RebaseIntent>(body) catch {
+                _ => fail BadView { reason: "Check the rebase request and try again." }
+            }
+            rebase_call(req)?
+        }
         "integration" => {
             let req = std.json.decode<IntegrationIntent>(body) catch {
                 _ => fail BadView { reason: "Check the integration request and try again." }
@@ -145,6 +172,10 @@ priv fn invalid_request(reason: str) -> http.Response {
     protect(http.Response.text(409, msg), "application/json", false, false)
 }
 
+priv fn checkout_operation(op: str) -> bool {
+    op == "integration" || op == "refresh" || op == "rebase"
+}
+
 fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend } {
     let host = single(req, "Host") catch { _ => return reject(403) }
     let origin = single(req, "Origin") catch { _ => return reject(403) }
@@ -161,7 +192,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let (route, op) = routes[index]
         if route != path { return reject(400) }
         let exact = target == path
-        if (op == "matrix" || op == "integration" || op == "refresh") && (origin is .None || !exact) { return reject(403) }
+        if (op == "matrix" || checkout_operation(op)) && (origin is .None || !exact) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {
@@ -176,7 +207,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let post = post_call(op, move path, move body) catch {
             BadView { reason } => return invalid_request(reason)
         }
-        if (post.op == "integration" || post.op == "refresh") && !exact { return reject(403) }
+        if checkout_operation(post.op) && !exact { return reject(403) }
         post
     } else {
         if req.method() != .Get || !req.body_bytes().is_empty() { return reject(405) }
@@ -269,6 +300,51 @@ test "integration requires an exact reviewed commit and an explicit apply token"
         "preview-integration 2 A${commit[1..40]}","preview-integration 2 $commit --confirm $token",
         "integrate 2 $commit","integrate 2 $commit $token","integrate 2 $commit --yes $token",
         "integrate 2 $commit --confirm x${token[1..64]}","integrate 2 $commit --confirm $token extra"] {
+        assert (try cli_call(std.json.encode(command.split(" ")))).is_err()
+    }
+}
+
+test "rebase binds the task revision and target, with opt-in history on confirmation only" {
+    let target = "1234567890abcdef1234567890abcdef12345678"
+    let token = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    let path = "/api/rebase"
+    let fields = "\"id\":3,\"rev\":0,\"target\":\"$target\""
+    let preview = "{\"op\":\"preview\",$fields}"
+    let apply = "\"op\":\"apply\",$fields,\"token\":\"$token\""
+    let confirm = "rebase 3 0 $target --confirm $token"
+    for (raw, command) in [
+        (preview.clone(),"preview-rebase 3 0 $target"),
+        ("{$apply}",confirm.clone()),
+        ("{$apply,\"inheritSession\":false}",confirm.clone()),
+        ("{$apply,\"inheritSession\":true}","$confirm --inherit-session")
+    ] {
+        let web = post_call("rebase",path.clone(),raw.clone())?
+        let cli = cli_call(std.json.encode(command.split(" ")))?
+        assert web.op == "rebase" && cli.op == web.op && web.task_id == 3 && cli.task_id == 3
+        assert web.body == cli.body
+        if command.starts_with("preview-") { assert web.body == preview }
+        else {
+            let inherit = command.ends_with("--inherit-session")
+            assert web.body == "{$apply,\"inheritSession\":$inherit}"
+        }
+    }
+    for raw in [
+        "{\"op\":\"preview\",\"id\":0,\"rev\":1,\"target\":\"$target\"}",
+        "{\"op\":\"preview\",\"id\":3,\"rev\":-1,\"target\":\"$target\"}",
+        "{\"op\":\"preview\",\"id\":3,\"target\":\"$target\"}",
+        "{\"op\":\"preview\",$fields,\"id\":4}",
+        "{\"op\":\"preview\",$fields,\"inheritSession\":false}",
+        "{\"op\":\"preview\",$fields,\"token\":\"$token\"}",
+        "{\"op\":\"apply\",$fields}",
+        "{$apply,\"op\":\"preview\"}", "{$apply,\"project\":\"Sample\"}",
+        "{$apply,\"inheritSession\":null}", "{$apply,\"inheritSession\":\"true\"}"
+    ] {
+        assert (try post_call("rebase",path.clone(),raw.clone())).is_err()
+    }
+    for command in ["preview-rebase 0 2 $target", "preview-rebase 1 -1 $target", "preview-rebase 1 2 short",
+        "preview-rebase 1 2 A234567890abcdef1234567890abcdef12345678", "preview-rebase 1 2 $target --inherit-session",
+        "rebase 1 2 $target", "rebase 1 2 $target --yes $token", "rebase 1 2 $target --confirm short",
+        "$confirm --edit", "$confirm --inherit-session --inherit-session"] {
         assert (try cli_call(std.json.encode(command.split(" ")))).is_err()
     }
 }

@@ -175,6 +175,26 @@ For the CLI, first get the full registered revision from `projects`. Keep the on
 
 After a lost reply or storage error, check the registered revision before retrying. A preview expires after ten minutes or a service restart. Workers already running, saved tasks and forks retain their own snapshots. To work on new code, create a new task after refreshing. **Commit locally** still requires a clean checkout and a separate confirmation.
 
+### Rebase an existing task
+
+After refreshing the project, open an older task and choose **Rebase task…**. The preview separates changes on the registered branch from edits that would carry forward. It reads committed files even while you have other edits staged or open.
+
+- **Snapshot changes** shows what changed between the task’s original revision and the current project snapshot. If only unrelated files changed, the revision still advances.
+- **Task edits carried forward** shows the remaining patch against the new snapshot. Relay uses a three-way merge and skips changes already present. A conflict lists the affected paths and blocks creation. Resolve those changes separately, refresh the project and preview again.
+- **Fork saved Codex history** is optional and starts unchecked. When available, it pins the last confirmed turn. Codex receives the fork request only when you start the new task with that history. Earlier turns may contain private context and outdated observations.
+
+Choose **Create Ready task** to keep the title, assignment and activity history in a linked child. Existing plans, attached context, feedback and approvals stay on the original. The new worker starts with the current files. Include prior decisions explicitly through the handoff or a saved conversation. For a carried patch, enable edits when you start the task and review the new checks before accepting it. The checkout stays untouched through rebase.
+
+This works for refreshable selections with the same paths and scope. Stop an active worker and resolve pending scope changes first. If another client confirms, the task changes, the branch advances or ten minutes pass, preview again. Check the board for the new task if the reply was lost.
+
+Use the task ID and revision from `board` and the full destination revision from `projects`. Keep the preview token private.
+
+```sh
+./relay preview-rebase ID REV TARGET
+./relay rebase ID REV TARGET --confirm TOKEN
+# To opt in, append --inherit-session to the confirmation command.
+```
+
 ### Selected files
 
 For a project without a dedicated test runner, use the `files` profile. Choose one to eight exact relative paths from the same commit. Relay accepts regular non-executable files with recognized text extensions. Paths and contents together may use up to 13,000 UTF-8 bytes. Review every file before enabling cloud inference. Filename filters cannot detect credentials embedded in ordinary source.

@@ -124,7 +124,7 @@ fn task_repository(c: Settings, task: std.json.Value) -> str fails { Problem } {
 
 // Reserve a new sibling directory with exclusive mkdir. Never reuse or
 // remove another worker's staging directory after an interrupted seed.
-priv fn stage_seed(c: Settings) -> str needs { std.sys.Fs } fails { Problem } {
+fn stage_seed(c: Settings) -> str needs { std.sys.Fs } fails { Problem } {
     for index in 0..128 {
         let path = "${c.state}/.seed-$index"
         if (try std.sys.Fs.create_dir_mode(path,448u32)).is_ok() { return path }

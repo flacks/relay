@@ -155,6 +155,7 @@ class NativeHost(unittest.TestCase):
         for name, args, fields in (
             ("integration", ["1", commit], {"id": 1, "commit": commit}),
             ("refresh", ["Sample", commit], {"project": "Sample", "source": commit}),
+            ("rebase", ["1", "0", commit], {"id": 1, "rev": 0, "target": commit}),
         ):
             with self.subTest(name=name):
                 self.check_preview_headers(

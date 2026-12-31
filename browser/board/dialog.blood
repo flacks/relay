@@ -7,6 +7,7 @@ struct Dialog {
     closing: bool = false
     project: str = ""
     offer: std.json.Value = .Null
+    rebase: Rebase = Rebase {}
     planRev: std.json.Value = .Null
     selected: Selection = Selection {}
     title: str = ""
@@ -31,6 +32,8 @@ fn dialog(mut s: Model,op: str,heading: str,verb: str,body: str,mut out: Vec<Com
     }
     markup(mut out,"#fields",move fields)
     text(mut out,"#submit",verb)
+    text(mut out,"#form [data-do=cancel]","Cancel")
+    flag(mut out,"#submit","hidden",op == "rebase")
     flag(mut out,"#submit","disabled",false)
     s.dialog = Dialog { generation: s.dialog.generation+1, op: op.clone() }
 }
@@ -273,6 +276,15 @@ priv fn history_hits(v: std.json.Value,phrase: str) -> str {
     body
 }
 
+fn open_result(mut s: Model,id: u64,stage: str,mut out: Vec<Command>) {
+    s.mode = if stage == "Done" { "Completed" } else { "Board" }
+    s.filter = ""
+    s.tab = "Activity"
+    s.dialog.closing = true
+    reset_filters(mut s,mut out)
+    refresh(mut s,id,mut out,false,true)
+}
+
 fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
     let op = s.dialog.op.clone()
     if e.op == "close" && e.id == "dialog" && !e.modal {
@@ -281,6 +293,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
         return true
     }
     if e.op == "click" && field(e.meta,"do") == "cancel" { close_dialog(mut s,mut out); return true }
+    if rebase_event(mut s,e,data,mut out) { return true }
     if plan_event(mut s,e,data,mut out) { return true }
     if e.op == "click" && !e.modal { return open_dialog(mut s,field(e.meta,"do"),mut out) }
     if op.is_empty() || !e.modal { return false }
@@ -369,12 +382,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
             s.dialog.busy = false
             return true
         }
-        s.mode = if string(v,"stage") == "Done" { "Completed" } else { "Board" }
-        s.filter = ""
-        s.tab = "Activity"
-        s.dialog.closing = true
-        reset_filters(mut s,mut out)
-        refresh(mut s,num(v,"id"),mut out,false,true)
+        open_result(mut s,num(v,"id"),string(v,"stage"),mut out)
         return true
     }
     false

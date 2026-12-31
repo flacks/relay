@@ -1,0 +1,117 @@
+namespace web
+
+// Keep the actual files, task history and provider checkpoint out of tickets.
+// The second request must reproduce the exact preview before creating a child.
+struct RebaseTicket {
+    token: str = ""
+    task: i64 = 0
+    expires: u64 = 0
+    proof: str = ""
+}
+
+priv fn equal_selection(a: std.json.Value, b: std.json.Value) -> bool {
+    if !same_paths(a,b) { return false }
+    for path in file_keys(a) {
+        if field(a,path) != field(b,path) { return false }
+    }
+    true
+}
+
+priv fn merge_snapshot(c: Settings, task: std.json.Value, row: std.json.Value, checkout: std.json.Value,
+    incoming: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let files = parse(field(row,"files"))?
+    if !same_paths(files,incoming) || !equal_selection(incoming,member(checkout,"files")) {
+        fail invalid("The selected files changed. Check the project snapshot again.")
+    }
+    check_files(c,task,files)?
+    let commit = field(task,"commit")
+    if !commit.is_empty() {
+        confirm(c,task,row,commit)?
+        if !equal_selection(files,member(integration_files(c,task)?,"files")) {
+            fail invalid("Saved files differ from the reviewed patch.")
+        }
+    }
+    let parent = stage_seed(c)?
+    defer { let _ = try std.sys.Fs.remove_tree(parent) }
+    let result = git_review(c,task_repository(c,task)?,"rebase",obj([
+        ("parent",js(parent)),("base",member(task,"base")),("original",member(checkout,"before")),
+        ("forked",flag(int_field(task,"parent") > 0)),("files",files),("incoming",incoming.clone())
+    ]))?
+    let merged = member(result,"merged")
+    if !same_paths(incoming,merged) || !valid_edit(c,task,merged)? {
+        fail invalid("The rebased edit exceeds the current selection or file limit.")
+    }
+    result
+}
+
+fn rebase_task(c: Settings, id: i64, intent: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let guard = exclusive(c,"integration","A checkout check is running. Try again shortly.")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let stale = invalid("The task or snapshot changed, or the preview expired. Preview the rebase again.")
+    let apply = field(intent,"op") == "apply"
+    let ticket = RebaseTicket {}
+    if apply {
+        let .Some(saved) = Dispatch.take_rebase(field(intent,"token")) else { fail stale }
+        if saved.task != id || saved.expires <= std.sys.Clock.now() { fail stale }
+        ticket = saved.clone()
+    } else if field(intent,"op") != "preview" { fail invalid("Unknown rebase action.") }
+    let row = project_snapshot(c,"rebase",id)?
+    let task = decode_task(field(row,"data"))?
+    same_revision(intent,task)?
+    let project = field(task,"project")
+    let source = field(task,"sourceRev")
+    let target = field(intent,"target")
+    let scope = field(task,"scope")
+    if !refreshable(c,project) || scope != registered_scope(c,project) || !route_hex(source,40) ||
+        !field(task,"registration").is_empty() || !field(task,"repository").is_empty() {
+        fail invalid("Rebase requires the original project selection without extra references.")
+    }
+    if field(task,"stage") == "Working" || !field(task,"pendingScope").is_empty() {
+        fail invalid("Stop the worker and resolve any scope request before rebasing.")
+    }
+    let bundle = active_bundle(c,project)?
+    if field(bundle,"revision") != target { fail stale }
+    if source == target { fail invalid("This task already uses the registered snapshot.") }
+
+    // Verify ancestry and both sets of committed blobs through the read-only
+    // checkout operation. An active editor or staged files never enter the diff.
+    let incoming = member(bundle,"files")
+    let paths = file_keys(incoming)
+    paths.sort()
+    let socket = field(integration_sockets(c),project)
+    let checkout = read_snapshot(socket,project,source,target,paths)?
+    let result = merge_snapshot(c,task,row,checkout,incoming)?
+    let merged = pick(member(result,"merged"),paths)
+    let can_inherit = !field(row,"sessionKey").is_empty()
+    let summary = overlay(overlay(pick(task,["id","rev","project"]),pick(result,["files","diff","patch","patchFiles"])),
+        obj([("source",js(source)),("target",js(target)),("canInherit",flag(can_inherit))]))
+    let proof = digest_text(dump(obj([("row",row.clone()),("summary",summary.clone()),
+        ("incoming",pick(incoming,paths)),("merged",merged.clone()),("branch",member(checkout,"branch"))])))
+    if !apply {
+        let entropy = std.sys.Random.bytes(32) catch { _ => fail unavailable() }
+        let token = std.enc.hex_str(entropy.view_of())
+        Dispatch.issue_rebase(RebaseTicket { token:token.clone(), task:id, expires:std.sys.Clock.now()+600_000_000_000, proof })
+        return overlay(summary,obj([("status",js("ready")),("token",js(token))]))
+    }
+    let inherit = toggle(intent,"inheritSession")
+    if ticket.proof != proof || (inherit && !can_inherit) { fail stale }
+
+    // Seed the new, unedited base. Only the child's private files may carry
+    // a residual patch. No review, successful check or approval is inherited.
+    let fields = obj([("project",js(project)),("title",member(task,"title")),("scope",js(scope)),("sourceRev",js(target))])
+    let card = prepare(c,fields)?
+    if !equal_selection(parse(field(card,"files"))?,incoming) { fail stale }
+    let request = overlay(card,obj([
+        ("parent",num(id)),("rebase",flag(true)),("tracked",flag(true)),("inheritSession",flag(inherit)),
+        ("files",js(dump(merged))),("priorFiles",member(row,"files")),("cutoff",member(row,"cutoff")),
+        ("sessionKey",member(row,"sessionKey")),("proof",pick(row,["data","run","report"]))
+    ]))
+    let write = lock(c,registration_lock(project))?
+    defer std.sys.Fs.Lock.release(move write)
+    let current = active_bundle(c,project)?
+    if field(current,"revision") != target || !equal_selection(member(current,"files"),incoming) { fail stale }
+    let last = read_snapshot(socket,project,target,target,paths)?
+    if field(last,"branch") != field(checkout,"branch") || ticket.expires <= std.sys.Clock.now() { fail stale }
+    member(worker(c,"create",request)?,"task")
+}

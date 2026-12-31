@@ -1,0 +1,199 @@
+namespace review
+
+// The host supplies two exact selections and a private sibling directory.
+// No Git refs, objects, index or working files in the old task are changed.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RebaseRequest {
+    base: str
+    parent: str
+    files: std.json.Value
+    incoming: std.json.Value
+    original: std.json.Value = .Null
+    forked: bool = false
+}
+
+@derive(std.Json)
+priv struct RebasePreview {
+    diff: str
+    files: Vec<str>
+    patch: str
+    patchFiles: Vec<str>
+    merged: std.Map<str,str>
+}
+
+priv fn within_budget(files: std.Map<str,str>, paths: Vec<str>) -> bool {
+    if paths.len() != files.len() { return false }
+    let size = 0u64
+    for path in paths {
+        let .Some(body) = files.get_view(path) else { return false }
+        size += path.len() + body.len()
+        if size > 131072 || !editable(body) { return false }
+    }
+    true
+}
+
+priv fn rebase_root(repo: str, parent: str) -> bool needs { std.sys.Fs } {
+    if !parent.starts_with("/") { return false }
+    for path in [repo.clone(),"$repo/.git",parent.clone()] {
+        let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+        if stat.kind != .Dir { return false }
+    }
+    let project = std.sys.Fs.resolve(repo) catch { _ => return false }
+    let scratch = std.sys.Fs.resolve(parent) catch { _ => return false }
+    project != scratch && (std.path.parent(project) ?? "") == (std.path.parent(scratch) ?? "")
+}
+
+// Match only a direct review ref with the canonical positive task/run
+// identifiers used by publish_review. Tags and symbolic aliases do not count.
+priv fn reviewed_base(repo: str, base: str) -> bool needs { std.sys.Process } fails { GitError } {
+    let refs = git(repo,["--git-dir=.git","for-each-ref","--points-at=$base",
+        "--format=%(objectname)%(symref) %(refname)","refs/relay/reviews"])?
+    for line in refs.lines() {
+        let entry = line.split_once(" refs/relay/reviews/") catch { _ => continue }
+        if entry.before != base { continue }
+        let pair = entry.after.split_once("/") catch { _ => continue }
+        let task = std.num.parse_u64(pair.before) ?? 0
+        let run = std.num.parse_i64(pair.after) ?? 0
+        if task > 0 && run > 0 && entry.after == "$task/$run" { return true }
+    }
+    false
+}
+
+priv fn selected_blobs(repo: str, base: str, paths: Vec<str>) -> std.Map<str,str>
+    needs { std.sys.Process } fails { GitError } {
+    let names = git(repo,["--git-dir=.git","ls-tree","-r","--name-only","-z",base.clone()])?
+    if names != "${std.text.join(paths,"\u{0}")}\u{0}" { fail GitError.Failed }
+    let grant = ExportRequest { revision:base.clone(), files:paths.clone(), references:[], limit:131072 }
+    let data = project_export(repo,std.json.encode(grant))?
+    let result = std.json.decode<std.json.Value>(data) catch { _ => fail GitError.Failed }
+    let field = result.get("files") catch { _ => fail GitError.Failed }
+    let .Some(files) = snapshot_map(field.encode()) else { fail GitError.Failed }
+    if !within_budget(files,paths) { fail GitError.Failed }
+    files
+}
+
+// A fork may inherit a reviewed private commit. Its files must still
+// have the same selection, but the common ancestor for the three-way
+// comparison is the unedited seed, so inherited changes also carry over.
+priv fn original_selection(repo: str, req: RebaseRequest, paths: Vec<str>) -> std.Map<str,str>
+    needs { std.sys.Process } fails { GitError } {
+    let ref = git(repo,["--git-dir=.git","for-each-ref","--format=%(objectname) %(refname) %(symref)","refs/heads/main"])?
+    let seed = ref.split_once(" ") catch { _ => fail GitError.Failed }
+    if !oid(seed.before) || seed.after != "refs/heads/main \n" { fail GitError.Failed }
+    if req.base != seed.before {
+        if !req.forked || req.original is .Null || !reviewed_base(repo,req.base)? { fail GitError.Failed }
+        let _ = git(repo,["--git-dir=.git","merge-base","--is-ancestor",seed.before.clone(),req.base.clone()])?
+        let _ = selected_blobs(repo,req.base,paths)?
+    }
+    selected_blobs(repo,seed.before,paths)?
+}
+
+// Only stdout from a clean merge is eligible. Git exits nonzero on any
+// conflict and its partial output, including markers, stays in the helper.
+priv fn merge_edit(tmp: str, old: str, next: str, task: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    if old == task || task == next { return next.clone() }
+    if old == next { return task.clone() }
+    for (name,body) in [(".incoming",next.clone()),(".base",old.clone()),(".task",task.clone())] {
+        std.sys.write_text("$tmp/$name",body) catch { _ => fail GitError.Failed }
+    }
+    git(tmp,["merge-file","-p",".incoming",".base",".task"])?
+}
+
+priv fn preview_tree(tmp: str, files: std.Map<str,str>, paths: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["add","--"]
+    for path in paths {
+        let target = "$tmp/$path"
+        let directory = std.path.parent(target) catch { _ => fail GitError.Failed }
+        let .Some(body) = files.get_view(path) else { fail GitError.Failed }
+        std.sys.Fs.make_dir_all(directory) catch { _ => fail GitError.Failed }
+        std.sys.write_text(target,body) catch { _ => fail GitError.Failed }
+        args.push(path.clone())
+    }
+    let _ = git(tmp,args)?
+    let tree = git(tmp,["write-tree"])?.trim()
+    if !oid(tree) { fail GitError.Failed }
+    tree
+}
+
+// Full blob IDs make this preview independent of the scratch object set.
+priv fn rebase_diff(tmp: str, old: str, next: str, changed: Vec<str>) -> str
+    needs { std.sys.Process } fails { GitError } {
+    if old == next && changed.is_empty() { return "" }
+    let names = git(tmp,["diff-tree","-r","-z","--name-only","--no-renames",old.clone(),next.clone(),"--"])?
+    if names != "${std.text.join(changed,"\u{0}")}\u{0}" { fail GitError.Failed }
+    let diff = git(tmp,["diff-tree","--no-commit-id","-p","--no-color","--full-index",
+        "--no-ext-diff","--no-textconv","--no-renames","--text","--src-prefix=a/","--dst-prefix=b/",
+        old.clone(),next.clone(),"--"])?
+    if diff.is_empty() || diff.len() > 393216 { fail GitError.Failed }
+    diff
+}
+
+fn task_rebase(repo: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let invalid = rejected("Choose the same registered files within 128 KiB of LF text.")
+    if raw.contains("\\u") {
+        let _ = std.json.Doc.parse_with(raw,std.json.ParseOptions { surrogates:.Reject }) catch { _ => return invalid }
+    }
+    let req = std.json.decode<RebaseRequest>(raw) catch { _ => return invalid }
+    if !oid(req.base) || !rebase_root(repo,req.parent) { return invalid }
+    let .Some(files) = snapshot_map(req.files.encode()) else { return invalid }
+    let .Some(incoming) = snapshot_map(req.incoming.encode()) else { return invalid }
+    let paths = incoming.keys()
+    let _ = selection_id(paths) catch { _ => return invalid }
+    paths.sort()
+    if !within_budget(files,paths) || !within_budget(incoming,paths) { return invalid }
+    let base = original_selection(repo,req,paths) catch {
+        _ => return rejected("The task base must match the original snapshot or a verified review of the same files.")
+    }
+    if req.original is .Null {
+        let input = std.json.Value.parse(raw) catch { _ => return invalid }
+        if input.get_view("original") is .Some { return invalid }
+    } else {
+        let .Some(original) = snapshot_map(req.original.encode()) else { return invalid }
+        if !within_budget(original,paths) { return invalid }
+        for path in paths {
+            if original.get_view(path) != base.get_view(path) {
+                return rejected("The original snapshot differs from this project's seed at $path.")
+            }
+        }
+    }
+    let tmp = "${req.parent}/rebase"
+    std.sys.Fs.create_dir_mode(tmp,448u32) catch { _ => fail GitError.Failed }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let _ = git(tmp,["init","-q","--initial-branch=main","--object-format=sha1"])?
+    let changed = Vec.new<str>()
+    let merged = std.Map.new<str,str>()
+    let edits = Vec.new<str>()
+    let conflicts = Vec.new<str>()
+    for path in paths {
+        let old = base.get(path) catch { _ => return invalid }
+        let next = incoming.get(path) catch { _ => return invalid }
+        let task = files.get(path) catch { _ => return invalid }
+        if old != next { changed.push(path.clone()) }
+        let result = try merge_edit(tmp,old,next,task)
+        let .Ok(body) = move result else {
+            conflicts.push(path.clone())
+            continue
+        }
+        if body != next { edits.push(path.clone()) }
+        merged.insert(path.clone(),move body)
+    }
+    // The selection bounds the error to eight paths. Never return a
+    // partially merged selection, even when only one file conflicted.
+    if !conflicts.is_empty() {
+        let names = std.text.join(conflicts,", ")
+        return rejected("Could not merge cleanly. Review conflicts in $names.")
+    }
+    if !within_budget(merged,paths) { return rejected("The combined edits exceed 128 KiB of LF text.") }
+    let first = preview_tree(tmp,base,paths)?
+    let second = preview_tree(tmp,incoming,paths)?
+    let last = if edits.is_empty() { second.clone() } else { preview_tree(tmp,merged,paths)? }
+    let oversized = rejected("A rebase diff exceeds the 384 KiB preview limit or could not be verified.")
+    let diff = rebase_diff(tmp,first,second,changed) catch { _ => return oversized }
+    let patch = rebase_diff(tmp,second,last,edits) catch { _ => return oversized }
+    let reply = std.json.encode(RebasePreview { diff,files:changed,patch,patchFiles:edits,merged })
+    if reply.len() > 1572864 { return rejected("The encoded rebase preview exceeds 1.5 MiB.") }
+    reply
+}

@@ -312,7 +312,10 @@ class Landing(unittest.TestCase):
 
     def test_preview_is_read_only_and_apply_is_bound_to_real_parent(self):
         # Make a fresh index refresh tempting to git status.
-        (self.repo / "README.md").touch()
+        # Move across seconds even on filesystems with coarse timestamps.
+        path = self.repo / "README.md"
+        then = path.stat().st_mtime_ns - 60_000_000_000
+        os.utime(path, ns=(then, then))
         (self.repo / "README.md").chmod(0o644)
         before = self.snapshot()
         preview = self.preview()

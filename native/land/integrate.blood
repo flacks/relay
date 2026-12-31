@@ -123,6 +123,9 @@ priv fn publish(mut child: std.sys.IoChild, repo: Repo, req: Request, edits: Vec
         if stat.kind!=.File {fail dirty()}
         modes.push((stat.mode & 0o666u16).to_u32())
     }
+    // Preview leaves the index untouched. After confirmation, refresh stale
+    // stat entries without staging content. read-tree still checks for edits.
+    let _=git(repo,["update-index","--refresh"]) catch {_=>fail dirty()}
     // Two-tree merge refuses conflicting working files and holds the Git
     // index lock during checkout. Never reset or discard an operator edit.
     let _=git(repo,["read-tree","-u","-m",req.head.clone(),next.clone()]) catch {_=>fail uncertain()}

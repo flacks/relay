@@ -15,6 +15,7 @@ struct Config {
     source: Option<str> = .None
     peek: bool = false
     integrationProjects: Vec<str> = []
+    refreshProjects: Vec<str> = []
     library: std.json.Value = .Null
     skills: Vec<std.json.Value> = []
     related: std.json.Value = .Null
@@ -60,6 +61,7 @@ struct Refresh {
     soft: bool = false
     linked: str = ""
     reveal: bool = false
+    check_project: bool = false
     board: Option<Vec<Task>> = .None
     settings: Option<Config> = .None
     page: Option<Item> = .None
@@ -88,6 +90,8 @@ struct Model {
     context: Context = Context {}
     delivery: Delivery = Delivery {}
     integration: Integration = Integration {}
+    snapshot: Snapshot = Snapshot {}
+    hint: BranchHint = BranchHint {}
 }
 
 fn request(mut out: Vec<Command>, tag: str, path: str, body: str = "") {
@@ -266,6 +270,7 @@ fn refresh_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
             return
         }
     }
+    if s.pending.check_project { check_branch(mut s,mut out) }
     let next = s.pending.page.clone() ?? Item {}
     let reset = s.item.task.id != next.task.id || s.item.task.pendingScope != next.task.pendingScope
     if !changed && !reset && next.task.rev == s.item.task.rev &&

@@ -28,6 +28,26 @@ fn oid(s: str) -> bool {
     true
 }
 
+// The administrator chooses the complete external file set when launching
+// the helper. Neither snapshots nor integrations can broaden this mapping.
+fn mapped(project: str, args: Vec<str>) -> Vec<str> fails {Failure} {
+    let paths=Vec.new<str>()
+    if args.len()<4 || args.len()>11 || project!=args[2] || project.is_empty() || project=="Relay docs" || project=="Relay code" {fail invalid()}
+    for i in 3..args.len() {
+        let path=args[i]
+        if path.len()>240 || paths.contains(path) {fail invalid()}
+        for part in path.split("/") {
+            if part.is_empty() || part.starts_with(".") || part.starts_with("-") {fail invalid()}
+            for c in part.chars() {
+                if !(c>=48 && c<=57) && !(c>=65 && c<=90) && !(c>=97 && c<=122) &&
+                    c!=45 && c!=46 && c!=95 {fail invalid()}
+            }
+        }
+        paths.push(path.clone())
+    }
+    paths
+}
+
 // The editable list is independent of the caller's filenames. A code edit
 // must also prove the unchanged compiler inputs against the real checkout.
 fn changes(req: Request, args: Vec<str>) -> Vec<str> fails {Failure} {
@@ -41,19 +61,7 @@ fn changes(req: Request, args: Vec<str>) -> Vec<str> fails {Failure} {
     let external=args.len()>2
     let paths=Vec.new<str>()
     if external {
-        if args.len()<4 || args.len()>11 || req.project!=args[2] || docs || req.project=="Relay code" {fail invalid()}
-        for i in 3..args.len() {
-            let path=args[i]
-            if path.len()>240 || paths.contains(path) {fail invalid()}
-            for part in path.split("/") {
-                if part.is_empty() || part.starts_with(".") || part.starts_with("-") {fail invalid()}
-                for c in part.chars() {
-                    if !(c>=48 && c<=57) && !(c>=65 && c<=90) && !(c>=97 && c<=122) &&
-                        c!=45 && c!=46 && c!=95 {fail invalid()}
-                }
-            }
-            paths.push(path.clone())
-        }
+        paths=mapped(req.project,args)?
     } else {
         if !docs && req.project!="Relay code" {fail invalid()}
         paths=if docs {config.docs.clone()} else {config.inputs.clone()}
@@ -73,7 +81,7 @@ fn changes(req: Request, args: Vec<str>) -> Vec<str> fails {Failure} {
     edits
 }
 
-priv fn frame() -> Request needs {std.sys.Stdio} fails {Failure} {
+priv fn frame() -> str needs {std.sys.Stdio} fails {Failure} {
     let bytes=std.bytes.Bytes.new()
     while bytes.len()<530432 {
         let n=std.sys.Stdio.read_in_max(mut bytes,530432-bytes.len()) catch {_=>fail invalid()}
@@ -84,7 +92,7 @@ priv fn frame() -> Request needs {std.sys.Stdio} fails {Failure} {
         if raw.contains("\\u") {
             let _=std.json.Doc.parse_with(raw,std.json.ParseOptions{surrogates:.Reject}) catch {_=>fail invalid()}
         }
-        return std.json.decode<Request>(raw) catch {_=>fail invalid()}
+        return raw
     }
     fail invalid()
 }
@@ -93,7 +101,11 @@ priv fn run(args: Vec<str>) -> str
     needs {std.sys.Process,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.os.Libc} fails {Failure} {
     if args.len()<2 || !args[0].starts_with("/") || args[0].contains(":") ||
         args[1].is_empty() || args[1].starts_with("-") {fail invalid()}
-    let req=frame()?
+    let raw=frame()?
+    if (try std.json.decode<SnapshotRequest>(raw)) is .Ok(snapshot) {
+        return export_snapshot(args,snapshot)?
+    }
+    let req=std.json.decode<Request>(raw) catch {_=>fail invalid()}
     let edits=changes(req,args)?
     integrate(args[0],args[1],req,edits)?
 }

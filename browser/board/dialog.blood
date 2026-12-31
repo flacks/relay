@@ -6,6 +6,8 @@ struct Dialog {
     busy: bool = false
     closing: bool = false
     project: str = ""
+    offer: std.json.Value = .Null
+    planRev: std.json.Value = .Null
     selected: Selection = Selection {}
     title: str = ""
     brief: str = ""
@@ -44,14 +46,19 @@ priv fn title_form(s: Model) -> str {
     body
 }
 
-priv fn registration(s: Model, project: str) -> std.json.Value {
+fn registration(s: Model, project: str) -> std.json.Value {
     for source in s.cfg.registered { if string(source,"project") == project { return source.clone() } }
     .Null
 }
 
 priv fn choose_project(mut s: Model, project: str, mut out: Vec<Command>) {
     s.dialog.project = project.clone()
-    let source = registration(s,project)
+    // Submit exactly the source, scope and plan the person saw, even if a
+    // board request that began before this dialog updates the catalog.
+    s.dialog.offer = registration(s,project)
+    let source = s.dialog.offer
+    let plan = project_plan(s,project)
+    s.dialog.planRev = get(plan,"rev")
     let note = ""
     if !source.is_null() {
         let revision = string(source,"revision")
@@ -64,8 +71,13 @@ priv fn choose_project(mut s: Model, project: str, mut out: Vec<Command>) {
             }
             note.push("</select></label><div class=\"scope-title\"><span>${source_label(revision)}</span></div><div id=\"scope-preview\">${scope_info(scopes[0],true)}</div>")
         }
-        note.push(plan_snapshot(project_plan(s,project),true))
-    } else if project == "Relay docs" && s.cfg.docs.is_some() { note = docs_note(s.cfg.docs ?? "") }
+        note.push(plan_snapshot(plan,true))
+    } else if project == "Relay docs" && s.cfg.docs.is_some() {
+        let docs = std.json.object()
+        docs.push("revision",encode_text(s.cfg.docs ?? ""))
+        s.dialog.offer = docs.finish()
+        note = docs_note(s.cfg.docs ?? "")
+    }
     markup(mut out,"#project-source",move note)
 }
 
@@ -205,15 +217,12 @@ priv fn task_payload(s: Model,fields: std.Map<str,str>) -> str {
         if fields.contains(name) { payload.insert(name.clone(),encode_text(field(fields,name))) }
     }
     if op == "add" {
-        let project = field(fields,"project")
-        let source = registration(s,project)
+        let source = s.dialog.offer
         if !source.is_null() {
             payload.insert("sourceRev",get(source,"revision"))
             let scopes = rows(source,"scopes")
             if scopes.len() == 1 { payload.insert("scope",get(scopes[0],"id")) }
-            if fields.contains("plan") { payload.insert("planRev",get(project_plan(s,project),"rev")) }
-        } else if project == "Relay docs" && s.cfg.docs.is_some() {
-            payload.insert("sourceRev",encode_text(s.cfg.docs ?? ""))
+            if fields.contains("plan") { payload.insert("planRev",s.dialog.planRev.clone()) }
         }
     }
     if op == "assign" {
@@ -275,6 +284,34 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
     if plan_event(mut s,e,data,mut out) { return true }
     if e.op == "click" && !e.modal { return open_dialog(mut s,field(e.meta,"do"),mut out) }
     if op.is_empty() || !e.modal { return false }
+    if op == "add" && e.op == "click" && field(e.meta,"do") == "reload-offer" && !s.dialog.busy {
+        s.dialog.busy = true
+        flag(mut out,"#submit,#fields [name=project]","disabled",true)
+        text(mut out,"#dialog-error","Loading the current snapshot…")
+        request(mut out,"offer:${s.dialog.generation}","settings")
+        return true
+    }
+    if op == "add" && e.op == "response" && e.id == "offer:${s.dialog.generation}" && s.dialog.busy {
+        s.dialog.busy = false
+        flag(mut out,"#submit,#fields [name=project]","disabled",false)
+        let cfg = std.json.decode_bytes<Config>(data) catch { _ => Config {} }
+        let name = s.dialog.project.clone()
+        if !ok(e) || !cfg.projects.contains(name) || !cfg.refreshProjects.contains(name) {
+            text(mut out,"#dialog-error","Couldn’t reload this project. Your draft still uses the original snapshot.")
+            return true
+        }
+        s.cfg.registered = cfg.registered.clone()
+        s.cfg.plans = cfg.plans.clone()
+        if registration(s,name).is_null() {
+            text(mut out,"#dialog-error","Snapshot unavailable. Your draft still uses the original snapshot.")
+            return true
+        }
+        choose_project(mut s,name,mut out)
+        list(s,board_view(s),mut out)
+        text(mut out,"#dialog-error","Review the current source and reselect any optional context before creating this task.")
+        emit(mut out,"jump","#project-source","nearest")
+        return true
+    }
     if e.op == "change" && e.form == "form" {
         if op == "assign" && (e.name == "model" || e.name == "speed" || e.name == "effort") {
             change_provider(s.cfg.providers,mut s.dialog.selected,e.name,e.value)
@@ -282,9 +319,12 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
             flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected) || s.dialog.busy)
             emit(mut out,"focus","#fields [name=${e.name}]")
         }
-        if e.name == "project" { choose_project(mut s,e.value,mut out) }
+        if e.name == "project" {
+            choose_project(mut s,e.value,mut out)
+            text(mut out,"#dialog-error","")
+        }
         if e.name == "scope" {
-            for scope in rows(registration(s,s.dialog.project),"scopes") {
+            for scope in rows(s.dialog.offer,"scopes") {
                 if string(scope,"id") == e.value { markup(mut out,"#scope-preview",scope_info(scope,true)) }
             }
         }
@@ -295,7 +335,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
         return true
     }
     if e.op == "submit" && e.id == "form" {
-        if s.dialog.busy { return true }
+        if s.dialog.busy || (op == "add" && field(e.fields,"project") != s.dialog.project) { return true }
         s.dialog.busy = true
         text(mut out,"#dialog-error","")
         flag(mut out,"#submit","disabled",true)
@@ -316,6 +356,9 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
             flag(mut out,"#submit","disabled",op == "assign" && !provider_valid(s.cfg.providers,s.dialog.selected))
             if op != "find" && (e.status == 0 || e.status >= 500 || ok(e)) {
                 markup(mut out,"#dialog-error",r#"<span>Change unconfirmed. <a href="/" target="_blank" rel="noopener">Check the board in a new tab</a> before trying again.</span>"#)
+            } else if op == "add" && e.status == 409 && s.cfg.refreshProjects.contains(s.dialog.project) {
+                text(mut out,"#dialog-error",problem(data))
+                emit(mut out,"append","#dialog-error",r#"<div><button type="button" data-do="reload-offer">Review current snapshot</button></div>"#)
             } else { text(mut out,"#dialog-error",problem(data)) }
             emit(mut out,"jump","#dialog-error","nearest")
             return true
@@ -360,4 +403,23 @@ test "search highlighting uses Unicode scalars and never treats result text as m
     let results = std.json.Value.parse(r#"[{"seq":6,"kind":"note","text":"🌱 START<tag>END","idx":3,"at":10}]"#)?
     let output = history_hits(results,"start")
     assert output.contains("🌱 <mark>START</mark>&lt;tag&gt;END")
+}
+
+test "a draft keeps the displayed registration and plan until the user reviews a fresh offer" {
+    let out = Vec.new<Command>()
+    let s = Model {}
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Sample","revision":"first","scopes":[{"id":"files-a"}]}"#)?]
+    s.cfg.plans = [std.json.Value.parse(r#"{"project":"Sample","rev":5}"#)?]
+    s.dialog.op = "add"
+    choose_project(mut s,"Sample",mut out)
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Sample","revision":"second","scopes":[{"id":"ranges-b"}]}"#)?]
+    s.cfg.plans = [std.json.Value.parse(r#"{"project":"Sample","rev":6}"#)?]
+    let fields = std.Map.new<str,str>()
+    fields.insert("project","Sample")
+    fields.insert("plan","on")
+    let original = std.json.Value.parse(task_payload(s,fields))?
+    assert string(original,"sourceRev") == "first" && string(original,"scope") == "files-a" && num(original,"planRev") == 5
+    choose_project(mut s,"Sample",mut out)
+    let revised = std.json.Value.parse(task_payload(s,fields))?
+    assert string(revised,"sourceRev") == "second" && string(revised,"scope") == "ranges-b" && num(revised,"planRev") == 6
 }

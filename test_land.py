@@ -2,6 +2,8 @@
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -121,6 +123,192 @@ class Landing(unittest.TestCase):
             for p in self.repo.rglob("*")
             if p.is_file()
         }
+
+    def selected_project(self):
+        self.args = ["master", "Sample", *self.base]
+        self.review = {
+            "op": "snapshot",
+            "project": "Sample",
+            "source": self.old,
+            "files": list(reversed(self.base)),
+            "head": "",
+        }
+        return self.advance(self.updated)
+
+    def advance(self, files):
+        for name, text in files.items():
+            (self.repo / name).write_text(text)
+        git(self.repo, "add", "--all")
+        self.commit("Committed changes")
+        return git(self.repo, "rev-parse", "HEAD").strip()
+
+    def test_status_reads_only_the_mapped_branch_without_exporting_blobs(self):
+        head = self.selected_project()
+        binary = shlex.quote(shutil.which("git"))
+        shim = self.root / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            '  case "$arg" in config|check-ref-format|for-each-ref) '
+            f'exec {binary} "$@";; esac\n'
+            "done\n"
+            "exit 1\n"
+        )
+        shim.chmod(0o755)
+        self.env["PATH"] = str(self.root) + os.pathsep + ENV["PATH"]
+        before = self.snapshot()
+        expected = {
+            "branch": "master",
+            "head": head,
+            "files": {},
+            "before": {},
+            "diff": "",
+        }
+        self.assertEqual(self.call(op="status"), expected)
+        self.assertEqual(self.call(op="status", source="c" * 40), expected)
+        self.assertIn("error", self.call(op="status", head=head))
+        self.assertIn("error", self.call(op="status", source="HEAD"))
+        self.assertIn("error", self.call(op="status", files=["README.md"]))
+        self.assertIn("error", self.call(op="status", project="Another"))
+        self.assertIn("error", self.call(op="snapshot"))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_snapshot_exports_only_mapped_commits_while_checkout_is_busy(self):
+        self.selected_project()
+        head = self.advance({"private.txt": "Other committed text\n"})
+        patch = git(self.repo, "diff", "--full-index", self.old, head, "--", *self.base)
+        git(self.repo, "switch", "-c", "other")
+        self.advance({"README.md": "On another branch\n"})
+        (self.repo / "peek/README.md").write_text("Staged\n")
+        (self.repo / ".gitattributes").write_text("* -diff\n")
+        git(self.repo, "add", "--all")
+        (self.repo / "peek/README.md").write_text("Unstaged\n")
+        (self.repo / "notes").write_text("Untracked\n")
+        (self.repo / ".git/index.lock").touch()
+        del self.env["RELAY_GIT_CONFIG"]
+        expected = {
+            "branch": "master",
+            "head": head,
+            "before": self.base,
+            "files": self.updated,
+            "diff": patch,
+        }
+        before = self.snapshot()
+        self.assertEqual(self.call(), expected)
+        self.assertEqual(self.call(head=head), expected)
+        self.assertEqual(
+            self.call(source=head),
+            {**expected, "before": {}, "files": {}, "diff": ""},
+        )
+        self.assertEqual(self.snapshot(), before)
+        # A snapshot must not even require a readable live index.
+        (self.repo / ".git/index").write_bytes(b"not an index")
+        self.assertEqual(self.call(), expected)
+
+    def test_snapshot_requires_exact_external_mapping(self):
+        self.selected_project()
+        before = self.snapshot()
+        for fields in [
+            {"project": "Another"},
+            {"op": "apply"},
+            {"head": "master"},
+            {"source": "HEAD"},
+            {"files": ["README.md"]},
+            {"files": ["README.md", "README.md"]},
+            {"files": [*self.base, "other.txt"]},
+            {"files": ["README.md", ".git/config"]},
+            {"branch": "other"},
+        ]:
+            with self.subTest(fields=fields):
+                self.assertIn("error", self.call(**fields))
+        for path in (
+            "peek",
+            "peek/",
+            "../README.md",
+            ".git/config",
+            "peek/*",
+            "README.md",
+        ):
+            self.args[-1] = path
+            self.assertIn("error", self.call(files=["README.md", path]))
+        self.args = ["master"]
+        self.assertIn("error", self.call())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_snapshot_rechecks_ancestry_and_expected_head(self):
+        head = self.selected_project()
+        new = self.advance({"README.md": "More work\n"})
+        self.assertIn("moved", self.call(head=head)["error"])
+        self.assertEqual(self.call(head=new)["head"], new)
+        git(self.repo, "branch", "topic/child", head)
+        self.args[0] = "topic"
+        self.assertIn("error", self.call())
+        self.args[0] = "master"
+        git(self.repo, "switch", "--orphan", "unrelated")
+        other = self.advance({"README.md": "Unrelated history\n"})
+        tree = git(self.repo, "rev-parse", f"{head}^{{tree}}").strip()
+        for source in (other, tree, "c" * 40):
+            self.assertIn("error", self.call(source=source))
+
+    def test_snapshot_refuses_branch_movement_during_export(self):
+        head = self.selected_project()
+        git(self.repo, "switch", "-c", "later")
+        new = self.advance({"README.md": "Later changes\n"})
+        # Advance master once inside diff-tree, between the two tip reads.
+        binary = shlex.quote(shutil.which("git"))
+        repo = shlex.quote(str(self.repo))
+        shim = self.root / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "for arg do\n"
+            '  if [ "$arg" = diff-tree ]; then\n'
+            f"    {binary} -C {repo} update-ref refs/heads/master {new} {head} || exit 1\n"
+            "  fi\n"
+            "done\n"
+            f'exec {binary} "$@"\n'
+        )
+        shim.chmod(0o755)
+        self.env["PATH"] = str(self.root) + os.pathsep + ENV["PATH"]
+        self.assertIn("moved", self.call(head=head)["error"])
+        self.assertEqual(git(self.repo, "rev-parse", "master").strip(), new)
+
+    def test_snapshot_refuses_unsafe_tree_entries_and_non_text(self):
+        self.selected_project()
+        path = self.repo / "README.md"
+        path.chmod(0o755)
+        git(self.repo, "add", "--all")
+        self.commit("Executable")
+        executable = git(self.repo, "rev-parse", "HEAD").strip()
+        self.assertIn("error", self.call())
+        path.unlink()
+        path.symlink_to("peek/README.md")
+        git(self.repo, "add", "--all")
+        self.commit("Link")
+        self.assertIn("error", self.call())
+        path.unlink()
+        git(self.repo, "add", "--all")
+        self.commit("Deletion")
+        self.assertIn("error", self.call())
+        for data in (b"\xff", b"text\x00more"):
+            path.write_bytes(data)
+            git(self.repo, "add", "--all")
+            self.commit("Invalid text")
+            self.assertIn("UTF-8", self.call()["error"])
+        self.advance(self.base)
+        self.assertIn("error", self.call(source=executable))
+
+    def test_snapshot_bounds_each_revision_patch_and_encoded_response(self):
+        self.selected_project()
+        count = 131072 - len(self.updated["peek/README.md"].encode())
+        old = self.advance({"README.md": "\n" * (count + 1)})
+        self.assertIn("128 KiB", self.call()["error"])
+        lines = self.advance({"README.md": "\n" * count})
+        self.assertIn("128 KiB", self.call(source=old)["error"])
+        self.assertEqual(self.call()["head"], lines)
+        self.advance({"README.md": "x\n" * (count // 2)})
+        self.assertIn("patch limit", self.call(source=lines)["error"])
+        self.advance({"README.md": "\x01" * 100000})
+        self.assertIn("response limit", self.call()["error"])
 
     def test_preview_is_read_only_and_apply_is_bound_to_real_parent(self):
         # Make a fresh index refresh tempting to git status.

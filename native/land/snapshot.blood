@@ -1,0 +1,87 @@
+namespace land
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SnapshotRequest {
+    op: str
+    project: str
+    source: str
+    files: Vec<str>
+    head: str
+}
+
+@derive(std.Json)
+struct Snapshot {
+    branch: str
+    head: str
+    before: std.Map<str,str>
+    files: std.Map<str,str>
+    diff: str
+}
+
+priv fn moved() -> Failure {
+    Failure{message:"The configured branch moved. Check the latest revision again."}
+}
+
+priv fn read_files(repo: Repo, rev: str, paths: Vec<str>) -> std.Map<str,str>
+    needs {std.sys.Process,std.sys.Env} fails {Failure} {
+    let files=std.Map.new<str,str>()
+    let remaining:u64=131072
+    for path in paths {
+        // Nonrecursive, one literal path at a time. A tree must never
+        // implicitly expand the set of files selected by the operator.
+        let entry=git(repo,["ls-tree","-l","-z",rev.clone(),"--",path.clone()])?
+        let missing=Failure{message:"Expected $path to be a regular non-executable file in both revisions."}
+        let parts=entry.split_once("\t") catch {_=>fail missing}
+        let fields=Vec.new<str>()
+        for part in parts.before.split(" ") {if !part.is_empty() {fields.push(part.clone())}}
+        if parts.after!="$path\u{0}" || fields.len()!=4 || fields[0]!="100644" ||
+            fields[1]!="blob" || !oid(fields[2]) {fail missing}
+        let size=std.num.parse_u64(fields[3]) catch {_=>fail missing}
+        if size>remaining {fail Failure{message:"Selected files exceed 128 KiB in one revision."}}
+        remaining-=size
+        let bad_text=Failure{message:"Expected UTF-8 text without NUL bytes in $path."}
+        let body=git(repo,["cat-file","blob",fields[2].clone()]) catch {_=>fail bad_text}
+        if body.len()!=size || body.contains("\u{0}") {fail bad_text}
+        files.insert(path.clone(),body)
+    }
+    files
+}
+
+fn export_snapshot(args: Vec<str>, req: SnapshotRequest) -> str
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs} fails {Failure} {
+    let status=req.op=="status"
+    if (!status && req.op!="snapshot") || !oid(req.source) || (!req.head.is_empty() && (status || !oid(req.head))) {
+        fail Failure{message:"Provide full Git revisions for the snapshot."}
+    }
+    let mismatch=Failure{message:"Check the configured project and selected file list."}
+    let paths=mapped(req.project,args) catch {_=>fail mismatch}
+    if req.files.len()!=paths.len() {fail mismatch}
+    for path in paths {if !req.files.contains(path) {fail mismatch}}
+    let branch=args[1]
+    let repo=checkout(args[0],branch,true)?
+    let head=branch_tip(repo,branch)?
+    if !req.head.is_empty() && req.head!=head {fail moved()}
+    let result=Snapshot{branch:branch.clone(),head:head.clone(),diff:"",
+        files:std.Map.new<str,str>(),before:std.Map.new<str,str>()}
+    // The board's status check reads only the configured ref. A moved tip
+    // is a reason to offer a preview, not proof that it is safe to import.
+    if status {return std.json.encode(result)}
+    if git(repo,["cat-file","-t",head.clone()])?!="commit\n" {fail git_failure()}
+    if req.source!=head {
+        if git(repo,["cat-file","-t",req.source.clone()])?!="commit\n" {fail git_failure()}
+        ancestor(repo,req.source,head)?
+        result.before=read_files(repo,req.source,paths)?
+        result.files=read_files(repo,head,paths)?
+        let diff:Vec<str>=["--attr-source=$head","diff-tree","-p","--no-commit-id","--no-color","--full-index",
+            "--no-ext-diff","--no-textconv","--no-renames","--text","--src-prefix=a/","--dst-prefix=b/",
+            req.source.clone(),head.clone(),"--"]
+        for path in paths {diff.push(path.clone())}
+        result.diff=git(repo,diff)?
+        if result.diff.len()>393216 {fail Failure{message:"Selected changes exceed the 384 KiB patch limit."}}
+    }
+    let reply=std.json.encode(result)
+    if reply.len()>=1048576 {fail Failure{message:"Encoded snapshot exceeds the 1 MiB response limit."}}
+    if branch_tip(repo,branch)?!=head {fail moved()}
+    reply
+}

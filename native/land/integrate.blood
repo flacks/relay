@@ -24,7 +24,7 @@ priv fn uncertain() -> Failure {
     Failure {message:"Branch update not confirmed. Inspect the checkout and run the check again."}
 }
 
-priv fn ancestor(repo: Repo, older: str, newer: str)
+fn ancestor(repo: Repo, older: str, newer: str)
     needs {std.sys.Process,std.sys.Env} fails {Failure} {
     let _=git(repo,["merge-base","--is-ancestor",older.clone(),newer.clone()]) catch {_=>
         fail Failure{message:"The local branch does not include this source revision. Check its history."}}

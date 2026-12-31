@@ -2614,6 +2614,7 @@ article h2 {
   }
 }
 
+#snapshot[open],
 #integration[open] {
   display: flex;
   flex-direction: column;
@@ -2623,16 +2624,20 @@ article h2 {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+#snapshot h2,
+#snapshot .buttons,
 #integration h2,
 #integration .buttons {
   flex: none;
 }
+#snapshot-project,
 #integration-task {
   margin: 6px 0 14px;
   color: var(--soft);
   max-height: 3em;
   overflow: auto;
 }
+#snapshot-info,
 #integration-info {
   overflow: auto;
   border-top: 1px solid var(--line);
@@ -2664,6 +2669,64 @@ article h2 {
   margin: 14px 0 0;
   color: var(--ink);
 }
+#snapshot button,
 #integration button {
+  min-height: 42px;
+}
+
+.snapshot-button {
+  min-height: 44px;
+}
+.snapshot-button code {
+  color: var(--soft);
+  font-size: 12px;
+}
+#snapshot-hint {
+  grid-column: 1 / -1;
+  color: var(--orange);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#snapshot-hint:empty {
+  display: none;
+}
+#snapshot[open]:has(pre) {
+  width: min(94vw, 720px);
+}
+#snapshot-info p {
+  margin: 8px 0 0;
+}
+#snapshot-info pre {
+  margin: 12px 0 0;
+  border: 1px solid var(--line);
+  padding: clamp(8px, 2vw, 14px);
+  tab-size: 4;
+}
+.snapshot-revisions,
+.snapshot-files > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.snapshot-revisions {
+  flex-wrap: wrap;
+}
+.snapshot-revisions strong {
+  margin-right: auto;
+}
+.snapshot-files {
+  display: grid;
+  gap: 5px;
+  margin-top: 16px;
+}
+.snapshot-files svg {
+  flex: none;
+  color: var(--soft);
+}
+
+#dialog-error [data-do="reload-offer"] {
+  color: var(--ink);
+  margin-top: 8px;
   min-height: 42px;
 }

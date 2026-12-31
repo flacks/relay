@@ -1,0 +1,163 @@
+namespace web
+
+// Only fixed selections with a matching checkout can be refreshed. In
+// particular, never combine new files and old read-only references.
+fn refreshable(c: Settings, project: str) -> bool {
+    let installed = member(c.bundles,project)
+    if installed is .Null || has(installed,"references") || !selected(registered_scope(c,project)) { return false }
+    has(integration_sockets(c),project)
+}
+
+fn refresh_projects(c: Settings) -> Vec<str> {
+    let names = Vec.new<str>()
+    for name in file_keys(c.bundles) {
+        if refreshable(c,name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn digest_text(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+fn registration_lock(project: str) -> str { "registration-${digest_text(project)}" }
+
+// An operator change, even to the body of a bundle with the same revision,
+// takes precedence. The filename never contains a user-supplied path.
+priv fn registration_path(c: Settings, project: str) -> str {
+    let key = digest_text(dump(member(c.bundles,project)))
+    "${c.state}/registration-$key.json"
+}
+
+priv fn same_paths(first: std.json.Value, second: std.json.Value) -> bool {
+    let paths = file_keys(first)
+    if paths.is_empty() || paths.len() != file_keys(second).len() { return false }
+    for path in paths {
+        if !(member(first,path) is .Str { .. }) || !(member(second,path) is .Str { .. }) { return false }
+    }
+    true
+}
+
+// Read one complete publication per request, including after a restart.
+// The scope and all capabilities still come from the installed registration.
+fn active_bundle(c: Settings, project: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    let installed = member(c.bundles,project)
+    if !refreshable(c,project) { return installed }
+    let path = registration_path(c,project)
+    if !(std.sys.Fs.exists(path) catch { _ => fail unavailable() }) { return installed }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,1048576) catch { _ => fail unavailable() }
+    let data = parse(bytes.to_str() catch { _ => fail unavailable() })?
+    let publication = pick(data,["revision","files"])
+    if !route_hex(field(publication,"revision"),40) || field(data,"checksum") != digest_text(dump(publication)) ||
+        !same_paths(member(installed,"files"),member(publication,"files")) { fail unavailable() }
+    overlay(installed,publication)
+}
+
+fn current_offer(c: Settings, project: str, bundle: std.json.Value) -> std.json.Value {
+    let offer = member(c.registry,project)
+    if offer is .Null || bundle is .Null { return offer }
+    overlay(offer,pick(bundle,["revision"]))
+}
+
+struct RefreshTicket {
+    token: str = ""
+    expires: u64 = 0
+    project: str = ""
+    source: str = ""
+    head: str = ""
+    proof: str = ""
+}
+
+priv fn refresh_expired() -> Problem {
+    invalid("The preview expired or the branch changed. Check for updates again.")
+}
+
+priv fn read_snapshot(socket: str, project: str, source: str, expected: str, paths: Vec<str>, status: bool = false) -> std.json.Value
+    needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let action = if status { "status" } else { "snapshot" }
+    let query = obj([("op",js(action)),("project",js(project)),("source",js(source)),
+        ("head",js(expected)),("files",path_array(paths))])
+    let .Some(raw) = bridge.checkout_request(socket,dump(query),1048576) else {
+        fail invalid("Could not read the registered checkout. Check for updates again.")
+    }
+    let reply = checked(raw)?
+    let head = field(reply,"head")
+    if !route_hex(head,40) || field(reply,"branch").is_empty() { fail unavailable() }
+    if !expected.is_empty() && head != expected { fail refresh_expired() }
+    reply
+}
+
+priv fn review_update(c: Settings, bundle: std.json.Value, reply: std.json.Value) -> std.json.Value
+    needs { std.sys.Process } fails { Problem } {
+    let old = member(bundle,"files")
+    let before = member(reply,"before")
+    let files = member(reply,"files")
+    if !same_paths(old,before) || !same_paths(old,files) { fail unavailable() }
+    let changed = Vec.new<str>()
+    for path in file_keys(old) {
+        if field(old,path) != field(before,path) {
+            fail invalid("Registered contents differ from the source commit. Review the project bundle first.")
+        }
+        if field(old,path) != field(files,path) { changed.push(path.clone()) }
+    }
+    changed.sort()
+    let diff = field(reply,"diff")
+    if diff.is_empty() != changed.is_empty() { fail unavailable() }
+    let candidate = overlay(bundle,obj([("revision",member(reply,"head")),("files",files)]))
+    // Same parser, budget, path and UTF-8 rules as an operator installation.
+    let _ = git_review(c,c.root,"register",obj([("text",js(dump(candidate))),("reserved",array([]))]))?
+    obj([("files",path_array(changed)),("diff",js(diff))])
+}
+
+fn refresh_project(c: Settings, intent: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Process, std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let project = field(intent,"project")
+    if !refreshable(c,project) { fail invalid("Snapshot refresh is not configured for this project.") }
+    let source = field(intent,"source")
+    let status = field(intent,"op") == "status"
+    let apply = field(intent,"op") == "apply"
+    let ticket = RefreshTicket {}
+    if apply {
+        let .Some(saved) = Dispatch.take_refresh(field(intent,"token")) else { fail refresh_expired() }
+        if saved.project != project || saved.source != source || saved.expires <= std.sys.Clock.now() { fail refresh_expired() }
+        ticket = saved.clone()
+    } else if !status && field(intent,"op") != "preview" { fail invalid("Unknown snapshot action.") }
+
+    // Serialize with confirmed integrations on the same one-shot sockets.
+    // Concurrent external Git writers remain free to work throughout.
+    let guard = exclusive(c,"integration","A checkout check is running. Try again shortly.")?
+    defer std.sys.Fs.Lock.release(move guard)
+    let bundle = active_bundle(c,project)?
+    if field(bundle,"revision") != source { fail invalid("Project snapshot changed. Reopen the project and check again.") }
+    let socket = field(integration_sockets(c),project)
+    let paths = file_keys(member(bundle,"files"))
+    paths.sort()
+    let reply = read_snapshot(socket,project,source,ticket.head,paths,status)?
+    let head = field(reply,"head")
+    let summary = overlay(pick(intent,["project","source"]),pick(reply,["branch","head"]))
+    if source == head { return overlay(summary,obj([("status",js("current"))])) }
+    if status { return overlay(summary,obj([("status",js("changed"))])) }
+    let change = review_update(c,bundle,reply)?
+    let proof = digest_text(dump(obj([("review",overlay(summary,change)),("contents",pick(member(reply,"files"),paths))])))
+    if !apply {
+        let entropy = std.sys.Random.bytes(32) catch { _ => fail unavailable() }
+        let token = std.enc.hex_str(entropy.view_of())
+        Dispatch.issue_refresh(RefreshTicket { token:token.clone(),expires:std.sys.Clock.now()+600_000_000_000,
+            project,source,head,proof })
+        return overlay(overlay(summary,change),obj([("status",js("ready")),("token",js(token))]))
+    }
+    if ticket.proof != proof { fail refresh_expired() }
+    let publication = obj([("revision",js(head)),("files",member(reply,"files"))])
+    let raw = dump(overlay(publication,obj([("checksum",js(digest_text(dump(publication))))])))
+    if raw.len() > 1048576 { fail unavailable() }
+    // A new task can start during preview. Only the final compare and
+    // publication serialize against task creation, after all slower checks.
+    let write = lock(c,registration_lock(project))?
+    defer std.sys.Fs.Lock.release(move write)
+    if source != field(active_bundle(c,project)?,"revision") { fail refresh_expired() }
+    // A same-revision query rechecks only the ref after bundle validation.
+    let last = read_snapshot(socket,project,head,head,paths)?
+    if field(last,"branch") != field(reply,"branch") || ticket.expires <= std.sys.Clock.now() { fail refresh_expired() }
+    std.sys.Fs.write_durable(registration_path(c,project),raw,.Stable) catch { _ => fail unavailable() }
+    overlay(summary,obj([("status",js("refreshed")),("files",member(change,"files"))]))
+}

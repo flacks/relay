@@ -106,6 +106,179 @@ async function historyRaces(p, tasks) {
   await p.locator(".timeline").filter({ hasText: notes[1] }).waitFor();
 }
 
+async function projectRefresh(p, settings, navigate, layout) {
+  const button = (name) => p.getByRole("button", { name, exact: true });
+  const project = "Sample";
+  const branch = "dev";
+  const source = "c".repeat(40);
+  const head = "d".repeat(40);
+  const token = "a".repeat(64);
+  const path = "docs/" + "long-name-".repeat(8) + ".md";
+  const diff =
+    "--- a/docs\n+++ b/docs\n@@ -1 +1 @@\n-old\n+<aside>test</aside>" +
+    "x".repeat(130) +
+    "\n";
+  const offer = {
+    project,
+    revision: source,
+    scopes: [{ id: "files-1", label: "Notes", files: [path] }],
+  };
+  settings.registered = [offer];
+  settings.projects.push(project);
+  const requests = [];
+  const hints = [];
+  const status = { op: "status", project, source };
+  const delayed = Promise.withResolvers();
+  const preview = { op: "preview", project, source };
+  const apply = { op: "apply", project, source, token };
+  const change = { status: "ready", project, branch, head, source, token };
+  let response;
+  await p.route(site + "/api/refresh", (route) => {
+    const request = route.request().postDataJSON();
+    if (request.op === "status") {
+      hints.push(request);
+      const deliver = () =>
+        route.fulfill({
+          json: { status: "changed", project, branch, head, source },
+        });
+      if (hints.length === 1) return delayed.promise.then(deliver);
+      if (hints.length === 3) return route.abort();
+      return deliver();
+    }
+    requests.push(request);
+    if (response.status === "refreshed") offer.revision = response.head;
+    return route.fulfill({
+      json: response,
+      status: response.error ? 409 : 200,
+    });
+  });
+  await p.clock.fastForward(4100);
+  await navigate(project);
+  const check = button("Check for updates");
+  assert.equal(await check.count(), 0);
+  settings.refreshProjects = [project];
+  await p.clock.fastForward(4100);
+  const dialog = p.locator("#snapshot");
+  const confirm = button("Refresh snapshot");
+  const cancel = async (name) => {
+    await dialog.getByRole("button", { name }).click();
+    await dialog.waitFor({ state: "detached" });
+  };
+  await check.waitFor();
+  assert.equal(await p.locator("#list .row").count(), 0);
+  assert.ok((await check.textContent()).includes(source.slice(0, 9)));
+  // Status is advisory. Only a deliberate sidebar visit asks Git, and a
+  // late answer cannot resurrect the hint after leaving and returning.
+  const hint = p.locator("#snapshot-hint");
+  assert.deepEqual(hints, []);
+  const firstRequest = p.waitForRequest(site + "/api/refresh");
+  const firstResult = p.waitForResponse(site + "/api/refresh");
+  await navigate(project);
+  await firstRequest;
+  assert.ok(await check.isEnabled());
+  await navigate("Cadence");
+  delayed.resolve();
+  await (await firstResult).finished();
+  assert.equal(await check.count(), 0);
+  await navigate(project);
+  await hint.filter({ hasText: "dev moved" }).waitFor();
+  await p.clock.fastForward(12500);
+  assert.deepEqual(hints, [status, status]);
+  assert.deepEqual(requests, []);
+  await navigate(project);
+  assert.equal(await hint.textContent(), "");
+  response = { status: "current", project, source, head: source, branch };
+  await check.click();
+  await dialog.filter({ hasText: "up to date" }).waitFor();
+  assert.equal(await confirm.count(), 0);
+  await cancel("Close");
+  response = change;
+  await check.click();
+  await confirm.waitFor();
+  await dialog.filter({ hasText: "selected files are unchanged" }).waitFor();
+  await cancel("Cancel");
+  assert.deepEqual(requests, [preview, preview]);
+  for (const width of [1280, 320]) {
+    await layout(width);
+    response = { ...change, files: [path], diff };
+    await check.click();
+    await confirm.waitFor();
+    await layout(width);
+    const content = await dialog.textContent();
+    for (const label of [
+      project,
+      branch,
+      source.slice(0, 9),
+      head.slice(0, 9),
+      path,
+      "Committed files only",
+      "Only new tasks",
+      "forks stay pinned",
+      "No checkout changes or model requests",
+    ])
+      assert.ok(content.includes(label), label);
+    assert.equal(await dialog.locator("pre").textContent(), diff);
+    assert.equal(await dialog.locator("aside").count(), 0);
+    assert.ok(!(await dialog.innerHTML()).includes(token));
+    response =
+      width === 1280
+        ? { error: "Branch moved." }
+        : { status: "refreshed", project, branch, source, head };
+    await confirm.click();
+    if (width === 1280) {
+      await dialog.filter({ hasText: "Branch moved." }).waitFor();
+      assert.equal(await confirm.count(), 0);
+      await cancel("Close");
+    }
+  }
+  await dialog.waitFor({ state: "detached" });
+  await check.filter({ hasText: head.slice(0, 9) }).waitFor();
+  assert.equal(await hint.textContent(), "");
+  assert.deepEqual(hints, [status, status, status]);
+  assert.deepEqual(requests, [
+    preview,
+    preview,
+    preview,
+    apply,
+    preview,
+    apply,
+  ]);
+
+  // A different client advances the snapshot while the title is being typed.
+  // The writer must opt into the new source and press Create again.
+  const sent = [];
+  await p.route(site + "/api/action", (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 409,
+      json: { error: "Project snapshot changed." },
+    });
+  });
+  await p.locator("#add").click();
+  const draft = p.locator("#fields textarea");
+  const chosen = p.locator("#project-source");
+  await draft.fill("Keep my title");
+  await chosen.filter({ hasText: head.slice(0, 9) }).waitFor();
+  offer.revision = "f".repeat(40);
+  offer.scopes[0].id = "ranges-2";
+  await p.clock.fastForward(4100);
+  await button("Create task").click();
+  await button("Review current snapshot").waitFor();
+  assert.equal(sent[0].sourceRev, head);
+  assert.equal(sent[0].scope, "files-1");
+  assert.equal(await draft.inputValue(), "Keep my title");
+  await button("Review current snapshot").click();
+  await chosen.filter({ hasText: offer.revision.slice(0, 9) }).waitFor();
+  assert.equal(await draft.inputValue(), "Keep my title");
+  assert.equal(sent.length, 1);
+  await button("Create task").click();
+  await button("Review current snapshot").waitFor();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].sourceRev, offer.revision);
+  assert.equal(sent[1].scope, "ranges-2");
+  await button("Cancel").click();
+}
+
 async function exercise(browser, engine) {
   const tasks = [
     task(1, "Cadence", "Review", "Confirm the fix"),
@@ -202,7 +375,7 @@ async function exercise(browser, engine) {
     const overflow = await p.evaluate(() =>
       [
         ...document.querySelectorAll(
-          "html, body, #queue, #queue header, #filter, #stage, #list, #list .group, #list .row",
+          "html, body, #queue, #queue header, #filter, #stage, #list, #list .group, #list .row, .snapshot-button, #snapshot, #snapshot-info, #snapshot pre",
         ),
       ]
         .filter((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1)
@@ -295,13 +468,18 @@ async function exercise(browser, engine) {
   const draft = p.locator("#fields textarea");
   await draft.fill("Keep the draft");
   await p.locator("#submit").click();
-  await p.locator("#dialog-error").filter({ hasText: "Scope changed" }).waitFor();
+  await p
+    .locator("#dialog-error")
+    .filter({ hasText: "Scope changed" })
+    .waitFor();
   assert.equal(await draft.inputValue(), "Keep the draft");
   await p.locator("#submit").click();
   await p.locator("#dialog-error a").waitFor();
   assert.equal(await draft.inputValue(), "Keep the draft");
   assert.equal(attempts, 2);
   await p.locator('#form [data-do="cancel"]').click();
+  await p.locator('#detail [data-do="back"]').click();
+  await projectRefresh(p, settings, navigate, layout);
   assert.deepEqual(errors, []);
   await p.close();
   return trace;
@@ -314,7 +492,9 @@ async function exercise(browser, engine) {
   });
   try {
     await exercise(browser, "blood");
-    console.log("Board projection, filtering and refresh races passed.");
+    console.log(
+      "Board projection, filtering, project snapshots and refresh races passed.",
+    );
   } finally {
     await browser.close();
   }

@@ -1,0 +1,255 @@
+namespace page
+
+// The ticket belongs to one open preview. It never enters markup or storage.
+struct Snapshot {
+    sequence: u64 = 0
+    project: str = ""
+    source: str = ""
+    head: str = ""
+    branch: str = ""
+    pending: str = ""
+    token: str = ""
+}
+
+@derive(std.Json)
+priv struct SnapshotReply {
+    status: str
+    project: str
+    source: str
+    head: str
+    branch: str
+    files: Vec<str> = []
+    diff: str = ""
+    token: str = ""
+}
+
+priv fn registered_revision(s: Model) -> str {
+    if s.filter.is_empty() || !s.cfg.refreshProjects.contains(s.filter) { return "" }
+    let revision = string(registration(s,s.filter),"revision")
+    if hex_id(revision,40) { revision } else { "" }
+}
+
+// Only an explicit sidebar selection requests a branch tip. The task timer
+// can repaint this hint or invalidate it, never trigger another Git lookup.
+struct BranchHint {
+    pending: str = ""
+    project: str = ""
+    source: str = ""
+    branch: str = ""
+}
+
+fn check_branch(mut s: Model,mut out: Vec<Command>) {
+    let source = registered_revision(s)
+    if source.is_empty() { return }
+    s.hint = BranchHint { pending:"branch:${s.epoch}",project:s.filter.clone(),source:source.clone() }
+    let payload = std.json.object()
+    payload.push("op",encode_text("status"))
+    payload.push("project",encode_text(s.filter))
+    payload.push("source",encode_text(source))
+    request(mut out,s.hint.pending,"refresh",payload.finish().encode())
+}
+
+priv fn branch_reply(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
+    s.hint.pending = ""
+    if !ok(e) || s.hint.project != s.filter || s.hint.source != registered_revision(s) { return }
+    let r = std.json.decode_bytes<SnapshotReply>(data) catch { _ => return }
+    if r.status == "changed" && r.project == s.hint.project && r.source == s.hint.source &&
+        r.source != r.head && hex_id(r.head,40) && !r.branch.trim().is_empty() {
+        s.hint.branch = r.branch.clone()
+        if !e.modal && !e.selecting { list(s,board_view(s),mut out) }
+    }
+}
+
+fn snapshot_button(s: Model) -> str {
+    let revision = registered_revision(s)
+    if revision.is_empty() { return "" }
+    let name = esc(s.filter)
+    let hint = if s.hint.project == s.filter && s.hint.source == revision && !s.hint.branch.is_empty() {
+        "${esc(s.hint.branch)} moved"
+    } else { "" }
+    "<button class=\"plan-button snapshot-button\" data-do=\"snapshot\" data-project=\"$name\" data-source=\"$revision\" aria-label=\"Check for updates\" aria-describedby=\"snapshot-hint\"><span>Check for updates</span><code title=\"Snapshot $revision\">${short_id(revision)}</code><small id=\"snapshot-hint\">$hint</small></button>"
+}
+
+priv fn snapshot_diff(diff: str) -> str {
+    // A short-line diff near the 384 KiB limit can contain hundreds of
+    // thousands of lines. Keep all text, with one node for such diffs.
+    let breaks = 0u64
+    for i in 0..diff.len() {
+        if diff.byte(i) == 10 { breaks += 1 }
+        if breaks == 4096 { return esc(diff) }
+    }
+    let lines = diff.split("\n")
+    let body = ""
+    for i in 0..lines.len() {
+        if i > 0 { body.push("\n") }
+        let line = lines[i]
+        let cls = if line.starts_with("@@") || line.starts_with("diff ") { "hunk" }
+            else if line.starts_with("+") { "ins" } else if line.starts_with("-") { "del" } else { "" }
+        if cls.is_empty() { body.push(esc(line)) }
+        else { body.push("<span class=\"$cls\">${esc(line)}</span>") }
+    }
+    body
+}
+
+priv fn show_snapshot(r: SnapshotReply) -> str {
+    let body = "<div class=\"snapshot-revisions\"><strong>${esc(r.branch)}</strong> <code title=\"${r.source}\">${short_id(r.source)}</code> → <code title=\"${r.head}\">${short_id(r.head)}</code></div>"
+    body.push("<p>Only new tasks use this snapshot. Existing tasks and their forks stay pinned.</p>")
+    body.push("<p>Committed files only. No checkout changes or model requests.</p>")
+    if r.files.is_empty() {
+        body.push("<p><strong>The branch advanced.</strong> The selected files are unchanged.</p>")
+    } else {
+        body.push("<div class=\"snapshot-files\">")
+        for file in r.files { body.push("<div>${ico("file")}<code>${esc(file)}</code></div>") }
+        body.push("</div>")
+        body.push("<pre tabindex=\"0\" aria-label=\"Snapshot diff\">")
+        body.push(snapshot_diff(r.diff))
+        body.push("</pre>")
+    }
+    body
+}
+
+priv fn snapshot_request(mut d: Snapshot, apply: bool, mut out: Vec<Command>) {
+    let op = if apply { "apply" } else { "preview" }
+    let payload = std.json.object()
+    payload.push("op",encode_text(op))
+    payload.push("project",encode_text(d.project))
+    payload.push("source",encode_text(d.source))
+    if apply { payload.push("token",encode_text(d.token)) }
+    d.token = ""
+    d.sequence += 1
+    d.pending = "snapshot:$op:${d.sequence}"
+    flag(mut out,"#snapshot-confirm","hidden",true)
+    if apply { text(mut out,"#snapshot-close","Close") }
+    text(mut out,"#snapshot-info",if apply { "Refreshing the snapshot… Closing this window won’t stop the refresh." }
+        else { "Checking the local branch for new commits…" })
+    request(mut out,d.pending,"refresh",payload.finish().encode())
+}
+
+priv fn accept_snapshot(mut s: Model,apply: bool,r: SnapshotReply,mut out: Vec<Command>) -> bool {
+    if r.project != s.snapshot.project || r.source != s.snapshot.source || r.branch.trim().is_empty() || !hex_id(r.head,40) { return false }
+    if apply {
+        if r.status != "refreshed" || r.head != s.snapshot.head || r.branch != s.snapshot.branch { return false }
+        emit(mut out,"close","#snapshot")
+        say(mut out,"${r.project} refreshed to ${shorten(r.head)} for new tasks.")
+        refresh(mut s,s.item.task.id,mut out,false,s.reading)
+        return true
+    }
+    if r.status == "current" && r.source == r.head {
+        text(mut out,"#snapshot-close","Close")
+        text(mut out,"#snapshot-info","Snapshot ${shorten(r.head)} is up to date with ${r.branch}.")
+        return true
+    }
+    if r.status != "ready" || r.source == r.head || !hex_id(r.token,64) || r.files.is_empty() != r.diff.is_empty() { return false }
+    s.hint = BranchHint {project:r.project.clone(),source:r.source.clone(),branch:r.branch.clone()}
+    s.snapshot.token = r.token.clone()
+    s.snapshot.head = r.head.clone()
+    s.snapshot.branch = r.branch.clone()
+    markup(mut out,"#snapshot-info",show_snapshot(r))
+    text(mut out,"#snapshot-close","Cancel")
+    flag(mut out,"#snapshot-confirm","hidden",false)
+    true
+}
+
+priv fn snapshot_reply(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
+    let apply = e.id.starts_with("snapshot:apply:")
+    s.snapshot.pending = ""
+    if ok(e) {
+        if (try std.json.decode_bytes<SnapshotReply>(data)).ok() is .Some(r) {
+            if accept_snapshot(mut s,apply,r,mut out) { return }
+        }
+    }
+    let unknown = if apply { "Refresh not confirmed. Close this window and check for updates again." }
+        else { "Couldn’t confirm the snapshot. Close this window and check for updates again." }
+    text(mut out,"#snapshot-close","Close")
+    text(mut out,"#snapshot-info",if e.status == 409 { problem(data) } else { unknown })
+    if apply || e.status == 409 { refresh(mut s,s.item.task.id,mut out,false,s.reading) }
+}
+
+fn snapshot_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    if e.op == "response" && !s.hint.pending.is_empty() && e.id == s.hint.pending {
+        branch_reply(mut s,e,data,mut out)
+        return true
+    }
+    if action == "snapshot" {
+        if e.modal || !s.snapshot.project.is_empty() || (s.loading && !s.pending.soft) { return true }
+        let source = registered_revision(s)
+        if source.is_empty() || source != field(e.meta,"source") || s.filter != field(e.meta,"project") { return true }
+        s.hint = BranchHint {}
+        s.snapshot.project = s.filter.clone()
+        s.snapshot.source = source
+        emit(mut out,"append","body",r#"<dialog id="snapshot" aria-labelledby="snapshot-title">
+          <h2 id="snapshot-title">Project snapshot</h2>
+          <div id="snapshot-project"></div>
+          <div id="snapshot-info" role="status"></div>
+          <div class="buttons">
+            <button id="snapshot-close" data-do="snapshot-close" autofocus>Cancel</button>
+            <button id="snapshot-confirm" data-do="snapshot-confirm" class="primary" hidden>Refresh snapshot</button>
+          </div>
+        </dialog>"#)
+        text(mut out,"#snapshot-project",s.filter)
+        snapshot_request(mut s.snapshot,false,mut out)
+        emit(mut out,"open","#snapshot")
+        return true
+    }
+    if s.snapshot.project.is_empty() { return false }
+    if action == "snapshot-close" { emit(mut out,"close","#snapshot"); return true }
+    if e.op == "close" && e.id == "snapshot" {
+        emit(mut out,"detach","#snapshot")
+        s.snapshot = Snapshot { sequence:s.snapshot.sequence }
+        if !s.loading { list(s,board_view(s),mut out) }
+        return true
+    }
+    if !e.modal || s.filter != s.snapshot.project { return false }
+    if e.op == "response" && !s.snapshot.pending.is_empty() && e.id == s.snapshot.pending {
+        snapshot_reply(mut s,e,data,mut out)
+        return true
+    }
+    if action == "snapshot-confirm" && !s.snapshot.token.is_empty() && s.snapshot.source == registered_revision(s) {
+        snapshot_request(mut s.snapshot,true,mut out)
+        return true
+    }
+    false
+}
+
+test "a snapshot receipt is bound to one open project, source and explicit action" {
+    let s = Model { filter:"Sample" }
+    let out = Vec.new<Command>()
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Sample","revision":"0123456789abcdef0123456789abcdef01234567"}"#)?]
+    assert snapshot_button(s).is_empty()
+    s.cfg.refreshProjects = ["Sample"]
+    let source = registered_revision(s)
+    let click = Signal { op:"click" }
+    click.meta.insert("do","snapshot")
+    click.meta.insert("project","Sample")
+    click.meta.insert("source",source.clone())
+    update(mut s,click,[],mut out)
+    let first = Signal { op:"response",status:200,modal:true,id:s.snapshot.pending.clone() }
+    update(mut s,Signal {op:"close",id:"snapshot"},[],mut out)
+    update(mut s,click,[],mut out)
+    let next = Signal { op:"response",status:200,modal:true,id:s.snapshot.pending.clone() }
+    let reply = SnapshotReply {
+        status:"ready", project:"Sample", source:source.clone(), branch:"dev",
+        head:"2123456789abcdef0123456789abcdef01234567",token:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+    let bytes = std.json.encode(reply)
+    update(mut s,first,std.bytes.of_str(bytes),mut out)
+    assert s.snapshot.token.is_empty() && s.snapshot.pending == "snapshot:preview:2"
+    update(mut s,next,std.bytes.of_str(bytes),mut out)
+    assert s.snapshot.token == reply.token
+    let apply = Signal { op:"click",modal:true }
+    apply.meta.insert("do","snapshot-confirm")
+    s.filter = "Different"
+    update(mut s,apply,[],mut out)
+    assert s.snapshot.pending.is_empty()
+    s.filter = "Sample"
+    update(mut s,apply,[],mut out)
+    update(mut s,apply,[],mut out)
+    assert s.snapshot.pending == "snapshot:apply:3" && s.snapshot.token.is_empty()
+}
+
+test "large patches retain their full text without an element per line" {
+    let diff = ""
+    for _ in 0..5000 { diff.push("+<added>\n") }
+    assert snapshot_diff(diff) == esc(diff)
+}

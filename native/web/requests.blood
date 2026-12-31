@@ -33,7 +33,7 @@ fn json_type(value: str) -> bool {
 fn post_routes() -> Vec<(str,str)> {
     [
         ("/api/action","action"), ("/api/cli","cli"),
-        ("/api/integration","integration"),
+        ("/api/integration","integration"), ("/api/refresh","refresh"),
         ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
         ("/api/reviews","reviews"), ("/api/guides","guides"),
         ("/api/memories","memories"), ("/api/source/ask","ask"),
@@ -78,6 +78,29 @@ fn integration_call(request: IntegrationIntent) -> Call fails { BadView } {
     Call { op: "integration", task_id, body: std.json.encode(request) }
 }
 
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+enum RefreshIntent {
+    Status { project: str, source: str },
+    Preview { project: str, source: str },
+    Apply { project: str, source: str, token: str },
+}
+
+fn refresh_call(request: RefreshIntent) -> Call fails { BadView } {
+    let (name, revision) = match request {
+        .Status { project, source } => (project.clone(),source.clone()),
+        .Preview { project, source } => (project.clone(),source.clone()),
+        .Apply { project, source, token } => {
+            if !route_hex(token,64) { fail BadView { reason: "Confirm the exact refresh preview." } }
+            (project.clone(),source.clone())
+        }
+    }
+    if name.trim().is_empty() || !route_hex(revision,40) {
+        fail BadView { reason: "Choose a project and its full registered revision." }
+    }
+    Call { op: "refresh", body: std.json.encode(request) }
+}
+
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
     match op {
         "cli" => cli_call(body)?,
@@ -86,6 +109,12 @@ priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadVi
                 _ => fail BadView { reason: "Check the integration request and try again." }
             }
             integration_call(req)?
+        }
+        "refresh" => {
+            let req = std.json.decode<RefreshIntent>(body) catch {
+                _ => fail BadView { reason: "Check the refresh request and try again." }
+            }
+            refresh_call(req)?
         }
         "guides" | "memories" => {
             let req = std.json.decode<TaskSearch>(body) catch {
@@ -132,7 +161,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let (route, op) = routes[index]
         if route != path { return reject(400) }
         let exact = target == path
-        if (op == "matrix" || op == "integration") && (origin is .None || !exact) { return reject(403) }
+        if (op == "matrix" || op == "integration" || op == "refresh") && (origin is .None || !exact) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {
@@ -147,7 +176,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let post = post_call(op, move path, move body) catch {
             BadView { reason } => return invalid_request(reason)
         }
-        if post.op == "integration" && !exact { return reject(403) }
+        if (post.op == "integration" || post.op == "refresh") && !exact { return reject(403) }
         post
     } else {
         if req.method() != .Get || !req.body_bytes().is_empty() { return reject(405) }
@@ -169,6 +198,46 @@ test "Accept only explicit gzip and JSON media types" {
     assert !accepts_gzip("br, gzip;q=0")
     assert json_type("Application/Json; charset=utf-8")
     assert !json_type("application/jsonp")
+}
+
+test "refresh binds a project and exact source without accepting task or checkout fields" {
+    let source = "1234567890abcdef1234567890abcdef12345678"
+    let token = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    let target = "/api/refresh"
+    let fields = "\"project\":\"Sample\",\"source\":\"$source\""
+    let status = "{\"op\":\"status\",$fields}"
+    let probe = post_call("refresh",target.clone(),status.clone())?
+    assert probe.op == "refresh" && probe.task_id == 0 && probe.body == status
+    let preview = "{\"op\":\"preview\",$fields}"
+    let apply = "{\"op\":\"apply\",$fields,\"token\":\"$token\"}"
+    for (raw, command) in [(preview,"preview-refresh Sample $source"), (apply,"refresh Sample $source --confirm $token")] {
+        let web = post_call("refresh",target.clone(),raw.clone())?
+        let cli = cli_call(std.json.encode(command.split(" ")))?
+        assert web.op == "refresh" && cli.op == web.op
+        assert web.body == raw && cli.body == web.body
+        assert web.task_id == 0 && cli.task_id == 0
+    }
+    for raw in [
+        "{\"op\":\"status\",$fields,\"token\":\"$token\"}",
+        "{\"op\":\"status\",$fields,\"id\":2}",
+        "{\"op\":\"preview\",$fields,\"id\":2}",
+        "{\"op\":\"preview\",$fields,\"head\":\"$source\"}",
+        "{\"op\":\"preview\",$fields,\"source\":\"$source\"}",
+        "{\"op\":\"preview\",$fields,\"token\":\"$token\"}",
+        "{\"op\":\"preview\",\"project\":\" \",\"source\":\"$source\"}",
+        "{\"op\":\"apply\",$fields}",
+        "{\"op\":\"apply\",$fields,\"token\":null}",
+        "{\"op\":\"apply\",$fields,\"token\":\"\"}",
+        "{\"op\":\"apply\",$fields,\"token\":\"$token\",\"files\":[]}"
+    ] {
+        assert (try post_call("refresh",target.clone(),raw.clone())).is_err()
+    }
+    for command in ["preview-refresh Sample short","preview-refresh Sample A${source[1..40]}",
+        "preview-refresh Sample $source --confirm $token","refresh Sample $source",
+        "refresh Sample $source --yes $token","refresh Sample $source --confirm A${token[1..64]}",
+        "refresh Sample $source --confirm $token extra"] {
+        assert (try cli_call(std.json.encode(command.split(" ")))).is_err()
+    }
 }
 
 test "integration requires an exact reviewed commit and an explicit apply token" {

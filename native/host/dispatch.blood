@@ -9,6 +9,7 @@ struct Pending {
     jobs: Vec<Job>
     tickets: str = ""
     integrations: Vec<IntegrationTicket> = []
+    refreshes: Vec<RefreshTicket> = []
     alert: bool = true
     compare: bool = true
     until: u64 = 0
@@ -21,6 +22,8 @@ service Dispatch {
     fn set_library_tickets(raw: str);
     fn issue_integration(ticket: IntegrationTicket);
     fn take_integration(key: str) -> Option<IntegrationTicket>;
+    fn issue_refresh(ticket: RefreshTicket);
+    fn take_refresh(key: str) -> Option<RefreshTicket>;
     fn wake(compare: bool);
     fn notified(compare: bool) -> bool;
     fn models(now: u64) -> std.json.Value;
@@ -57,6 +60,22 @@ layer Dispatcher(q: std.sync.Shared<std.sync.Mutex<Pending>>): Dispatch {
             for i in 0..p.integrations.len() {
                 if p.integrations[i].token == key {
                     return .Some(p.integrations.remove(i) catch { _ => return .None })
+                }
+            }
+            .None
+        })
+    }
+    fn issue_refresh(ticket: RefreshTicket) {
+        q.with_mutex(|mut p: Pending| -> () {
+            if p.refreshes.len() >= 32 { p.refreshes = p.refreshes.slice(1,32) }
+            p.refreshes.push(ticket.clone())
+        })
+    }
+    fn take_refresh(key: str) -> Option<RefreshTicket> {
+        q.with_mutex(|mut p: Pending| -> Option<RefreshTicket> {
+            for i in 0..p.refreshes.len() {
+                if p.refreshes[i].token == key {
+                    return .Some(p.refreshes.remove(i) catch { _ => return .None })
                 }
             }
             .None

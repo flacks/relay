@@ -149,16 +149,24 @@ class NativeHost(unittest.TestCase):
         self.assertEqual(len(self.api("board")), 3)
         self.assertEqual(len(self.api("peek")["tasks"]), 3)
 
-    def test_integration_requires_an_exact_path_and_browser_origin(self):
+    def test_checkout_requests_require_an_exact_path_and_browser_origin(self):
         self.start()
         commit = "a" * 40
-        url = "/api/integration"
-        preview = {"op": "preview", "id": 1, "commit": commit}
+        for name, args, fields in (
+            ("integration", ["1", commit], {"id": 1, "commit": commit}),
+            ("refresh", ["Sample", commit], {"project": "Sample", "source": commit}),
+        ):
+            with self.subTest(name=name):
+                self.check_preview_headers(
+                    "/api/" + name,
+                    {"op": "preview", **fields},
+                    ["preview-" + name, *args],
+                )
+
+    def check_preview_headers(self, url, preview, cli):
         self.assertEqual(self.http(url + "?other", preview)[0], 403)
         self.assertEqual(self.http(url, preview, Origin="null")[0], 403)
-        self.assertEqual(
-            self.http("/api/cli?", ["preview-integration", "1", commit])[0], 403
-        )
+        self.assertEqual(self.http("/api/cli?", cli)[0], 403)
         origin = f"http://127.0.0.1:{self.port}"
         for headers, expected in (
             ({"X-Relay": "1", "Content-Type": "application/json"}, 403),
@@ -361,7 +369,20 @@ exec {binary} "$@"
                 time.sleep(0.02)
             else:
                 self.fail("Missing retry")
-        self.assertEqual(self.api("matrix/devices", {})["version"], "1" * 64)
+        # The outbox can briefly reacquire its lock to inspect the next row.
+        # Retry only that pre-dispatch busy response, never an approval.
+        for _ in range(100):
+            status, headers, raw = self.http("/api/matrix/devices", {})
+            if status != 409:
+                break
+            self.assertEqual(
+                json.loads(raw),
+                {"error": "Matrix sender busy or unavailable. Try again shortly."},
+            )
+            time.sleep(0.02)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(json.loads(raw)["version"], "1" * 64)
         self.api("matrix/approve", b'{"version":"bad","version":"bad"}', 409)
         self.assertEqual(
             self.api("matrix/approve", {"version": "1" * 64})["version"], "2" * 64

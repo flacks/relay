@@ -75,6 +75,17 @@ fn cli_call(raw: str) -> Call fails { BadView } {
     if op == "related" && n == 1 { return Call { op: "related" } }
     match op {
         "library" => return library_command(args)?,
+        "preview-refresh" => {
+            if n == 3 {
+                return refresh_call(.Preview { project: args[1].clone(), source: args[2].clone() })?
+            }
+        }
+        "refresh" => {
+            if n != 5 || args[3] != "--confirm" {
+                fail BadView { reason: "Use refresh PROJECT SOURCE --confirm TOKEN after preview-refresh." }
+            }
+            return refresh_call(.Apply { project: args[1].clone(), source: args[2].clone(), token: args[4].clone() })?
+        }
         "preview-integration" => {
             if n == 3 {
                 return integration_call(.Preview { id: cli_number(args[1])?, commit: args[2].clone() })?

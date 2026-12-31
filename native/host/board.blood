@@ -134,6 +134,7 @@ fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Rando
         ("code",member(member(c.registry,"Relay code"),"revision")),("scopes",code_scopes(c)),
         ("registered",registered_projects(c)),("plans",plans),("source",member(c.source,"revision")),
         ("live",flag(live(c,"strata"))),("memoryProjects",path_array(file_keys(memory_projects(c)))),
+        ("refreshProjects",path_array(refresh_projects(c))),
         ("integrationProjects",path_array(file_keys(integration_sockets(c)))),
         ("library",library_status(c)?)
     ]),lessons)
@@ -164,6 +165,7 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
     let result = match call.op {
         "read" => read_api(c,call.path)?,
         "ask" => ask_source(c,parse(call.body)?)?,
+        "refresh" => refresh_project(c,parse(call.body)?)?,
         "integration" => integrate(c,tid,parse(call.body)?)?,
         "matrix" => matrix(c,call.path,call.body)?,
         "action" => change(c,parse(call.body)?)?,

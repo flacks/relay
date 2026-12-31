@@ -169,7 +169,7 @@ fn list(s: Model, board: Board, mut out: Vec<Command>) {
         } else if s.mode == "Completed" { "<p class=\"empty\">No completed tasks</p>" }
         else { "<p class=\"empty\">No open tasks</p>" }
     }
-    emit(mut out,"memo","#list","${plan_button(s)}$groups")
+    emit(mut out,"memo","#list","${plan_button(s)}${snapshot_button(s)}$groups")
 }
 
 fn joined(parts: Vec<str>) -> str {

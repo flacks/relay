@@ -20,7 +20,7 @@ fn cli_command(c: Settings, input: std.json.Value) -> std.json.Value needs { std
             fail invalid("Select an available scope when creating a code task.")
         }
         if tracked(c,project) {
-            let grant = choose_project(c,project,field(data,"scope"),"","",true,repository)?
+            let grant = choose_project(c,project,field(data,"scope"),"","",true,repository,active_bundle(c,project)?)?
             data = overlay(data,pick(grant,["sourceRev"]))
             if !field(grant,"scope").is_empty() { data = overlay(data,pick(grant,["scope"])) }
             if repository { data = overlay(data,pick(grant,["repository"])) }
@@ -125,6 +125,14 @@ fn change(c: Settings, data: std.json.Value) -> std.json.Value needs { Dispatch,
         "from-source" => from_source(c,data)?,
         "add" => {
             let fields = pick(data,["project","text","sourceRev","scope","repository","planRev"])
+            let project = field(fields,"project")
+            if refreshable(c,project) {
+                // The grant check and task creation share a lock with approval.
+                // A stale client may retry, never silently take a new snapshot.
+                let guard = lock(c,registration_lock(project))?
+                defer std.sys.Fs.Lock.release(move guard)
+                return member(worker(c,"create",prepare(c,fields)?)?,"task")
+            }
             member(worker(c,"create",prepare(c,fields)?)?,"task")
         },
         "approve-scope" | "deny-scope" => decide_scope(c,data)?,

@@ -159,6 +159,22 @@ If a reply is interrupted, reopen **Changes** and check again. A completed integ
 
 Build Relay as described in the README. Set `repo` to the repository root and `revision` to a reviewed full Git commit ID. Use a private directory outside the checkout for `bundles`.
 
+### Refresh a snapshot while work continues
+
+For a registered `files` or `ranges` project with a matching checkout helper and no separate read-only references, select the project in the sidebar. Relay checks the branch tip once and indicates if it moved. Choose **Check for updates** to compare it with the current snapshot. Review the branch, previous and proposed revisions, and changes to selected files. If only unrelated commits landed, the preview shows no file changes. Choose **Refresh snapshot** to use the displayed revision for new tasks.
+
+You can leave your editor open. Relay reads the configured local branch directly from Git, even if you have switched to another branch. It ignores uncommitted work, including staged changes. It never fetches or pushes. If another session commits while you review or another client refreshes first, check again. Rewritten or unrelated history, missing files, symlinks and out-of-budget changes require operator review. A failed validation leaves the previous selection in place.
+
+For the CLI, first get the full registered revision from `projects`. Keep the one-use confirmation token private.
+
+```sh
+./relay projects
+./relay preview-refresh Example SOURCE
+./relay refresh Example SOURCE --confirm TOKEN
+```
+
+After a lost reply or storage error, check the registered revision before retrying. A preview expires after ten minutes or a service restart. Workers already running, saved tasks and forks retain their own snapshots. To work on new code, create a new task after refreshing. **Commit locally** still requires a clean checkout and a separate confirmation.
+
 ### Selected files
 
 For a project without a dedicated test runner, use the `files` profile. Choose one to eight exact relative paths from the same commit. Relay accepts regular non-executable files with recognized text extensions. Paths and contents together may use up to 13,000 UTF-8 bytes. Review every file before enabling cloud inference. Filename filters cannot detect credentials embedded in ordinary source.

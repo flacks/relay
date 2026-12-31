@@ -152,17 +152,21 @@ fn initialize_projects(mut c: Settings) needs { std.sys.Process, std.sys.Fs } fa
     c.registry = registry.finish()
 }
 
-fn registered_projects(c: Settings) -> std.json.Value {
+fn registered_projects(c: Settings) -> std.json.Value needs { std.sys.Fs } {
     let out = Vec.new<std.json.Value>()
     for name in file_keys(c.registry) {
-        if name != "Relay docs" { out.push(member(c.registry,name)) }
+        if name == "Relay docs" { continue }
+        // An unreadable local override disables only its own project. Never
+        // silently fall back to an older deployed revision for new tasks.
+        let bundle = active_bundle(c,name) catch { _ => continue }
+        out.push(current_offer(c,name,bundle))
     }
     array(out)
 }
 
 fn choose_project(c: Settings, name: str, scope: str, revision: str, repository: str, terminal: bool,
-    confirm: bool) -> std.json.Value needs { std.sys.Process } fails { Problem } {
-    let offer = member(c.registry,name)
+    confirm: bool, bundle: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let offer = current_offer(c,name,bundle)
     if offer is .Null { fail invalid("Project checks or source snapshot unavailable.") }
     git_review(c,c.root,"choose",obj([
         ("offer",offer),("scope",js(scope)),("sourceRev",js(revision)),("repository",js(repository)),

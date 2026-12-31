@@ -84,9 +84,9 @@ fn prepare(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.
     let snapshot = std.json.Value.Null
     let pinned = tracked(c,name)
     if pinned {
-        let grant = choose_project(c,name,scope,revision,repository,false,false)?
+        let bundle = active_bundle(c,name)?
+        let grant = choose_project(c,name,scope,revision,repository,false,false,bundle)?
         scope = field(grant,"scope")
-        let bundle = member(c.bundles,name)
         let refs = obj([])
         if !(bundle is .Null) {
             snapshot = member(bundle,"files")

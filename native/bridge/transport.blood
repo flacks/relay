@@ -145,12 +145,12 @@ test "pending frames and writes still obey the original deadline" {
 }
 
 // A single local request and response. Losing a reply never retries a write.
-pub fn checkout_request(path: str, request: str) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+pub fn checkout_request(path: str, request: str, limit: u64 = 8192) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
     if request.len() >= 530432 { return .None }
     let wire = dial(path,35000) catch { _ => return .None }
     defer close_wire(move wire)
     send(mut wire,request) catch { _ => return .None }
-    let raw = receive_limited(mut wire,8192) catch { _ => return .None }
+    let raw = receive_limited(mut wire,limit) catch { _ => return .None }
     if wire.first != wire.end { return .None }
     .Some(raw)
 }

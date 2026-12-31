@@ -321,7 +321,32 @@ by the approved commit. Branch and receipt use one ref transaction. Working
 files and index are updated separately. After an interruption, inspect any
 local changes before retrying. No checkout hooks, builds or pushes are requested.
 
+### Committed snapshots
+
+The same external checkout mapping enables **Check for updates** for selected
+files and ranges without additional references. The helper resolves the
+configured local branch, verifies ancestry and reads only the allowed Git
+objects at the two commit IDs. It uses a separate empty index for diffs.
+Neither Git status nor the working files are inputs. The host checks the
+old bytes against the registered bundle and revalidates the replacement
+with the installation parser. A refresh grants no additional paths.
+
+Confirmed snapshots live in private `registration-*.json` files in the
+Relay state directory. Include them with the database and review repositories
+in backups. Each filename is derived from the installed bundle. Changing the
+operator bundle selects a new baseline. Reinstalling an earlier baseline can
+restore its last approved snapshot. The helper mapping must remain enabled.
+A corrupt override disables new tasks for its project. Inspect and restore it
+from backup with the service stopped.
+
+Task creation and publication use the same project lock. The checkout stays
+unlocked. The branch can always advance again after the last read. In that
+case the saved revision stays at the approved commit until the next refresh.
+The packaged Relay source and fixed verification profiles remain deployment
+inputs.
+
 ## Isolated builds
+
 
 The host checks fixed fixture contents and supplies temporary directories.
 A private pipe sends `relay-runner` the selected suites and checkout path.

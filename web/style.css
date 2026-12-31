@@ -2873,15 +2873,6 @@ article h2 {
   display: grid;
   gap: 5px;
 }
-.codex-share a {
-  display: block;
-  padding: 12px;
-  background: var(--orange);
-  color: var(--paper);
-  font-weight: 600;
-  text-align: center;
-  border-radius: 8px;
-}
 .codex-filters {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(120px, 36%);
@@ -3057,5 +3048,121 @@ article h2 {
   }
   #codex-resume {
     height: 65px;
+  }
+}
+
+/* A shared PTY stays mounted when the reader returns to a task. */
+#terminal {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #101317;
+  color: #f2f4f6;
+}
+#terminal-content {
+  flex: 1;
+  min-height: 0;
+}
+#terminal-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #101317;
+}
+.terminal-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  background: #192029;
+  border-bottom: 1px solid #33404e;
+}
+.terminal-bar strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: 7px;
+  letter-spacing: -0.2px;
+}
+.terminal-bar span {
+  font-size: 12px;
+  color: #b8c3cd;
+}
+#terminal button {
+  color: #e4e9ef;
+  background: #29333e;
+  border: 1px solid #404d5c;
+  min-height: 36px;
+  padding: 7px 10px;
+}
+#terminal button:is(:hover, [aria-pressed="true"]) {
+  color: #fff;
+  background: #3b4857;
+  border-color: #637284;
+}
+#terminal [data-do="terminal-open"] svg,
+#terminal [data-do="terminal-hide"] svg {
+  color: #ff9068;
+}
+#terminal [data-do="terminal-expand"] {
+  margin-left: auto;
+}
+.terminal-up #detail,
+.terminal-up [data-do="terminal-open"],
+.terminal-wide #rail,
+.terminal-wide #queue,
+.terminal-docked #terminal-content,
+.terminal-docked
+  .terminal-bar
+  > :not([data-do="terminal-open"], [data-do="terminal-disconnect"]) {
+  display: none;
+}
+.terminal-wide #terminal {
+  grid-column: 1 / -1;
+}
+body.terminal-docked {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.terminal-docked #terminal {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+.terminal-docked .terminal-bar {
+  justify-content: space-between;
+  border-bottom: 0;
+  padding: 6px 12px;
+}
+@media (max-width: 790px) {
+  .terminal-up #queue,
+  .terminal-up #rail,
+  #terminal [data-do="terminal-expand"] {
+    display: none;
+  }
+  .terminal-up #terminal {
+    height: 100dvh;
+  }
+  .terminal-docked #queue,
+  .terminal-docked #detail {
+    height: calc(100dvh - 54px);
+  }
+  .terminal-bar {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  #terminal button {
+    min-height: 42px;
+    padding: 7px 9px;
+  }
+  #terminal [data-do="terminal-reconnect"] {
+    margin-left: auto;
+  }
+  .terminal-bar span {
+    display: none;
+  }
+  .terminal-bar strong {
+    margin-left: 0;
   }
 }

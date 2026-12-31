@@ -16,6 +16,22 @@ fn require_project(c: Settings, project: str) fails { Problem } {
 }
 fn comparing(c: Settings) -> bool { !setting(c,"RELAY_EMBED_URL").is_empty() }
 
+// An explicitly configured list replaces the legacy project, even when
+// empty or invalid. The worker also checks the project stored on each card.
+fn terminal_enabled(c: Settings, project: str) -> bool {
+    let raw = c.vars.get("RELAY_TERMINAL_PROJECTS") catch {
+        NotFound {} => return !project.is_empty() && setting(c,"RELAY_TERMINAL_PROJECT") == project
+    }
+    let names = std.json.decode<Vec<str>>(raw) catch { _ => return false }
+    let seen = std.Map.new<str,bool>()
+    for name in names {
+        if name.is_empty() || name.trim() != name || (seen.get(name) ?? false) { return false }
+        for ch in name.chars() { if ch < 32 || ch == 127 { return false } }
+        seen.insert(name.clone(),true)
+    }
+    seen.get(project) ?? false
+}
+
 fn initialize(mut c: Settings) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     state_path(mut c)?
     initialize_projects(mut c)?
@@ -169,7 +185,7 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
         "rebase" => rebase_task(c,tid,parse(call.body)?)?,
         "codex" => codex_session(c,parse(call.body)?)?,
         "terminal" => {
-            if call.project.is_empty() || setting(c,"RELAY_TERMINAL_PROJECT") != call.project {
+            if !terminal_enabled(c,call.project) {
                 fail invalid("Terminal sync is unavailable for this project.")
             }
             let req = parse(call.body)?

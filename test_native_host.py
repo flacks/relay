@@ -30,11 +30,65 @@ class NativeHost(unittest.TestCase):
         )
         return {"project": "Cadence", "id": task["id"], "owner": "b" * 64}, task["rev"]
 
+    def test_terminal_project_list_requires_matching_task_for_every_operation(self):
+        self.env.update(
+            RELAY_TERMINAL_PROJECT="Canopy",
+            RELAY_TERMINAL_PROJECTS=json.dumps(["Sundial", "Fieldnotes"]),
+        )
+        self.start()
+        for project in ("Sundial", "Fieldnotes", "Canopy"):
+            task = self.api(
+                "action", {"op": "add", "project": project, "text": "Check"}
+            )
+            key = {"project": project, "id": task["id"], "owner": "b" * 64}
+            if project == "Canopy":
+                self.api("terminal", dict(key, op="status"), 409)
+                self.api("terminal", dict(key, op="claim", rev=task["rev"]), 409)
+                continue
+            other = "Fieldnotes" if project == "Sundial" else "Sundial"
+            crossed = dict(key, project=other)
+            self.api("terminal", dict(crossed, op="status"), 409)
+            self.api("terminal", dict(crossed, op="claim", rev=task["rev"]), 409)
+            own = self.api("terminal", dict(key, op="status"))
+            claim = self.api("terminal", dict(key, op="claim", rev=own["rev"]))
+            note = {"op": "checkpoint", "rev": claim["rev"], "text": "Checked"}
+            self.api("terminal", dict(crossed, **note), 409)
+            saved = self.api("terminal", dict(key, **note))
+            self.assertEqual(
+                (saved["project"], saved["progress"]), (project, "Checked")
+            )
+
+    def test_terminal_project_list_fails_closed_without_legacy_fallback(self):
+        key, rev = self.terminal_task()
+        self.stop()
+        for raw in (
+            "",
+            "[]",
+            "Cadence",
+            '["cadence"]',
+            '["Cadence",""]',
+            '["Cadence"," "]',
+            '["Cadence",null]',
+            '["Cadence","Cadence"]',
+        ):
+            with self.subTest(raw=raw):
+                self.env["RELAY_TERMINAL_PROJECTS"] = raw
+                self.start()
+                try:
+                    self.api("terminal", dict(key, op="status"), 409)
+                    self.api("terminal", dict(key, op="claim", rev=rev), 409)
+                finally:
+                    self.stop()
+
     def test_terminal_locator_only_comes_from_local_launcher(self):
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         path = str(self.base / "history.sock")
         marker = self.base / "active"
-        self.env.update(RELAY_TERMINAL_MARKER=str(marker), RELAY_PERSONAL_SOCKET=path)
+        self.env.update(
+            RELAY_TERMINAL_MARKER=str(marker),
+            RELAY_PERSONAL_SOCKET=path,
+            RELAY_TERMINAL_PROJECTS=json.dumps(["Relay code", "Tesseract"]),
+        )
         listener.bind(path)
         listener.listen()
         listener.settimeout(5)
@@ -43,22 +97,41 @@ class NativeHost(unittest.TestCase):
         def history():
             with listener.accept()[0] as conn, conn.makefile("rb") as f:
                 self.assertEqual(json.loads(f.readline()), {"op": "list"})
-                conn.sendall(b'{"threads":[],"shared":"spoof"}\n')
+                conn.sendall(
+                    b'{"threads":[],"shared":"spoof","sharedProject":"spoof"}\n'
+                )
 
-        def check(expected):
+        def check(expected, project=""):
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as p:
                 future = p.submit(history)
                 data = self.api("codex", {"op": "list"})
                 future.result()
             self.assertTrue(data["sharing"])
             self.assertEqual(data["shared"], expected)
+            self.assertEqual(data["sharedProject"], project)
 
         check("")
-        for invalid in ("https://example.org", "b" * 33, "a" * 31 + "?"):
+        token = "a" * 32
+        for invalid in (
+            "",
+            "https://example.org",
+            "b" * 33,
+            "a" * 31 + "?",
+            "A" * 32 + "\nTesseract",
+            token + "\n",
+            token + "\nTesseract\n",
+            token + "\nTesseract\nRelay code",
+            token + "\nUnknown",
+            token + "\ntesseract",
+            token + "\nTesseract ",
+        ):
             marker.write_text(invalid)
             check("")
-        marker.write_text("a" * 32)
-        check("a" * 32)
+        marker.write_text(token)
+        check(token)
+        for project in ("Tesseract", "Relay code"):
+            marker.write_text(f"{token}\n{project}")
+            check(token, project)
         marker.rename(self.base / "saved")
         marker.symlink_to(self.base / "saved")
         check("")

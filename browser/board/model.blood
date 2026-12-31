@@ -94,6 +94,7 @@ struct Model {
     snapshot: Snapshot = Snapshot {}
     hint: BranchHint = BranchHint {}
     codex: CodexPicker = CodexPicker {}
+    terminal: TerminalPane = TerminalPane {}
 }
 
 fn request(mut out: Vec<Command>, tag: str, path: str, body: str = "") {

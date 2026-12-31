@@ -21,6 +21,7 @@ struct CodexTurn {
 @derive(std.Json)
 priv struct CodexThreads {
     threads: Vec<CodexThread>, more: bool = false, sharing: bool = false, shared: str = ""
+    sharedProject: str = ""
 }
 
 @derive(std.Json)
@@ -37,6 +38,7 @@ struct CodexPicker {
     threads: Vec<CodexThread> = []
     sharing: bool = false
     shared: str = ""
+    sharedProject: str = ""
     search: str = ""
     project: str = ""
     thread: CodexThread = CodexThread {}
@@ -121,7 +123,9 @@ priv fn codex_list(mut d: CodexPicker,mut out: Vec<Command>) {
     let body = ""
     if d.sharing {
         if hex_id(d.shared,32) {
-            body.push("<div class=\"codex-share\"><a href=\"http://127.0.0.1:8493/${d.shared}/\" target=\"_blank\" rel=\"noreferrer noopener\">Open shared terminal ↗</a><small>Live input · Both screens show unsent text.</small></div>")
+            let info = if d.sharedProject.is_empty() { "Checkout settings" } else { "Task updates · ${esc(d.sharedProject)}" }
+            body.push(r#"<div class="codex-share"><button class="primary" data-do="codex-terminal">Open shared terminal</button>"#)
+            body.push("<small>$info · Both screens show unsent text.</small></div>")
         } else {
             body.push("<small>For live typing, start <code>relay-share</code> in a terminal on the board host, then refresh.</small>")
         }
@@ -306,6 +310,7 @@ priv fn codex_result(mut d: CodexPicker,data:[u8],mut out: Vec<Command>) -> bool
         d.moreThreads = result.more
         d.sharing = result.sharing
         d.shared = result.shared.clone()
+        d.sharedProject = result.sharedProject.clone()
         d.threads = sessions
         codex_list(mut d,mut out)
         return true

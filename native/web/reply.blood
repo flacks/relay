@@ -57,10 +57,11 @@ fn receive(size: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Disconn
     buf
 }
 
-fn protect(move res: http.Response, mime: str, asset: bool, wasm: bool) -> http.Response {
+fn protect(move res: http.Response, mime: str, asset: bool, wasm: bool, board: bool = false) -> http.Response {
     let cache = if asset { "private, no-cache" } else { "no-store" }
     let policy = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     let csp = if wasm { "${policy}; script-src 'self' 'wasm-unsafe-eval'" } else { policy.clone() }
+    if board { csp.push("; frame-src http://127.0.0.1:8493") }
     let content = if mime == "application/wasm" { mime.clone() } else { "${mime}; charset=utf-8" }
     res.with_content_type(content)
         .with_header("Cache-Control", cache)
@@ -105,5 +106,5 @@ fn render_response(call: Call, req: http.Request, info: Reply, move body: std.by
         (((call.op == "web" || call.op == "peek") && call.path == "index.html") ||
             (call.op == "source" && call.path == "source.html") ||
             (call.op == "library" && call.path == "library.html"))
-    protect(move res, info.mime, asset, wasm)
+    protect(move res, info.mime, asset, wasm, wasm && call.op == "web")
 }

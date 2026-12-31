@@ -1,0 +1,135 @@
+namespace page
+
+// Separate from the history dialog and task renderer. Switching cards must not
+// re-create the frame, drop unsent input or open a second terminal connection.
+struct TerminalPane {
+    share: str = ""
+    visible: bool = false
+    wide: bool = false
+}
+
+priv fn terminal_bar() -> str {
+    let left = ico("back")
+    let prompt = ico("terminal")
+    let retry = "<svg aria-hidden=\"true\" viewBox=\"0 0 24 24\"><path d=\"M20 11a8 8 0 1 0-2 6M20 5v6h-6\"/></svg>"
+    let expand = "<svg aria-hidden=\"true\" viewBox=\"0 0 24 24\"><path d=\"M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6\"/></svg>"
+    let bar = r#"<section id="terminal" aria-label="Shared Codex terminal"><div class="terminal-bar">
+      <button data-do="terminal-hide" title="Show board and keep terminal connected">"#
+    bar.push(left)
+    bar.push(r#"Board</button>
+      <button data-do="terminal-open">"#)
+    bar.push(prompt)
+    bar.push(r#"Return to terminal</button>
+      <strong>Codex</strong><span>Shared input</span>
+      <button data-do="terminal-expand" title="Toggle full width" aria-label="Full width" aria-pressed="false">"#)
+    bar.push(expand)
+    bar.push(r#"</button>
+      <button data-do="terminal-reconnect" title="Reconnect to this terminal" aria-label="Reconnect">"#)
+    bar.push(retry)
+    bar.push(r#"</button>
+      <button data-do="terminal-disconnect" title="Disconnect this view and keep Codex running">Disconnect</button>
+    </div><div id="terminal-content"></div></section>"#)
+    bar
+}
+
+priv fn show_terminal(mut t: TerminalPane, visible: bool, mut out: Vec<Command>) {
+    t.visible = visible
+    toggle(mut out,"body","terminal-up",visible)
+    toggle(mut out,"body","terminal-wide",visible && t.wide)
+    toggle(mut out,"body","terminal-docked",!visible && !t.share.is_empty())
+    if !t.share.is_empty() {
+        let next = if visible { "#terminal-frame" } else { "[data-do=terminal-open]" }
+        emit(mut out,"focus",next)
+    }
+}
+
+priv fn connect_terminal(share: str,mut out: Vec<Command>) {
+    if !hex_id(share,32) { return }
+    let src = "http://127.0.0.1:8493/$share/"
+    markup(mut out,"#terminal-content","<iframe id=\"terminal-frame\" title=\"Codex terminal · input is shared\" src=\"$src\" sandbox=\"allow-scripts allow-same-origin\" allow=\"focus-without-user-activation\" referrerpolicy=\"no-referrer\"></iframe>")
+}
+
+fn terminal_event(mut s: Model, e: Signal, mut out: Vec<Command>) -> bool {
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    if action == "codex-terminal" {
+        if !e.modal || !s.cfg.codex || s.codex.view != "list" || !s.codex.pending.is_empty() ||
+           !s.codex.sharing || !hex_id(s.codex.shared,32) { return true }
+        emit(mut out,"close","#codex")
+        if s.terminal.share.is_empty() { emit(mut out,"append","body",terminal_bar()) }
+        let fresh = s.terminal.share != s.codex.shared
+        s.terminal.share = s.codex.shared.clone()
+        show_terminal(mut s.terminal,true,mut out)
+        if fresh {
+            let chosen = s.codex.sharedProject
+            text(mut out,".terminal-bar strong",if chosen.is_empty() { "Codex" } else { chosen.clone() })
+            text(mut out,".terminal-bar span",if chosen.is_empty() { "Shared input" } else { "Shared Codex · Task updates" })
+            connect_terminal(s.terminal.share,mut out)
+        }
+        return true
+    }
+    if e.modal || s.terminal.share.is_empty() { return false }
+    if action == "terminal-disconnect" {
+        emit(mut out,"detach","#terminal")
+        s.terminal = TerminalPane {}
+        show_terminal(mut s.terminal,false,mut out)
+        say(mut out,"Disconnected from the terminal. Codex can keep running.")
+        return true
+    }
+    if action == "terminal-open" || action == "terminal-hide" {
+        show_terminal(mut s.terminal,action == "terminal-open",mut out)
+        return true
+    }
+    if !s.terminal.visible { return false }
+    if action == "terminal-expand" {
+        s.terminal.wide = !s.terminal.wide
+        attr(mut out,"[data-do=terminal-expand]","aria-pressed",if s.terminal.wide { "true" } else { "false" })
+        show_terminal(mut s.terminal,true,mut out)
+        return true
+    }
+    if action == "terminal-reconnect" {
+        // Retry this one share only. A new launcher is a different session
+        // and always requires a fresh, explicit choice in Codex sessions.
+        connect_terminal(s.terminal.share,mut out)
+        return true
+    }
+    if e.op == "hashchange" || action == "open" || action == "source" || action == "skillview" ||
+       action == "view" || action == "project" || action == "learning" || action == "add" ||
+       (e.op == "keydown" && (e.key == "Escape" || (e.id == "search" && e.key == "Enter"))) {
+        show_terminal(mut s.terminal,false,mut out)
+    }
+    false
+}
+
+test "the terminal needs an explicit valid selection and survives the picker and card changes" {
+    let model = Model {}
+    model.cfg.codex = true
+    model.codex = CodexPicker { view:"list", sharing:true, shared:"../../another" }
+    let out = Vec.new<Command>()
+    let click = Signal { op:"click", modal:true }
+    click.meta.insert("do","codex-terminal")
+    update(mut model,click,[],mut out)
+    assert model.terminal.share.is_empty()
+    let key = "1234567890abcdef1234567890abcdef"
+    model.codex.shared = key.clone()
+    model.codex.pending = "codex:list:1"
+    update(mut model,click,[],mut out)
+    assert model.terminal.share.is_empty()
+    model.codex.pending = ""
+    update(mut model,click,[],mut out)
+    assert model.terminal.visible && model.terminal.share == key && out[out.len()-1].value.contains("8493/$key/")
+    update(mut model,Signal { op:"close",id:"codex" },[],mut out)
+    assert model.codex.shared.is_empty() && model.terminal.visible
+    out.clear()
+    click.modal = false
+    click.meta.insert("do","open")
+    click.meta.insert("id","8")
+    update(mut model,click,[],mut out)
+    assert !model.terminal.visible && model.terminal.share == key
+    click.meta.insert("do","terminal-open")
+    update(mut model,click,[],mut out)
+    assert model.terminal.visible
+    for cmd in out { assert !cmd.value.contains(key) && cmd.at != "#terminal-content" }
+    click.meta.insert("do","terminal-disconnect")
+    update(mut model,click,[],mut out)
+    assert !model.terminal.visible && model.terminal.share.is_empty()
+}

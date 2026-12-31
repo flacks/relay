@@ -489,7 +489,7 @@ The server reads from the existing board on loopback port 8492 and needs `curl` 
 
 ### Terminal task sync
 
-Enable this only for a trusted checkout. Set `RELAY_TERMINAL_PROJECT` on the board host to the exact project label. In the checkout config above, add `"--tasks"` after the project argument and include the following six tools in `enabled_tools`. Restart the MCP client. The original two tools remain read-only.
+Enable this only for a trusted checkout. Set `RELAY_TERMINAL_PROJECTS` on the board host to a JSON array of allowed project labels. The existing single-project setting `RELAY_TERMINAL_PROJECT` still works when the array is absent. In the checkout config above, add `"--tasks"` after the project argument and include the following six tools in `enabled_tools`. Restart the MCP client. The original two tools remain read-only.
 
 | Tool | When to use it |
 | --- | --- |
@@ -510,11 +510,20 @@ The CLI operates in its own checkout with its usual permissions. Compare the loc
 
 ### Shared terminal
 
-The optional terminal launcher is installed separately. On a host configured with `relay-share`, run it from a terminal in the project directory. To continue a saved conversation, exit its existing CLI first and run `relay-share resume`. Select the conversation there. In **Codex sessions**, refresh and choose **Open shared terminal**. Close the browser tab to disconnect. Exit the CLI in the shared terminal to stop sharing.
+Run the separately installed `relay-share` launcher in your terminal. To continue a saved conversation, exit its existing CLI first and run `relay-share resume`.
+
+If your launcher offers a project picker, choose which board project this Codex session should use. This choice sets the eight Relay tools for that process, with automatic task updates. It stays in effect when Codex restores a different working directory. Press Enter to use the usual checkout settings. The choice doesn't change the repository where Codex edits files.
+
+In **Codex sessions**, refresh and choose **Open shared terminal**. Close any older terminal tab first. Only one browser can use the share at a time.
+
+- **Board** or selecting a task keeps your terminal attached. Choose **Return to terminal** to resume typing.
+- **Full width** hides the task list on wider screens. Narrow screens use the entire workspace.
+- **Reconnect** retries the same share. If the launcher has restarted, select the new share in **Codex sessions**.
+- **Disconnect** releases this browser's connection. Exit the CLI in the original terminal to stop sharing.
 
 Both views control the same terminal and display unsent input. Coordinate typing. Anyone with access to this private view can act with the CLI user's permissions, including approving prompts. Keep secrets and unrelated projects out of the shared terminal. Relay does not capture the terminal stream in task history.
 
-For integrators, set `RELAY_TERMINAL_MARKER` to a private launcher-owned file. While sharing, publish a fresh 32-character lowercase hexadecimal path component there without a newline. Remove it at shutdown. The picker reads this file on refresh and opens `http://127.0.0.1:8493/<component>/` in a separate tab. The board accepts no arbitrary terminal URLs. Restrict the listener and its client-side forward to the intended OS user. Use an authenticated private tunnel on remote clients. The path alone does not authenticate a user.
+For integrators, set `RELAY_TERMINAL_MARKER` to a private launcher-owned file. While sharing, publish a fresh 32-character lowercase hexadecimal path component there. A launcher that sets a project can append a newline and its exact allowed label. Leave the last line unterminated. Remove it at shutdown. The picker reads this file on refresh and embeds `http://127.0.0.1:8493/<component>/` in a sandboxed frame only on request. The board accepts no arbitrary terminal URLs. Restrict the listener and its client-side forward to the intended OS user. Use an authenticated private tunnel on remote clients. The path alone does not authenticate a user.
 
 ## Strata, SubQ, local embeddings and memory
 

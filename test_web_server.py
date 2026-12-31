@@ -169,17 +169,20 @@ class BoardServer(unittest.TestCase):
         self.assertNotIn(b"private", body)
         self.callback.assert_called_once()
 
-    def test_only_successful_wasm_pages_get_wasm(self):
+    def test_document_policies_on_load_and_revalidation(self):
         default = (
             "default-src 'self'; object-src 'none'; "
             "base-uri 'none'; frame-ancestors 'none'"
         )
         wasm = default + "; script-src 'self' 'wasm-unsafe-eval'"
+        board = wasm + "; frame-src http://127.0.0.1:8493"
         tag = '"board"'
         for path, status, etag, expected in (
-            ("/", 200, tag, wasm),
+            ("/", 200, tag, board),
+            ("/?task=1", 200, tag, board),
             ("/peek/?project=demo", 200, tag, wasm),
             ("/source.html", 200, tag, wasm),
+            ("/library/", 200, tag, wasm),
             ("/?project=demo", 200, "", default),
             ("/peek/", 404, tag, default),
             ("/", 500, tag, default),
@@ -188,6 +191,9 @@ class BoardServer(unittest.TestCase):
                 self.callback.return_value = web_server.Reply(
                     status, b"<html></html>", "text/html", etag=etag
                 )
+                actual, headers, _ = self.get(path)
+                self.assertEqual(actual, status)
+                self.assertEqual(headers["Content-Security-Policy"], expected)
                 actual, headers, _ = self.get(path, **{"If-None-Match": tag})
                 code = 304 if status == 200 and etag else status
                 self.assertEqual(actual, code)

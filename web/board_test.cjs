@@ -6,7 +6,7 @@ const { chromium } = require("playwright");
 const peek = path.resolve(process.argv[2] || "build/peek");
 const site = "https://board.invalid";
 const csp =
-  "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'";
+  "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; frame-src http://127.0.0.1:8493";
 
 function task(id, project, stage, title, paused = false) {
   return {
@@ -23,6 +23,78 @@ function task(id, project, stage, title, paused = false) {
     budget: 6,
     base: "",
   };
+}
+
+async function sharedTerminal(p, settings, layout) {
+  const key = "ab".repeat(16);
+  const host = "http://127.0.0.1:8493/";
+  let share = key,
+    connections = 0;
+  settings.codex = true;
+  await p.route(site + "/api/codex", (route) => {
+    assert.deepEqual(route.request().postDataJSON(), { op: "list" });
+    return route.fulfill({
+      json: {
+        threads: [],
+        sharing: true,
+        shared: share,
+        sharedProject: "A & B",
+      },
+    });
+  });
+  // Never pass through to any real listener, even for a malformed path.
+  await p.route(host + "**", (route) => {
+    assert.equal(route.request().url(), host + key + "/");
+    assert.ok(!route.request().headers().referer);
+    connections++;
+    return route.fulfill({
+      contentType: "text/html",
+      body: "<textarea></textarea>",
+    });
+  });
+  const click = (action) => p.locator('[data-do="' + action + '"]').click();
+  const frame = p.locator("#terminal-frame");
+  const input = p.frameLocator("#terminal-frame").locator("textarea");
+  await layout(1350);
+  await p.goto(site);
+  await click("codex");
+  await p.locator(".codex-share").waitFor();
+  assert.equal(await frame.count(), 0);
+  assert.equal(connections, 0);
+  await click("codex-terminal");
+  await input.fill("Still editing");
+  assert.equal(await p.locator(".terminal-bar strong").textContent(), "A & B");
+  assert.equal(p.context().pages().length, 1);
+  assert.equal(await p.locator("#detail").isVisible(), false);
+  assert.equal(await p.locator("#list").isVisible(), true);
+  await click("terminal-expand");
+  assert.equal(await p.locator("#list").isVisible(), false);
+  await click("terminal-expand");
+  await p.locator('#list [data-do="open"]').first().click();
+  assert.equal(await frame.isVisible(), false);
+  await p.locator("#detail:not([aria-busy])").waitFor();
+  await click("terminal-open");
+  for (const width of [1350, 810, 390, 320]) {
+    await layout(width);
+    const bounds = await frame.boundingBox();
+    assert.ok(bounds.width >= Math.min(320, width) && bounds.height > 500);
+    await click("terminal-hide");
+    await click("terminal-open");
+    assert.equal(await input.inputValue(), "Still editing");
+  }
+  assert.equal(connections, 1);
+  await click("terminal-reconnect");
+  await input.waitFor();
+  assert.equal(connections, 2);
+  await click("terminal-disconnect");
+  assert.equal(await frame.count(), 0);
+  await layout(1350);
+  share = "../unrelated";
+  await click("codex");
+  await p.locator("#codex-search").waitFor();
+  assert.equal(await p.locator('[data-do="codex-terminal"]').count(), 0);
+  assert.equal(connections, 2);
+  await click("codex-close");
 }
 
 async function historyRaces(p, tasks) {
@@ -634,6 +706,7 @@ async function exercise(browser, engine) {
   await p.locator('#detail [data-do="back"]').click();
   await projectRefresh(p, settings, navigate, layout);
   await taskRebase(p, settings, tasks, layout);
+  await sharedTerminal(p, settings, layout);
   assert.deepEqual(errors, []);
   await p.close();
   return trace;
@@ -647,7 +720,7 @@ async function exercise(browser, engine) {
   try {
     await exercise(browser, "blood");
     console.log(
-      "Board projection, filtering, project snapshots, task rebase and refresh races passed.",
+      "Board projection, filtering, snapshots, task rebase, refresh races and shared terminal passed.",
     );
   } finally {
     await browser.close();

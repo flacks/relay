@@ -223,6 +223,7 @@ APPLICATION_FILES = [
     "browser/board/review.blood",
     "browser/board/rebase.blood",
     "browser/board/snapshot.blood",
+    "browser/board/terminal.blood",
     "browser/board/view.blood",
     "browser/browser.js",
     "browser/build.sh",

@@ -18,6 +18,7 @@ struct Signal {
     modal: bool = false
     hidden: bool = false
     selecting: bool = false
+    scrolledBack: bool = false
     typing: bool = false
     repeat: bool = false
     form: str = ""

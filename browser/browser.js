@@ -180,6 +180,13 @@ export async function mount(url, { surface, timeout } = {}) {
     event.hidden = document.hidden;
     event.selecting = !getSelection()?.isCollapsed;
     event.modal = !!document.querySelector("dialog[open]");
+    if (event.op === "response" && event.modal) {
+      const pane = document.querySelector("dialog[open] [data-follow-margin]");
+      if (pane)
+        event.scrolledBack =
+          pane.scrollHeight - pane.scrollTop - pane.clientHeight >
+          +pane.dataset.followMargin;
+    }
     for (const { op, at, key, value } of run(event, bytes)) {
       if (op === "fetch") request(key, at, value);
       else if (op === "surface" && surface) surface(value, dispatch);

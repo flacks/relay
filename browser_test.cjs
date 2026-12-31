@@ -2536,6 +2536,13 @@ async function checkSessions(p) {
   current.rev++;
   await log.getByText("Live update").waitFor();
   assert.ok(await log.evaluate((el) => Math.abs(el.scrollTop - 100) < 2));
+  const anchor = await log.locator("[data-anchor]").first().textContent();
+  items.splice(0, 10);
+  current.rev++;
+  await work.locator("#session-pages").waitFor();
+  assert.equal(await log.locator("[data-anchor]").first().textContent(), anchor);
+  assert.ok(await log.evaluate((el) => Math.abs(el.scrollTop - 100) < 2));
+  assert.ok(await draft.isVisible());
   await click("earlier");
   await log.getByText("First message").waitFor();
   assert.equal(await draft.isVisible(), false);
@@ -2548,7 +2555,7 @@ async function checkSessions(p) {
   assert.ok(await bottom());
   await click("stop");
   await work.locator("#session-status").getByText("Ready").waitFor();
-  assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 4 });
+  assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 5 });
   await work.locator("#session-select").selectOption(other);
   assert.equal(await draft.inputValue(), "other draft");
   await p.keyboard.press("Escape");

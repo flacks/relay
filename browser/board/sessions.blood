@@ -10,6 +10,7 @@ struct Sessions {
     rev: u64 = 0
     earlier: Vec<u64> = []
     first: u64 = 0
+    held: bool = false
     serial: u64 = 0
     listing: str = ""
     reading: str = ""
@@ -50,7 +51,7 @@ priv fn workspace_shell() -> str {
     content.push(ico("jump"))
     content.push(r#"</button>
           </div>
-          <div id="session-log" role="region" aria-label="Recent messages" tabindex="0"></div>
+          <div id="session-log" data-follow-margin="48" role="region" aria-label="Recent messages" tabindex="0"></div>
           <div id="session-pages" hidden>
             <button data-do="sessions-newer">Newer</button>
             <button data-do="sessions-latest">Return to latest</button>
@@ -134,6 +135,7 @@ priv fn session_select(mut w: Sessions,id: str,mut out: Vec<Command>) {
         w.rev = 0
         w.earlier.clear()
         w.first = 0
+        w.held = false
         flag(mut out,"#session-pages","hidden",true)
         flag(mut out,".session-actions","hidden",false)
         text(mut out,"#session-title,#session-project,#session-access pre,#session-log","")
@@ -203,25 +205,33 @@ priv fn session_messages(mut w: Sessions,data: std.json.Value) -> str {
     if log.is_empty() { "<p>Send the first message when you’re ready.</p>" } else { log }
 }
 
-priv fn session_snapshot(mut w: Sessions,data: std.json.Value,mut out: Vec<Command>) {
+priv fn session_snapshot(mut w: Sessions,data: std.json.Value,mut out: Vec<Command>,scrolled_back: bool = false) {
     if string(data,"id") != w.id { return }
     let rev = num(data,"rev")
     if !w.status.is_empty() && rev <= w.rev { return }
     let fresh = w.status.is_empty()
     w.rev = rev
     w.status = string(data,"status")
-    if !fresh { emit(mut out,"remember","#session-log","48","session") }
+    // Preserve the page being read when its anchor moves to the archive.
+    // The status, Stop and one-time permission prompt still follow live data.
+    if !w.held && !fresh && scrolled_back && w.first > 0 {
+        let items = rows(data,"items")
+        w.held = !items.is_empty() && num(items[0],"id") > w.first
+    }
+    flag(mut out,"#session-pages","hidden",!w.held)
+    flag(mut out,"[data-do=sessions-newer]","hidden",w.held)
+    if !fresh && !w.held { emit(mut out,"remember","#session-log","48","session") }
     text(mut out,"#session-project",string(data,"project"))
     text(mut out,"#session-title",string(data,"title"))
     text(mut out,"#session-status",session_status(w.status))
     attr(mut out,"#session-status","class",w.status)
-    markup(mut out,"#session-log",session_messages(mut w,data))
+    if !w.held { markup(mut out,"#session-log",session_messages(mut w,data)) }
     let approval = string(data,"approval")
     flag(mut out,"#session-access","hidden",w.status != "approval" || approval.is_empty())
     text(mut out,"#session-access pre",approval)
     session_controls(w,mut out)
     if fresh { emit(mut out,"scroll","#session-log","1000000000") }
-    else { emit(mut out,"restore","#session-log","","session") }
+    else if !w.held { emit(mut out,"restore","#session-log","","session") }
 }
 
 // Older pages freeze the conversation, never the worker. Resume from a
@@ -233,9 +243,11 @@ priv fn session_page(mut w: Sessions,op:str,mut out:Vec<Command>) {
     } else if op == "newer" {
         let _ = w.earlier.pop() catch { _ => return }
     } else if op == "latest" {
-        if w.earlier.is_empty() { emit(mut out,"scroll","#session-log","1000000000"); return }
+        if w.earlier.is_empty() && !w.held { emit(mut out,"scroll","#session-log","1000000000"); return }
         w.earlier.clear()
     } else { return }
+    w.held = false
+    flag(mut out,"[data-do=sessions-newer]","hidden",false)
     w.reading = ""
     w.status = ""
     session_error(mut out,"")
@@ -274,9 +286,8 @@ priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) 
                 markup(mut out,"#session-log",session_messages(mut w,result))
                 emit(mut out,"scroll","#session-log",if e.id.ends_with("page-newer") { "0" } else { "1000000000" })
             } else if !e.selecting || w.status.is_empty() {
-                flag(mut out,"#session-pages","hidden",true)
                 flag(mut out,".session-actions","hidden",false)
-                session_snapshot(mut w,result,mut out)
+                session_snapshot(mut w,result,mut out,e.scrolledBack)
             }
             return
         }
@@ -292,6 +303,7 @@ priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) 
             }
         } else if success && enabled(result,"ok") {
             if e.id.starts_with("sessions:send:") {
+                w.held = false
                 session_draft(mut w,"",mut out)
                 emit(mut out,"value","#session-send textarea","")
                 emit(mut out,"scroll","#session-log","1000000000")

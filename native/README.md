@@ -296,7 +296,7 @@ Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
 source tree. Tests use disposable databases.
 
 ```sh
-BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git
+BLOOD_SOURCE=/path/to/blood bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git build/relay-bridge
 (cd native/runner && blood check && blood test && blood build --release -o ../../build/relay-runner)
 python3 native/check.py build/relay-peek
 python3 -m unittest test_runner test_isolated_build test_source_build test_subq_checks
@@ -319,19 +319,32 @@ for startup recovery, task launches and tool writes. If the binary is
 missing, startup stops before opening the database. The offline transcript
 importer skips recovery and can still run separately.
 
-## Codex client
+## Codex and Matrix socket clients
 
-Build this package separately from the worker. It uses the Blood standard
-library and a local Unix socket. It needs no copy of the SQLite package.
+Add a fifth output to the native build to include the socket bridge.
+The build uses the regex package from the matching Blood source tree to
+validate printable Unicode in Matrix device names.
 
-```sh
-mkdir -p build
-(cd native/codex && blood check && blood test && blood build --release -o ../../build/relay-codex)
+~~~sh
+bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git build/relay-bridge
 python3 -m unittest test_codex_rpc test_providers test_sessions
-```
+~~~
 
-Each request starts a short-lived client. The host sends routing metadata
-through a pipe. Blood initializes the private app-server connection, checks
+The host starts a fresh bridge for each operation. The command selects
+one protocol. The host sends the socket path and request on a private
+pipe, with no credentials or prompts in the command line. The board's
+shared process channel checks frame sizes, deadlines and exit status.
+
+In Matrix mode, Blood checks the raw browser request before opening the
+sender socket. The browser can request a device list or approve a specific
+version. The outbox can send a delivery ID, registered project and reason.
+The bridge validates the single reply within 75 seconds. Only the paired
+sender handles room access and encryption.
+
+### Codex
+
+The first frame contains only routing and session metadata. Blood
+initializes the private app-server connection, checks
 the account and offered model options, and opens the selected thread. It
 validates the sandbox and any saved turn boundary before reporting the
 thread ID. Only then can the host supply the prompt. Stopping a task during

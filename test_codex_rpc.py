@@ -14,9 +14,9 @@ from unittest.mock import Mock, patch
 
 import adapters
 import board_fixture as board
-import codex_rpc
+import clients
 import host
-from codex_rpc import Unavailable
+from clients import Unavailable
 
 PARENT, CHILD, CUT, OTHER, TURN = [
     f"00000000-0000-7000-8000-{n:012d}" for n in range(5)
@@ -86,8 +86,7 @@ def wire_client(case, sent, calls, events=(), *, timeout=3):
         with ThreadPoolExecutor(1) as pool:
             server = pool.submit(serve)
             try:
-                with codex_rpc.connect(path, timeout=timeout) as client:
-                    yield client
+                yield clients.Codex(path, timeout=timeout)
             finally:
                 done.set()
                 server.result()
@@ -116,18 +115,16 @@ def page(*turns, status="completed", cursor=None):
 
 class Bridge(unittest.TestCase):
     def test_missing_native_client_does_not_simulate_a_live_route(self):
-        for binary in (None, Path("/missing/relay-codex")):
-            with (
-                patch.object(codex_rpc, "BINARY", binary),
-                codex_rpc.connect("/unused") as client,
-            ):
+        for binary in (None, Path("/missing/relay-bridge")):
+            with patch.object(clients, "BRIDGE", binary):
+                client = clients.Codex("/unused")
                 with self.assertRaises(Unavailable):
                     client.models()
                 with self.assertRaises(Unavailable):
                     client.complete(MODEL, "medium", "standard", "private")
 
 
-@unittest.skipUnless(codex_rpc.BINARY, "Build the native Codex client first")
+@unittest.skipUnless(clients.BRIDGE, "Build the native Codex client first")
 class Catalog(unittest.TestCase):
     def test_fragmented_multilingual_catalog_and_cursor(self):
         row = {
@@ -177,7 +174,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
 
-@unittest.skipUnless(codex_rpc.BINARY, "Build the native Codex client first")
+@unittest.skipUnless(clients.BRIDGE, "Build the native Codex client first")
 class SavedTurns(unittest.TestCase):
     def wire(self, thread, *pages, target=PARENT, extra=()):
         self.catalog = {

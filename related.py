@@ -4,7 +4,7 @@ import os
 import subprocess
 import threading
 
-import provider_http
+import clients
 
 WAKE = threading.Event()
 
@@ -14,7 +14,7 @@ def enabled():
 
 
 def scores(texts):
-    return provider_http.request("embed", texts)
+    return clients.request("embed", texts)
 
 
 def drain(worker):

@@ -4,6 +4,7 @@ namespace provider
 struct Unavailable {}
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct Request { worker: str, url: str, payload: std.json.Value }
 
 @derive(std.Json)
@@ -147,10 +148,27 @@ fn embed(job: Request) -> str needs { std.sys.Process } fails { Unavailable } {
     std.json.encode(scores(reply.embeddings)?)
 }
 
+// The host keeps stdin open until it receives the reply. Scan only new bytes
+// for the delimiter and validate UTF-8 once, after all reads have completed.
+priv fn read_request() -> Request needs { std.sys.Stdio } fails { Unavailable } {
+    let limit: u64 = 1048576 + 1
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < limit {
+        let start = bytes.len()
+        let n = std.sys.Stdio.read_in_max(mut bytes,limit-start) catch { _ => fail Unavailable {} }
+        if n == 0 { fail Unavailable {} }
+        let end = std.bytes.find_byte(bytes,start,bytes.len(),10)
+        if end == bytes.len() { continue }
+        if end + 1 != bytes.len() { fail Unavailable {} }
+        let raw = bytes.to_str_range(0,end) catch { _ => fail Unavailable {} }
+        if raw.contains("\r") { fail Unavailable {} }
+        return std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+    }
+    fail Unavailable {}
+}
+
 fn run() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Unavailable } {
-    let bytes = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail Unavailable {} }
-    let raw = bytes.to_str() catch { _ => fail Unavailable {} }
-    let job = std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+    let job = read_request()?
     if job.worker == "memory" { return memory_search(job)? }
     let embedding = job.worker == "embed"
     if !permitted(job.url,embedding) { fail Unavailable {} }
@@ -161,8 +179,39 @@ fn run() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process 
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let answer = run() catch { Unavailable {} => return 1 }
-        std.sys.Stdio.write_out(answer) catch { std.sys.IoError { .. } => return 1 }
+        std.sys.Stdio.write_out("{\"op\":\"done\",\"result\":$answer}\n") catch { std.sys.IoError { .. } => return 1 }
         0
+    }
+}
+
+test "host request is one complete UTF-8 line with only known fields" {
+    let job = r#"{"worker":"embed","url":"","payload":["雪\n"]}"#
+    let extra = r#"{"worker":"embed","url":"","payload":[],"other":1}"#
+    for invalid in [job.clone(),"$job\n\n","$job\n ","$job\r\n","$extra\n"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(invalid)
+            assert (try read_request()) is .Err(_)
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(b"{\"worker\":\"embed\",\"url\":\"\",\"payload\":\"\xff\"}\n")
+        assert (try read_request()) is .Err(_)
+    }
+}
+
+test "host request permits one MiB of JSON plus the LF" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(r#"{"worker":"embed","url":"","payload":["雪\n"]}"#)
+    bytes.resize(1048576,' ')
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(bytes)
+        std.sys.Stdio.Capture.feed(b"\n")
+        assert read_request()?.payload.encode() == r#"["雪\n"]"#
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(bytes)
+        std.sys.Stdio.Capture.feed(b" \n")
+        assert (try read_request()) is .Err(_)
     }
 }
 

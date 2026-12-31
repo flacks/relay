@@ -6,14 +6,14 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing, nullcontext
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import adapters
 import board_fixture as board
-import codex_rpc
+import clients
 import git_project
 import host
 import worker_pipe
@@ -53,9 +53,7 @@ class Completion(unittest.TestCase):
         )
         self.client = Mock()
         self.client.models.return_value = [dict(m, live=True) for m in adapters.astra()]
-        self.enterContext(
-            patch.object(codex_rpc, "connect", return_value=nullcontext(self.client))
-        )
+        self.enterContext(patch.object(clients, "Codex", return_value=self.client))
         os.environ["RELAY_CODEX_SOCKET"] = str(root / "codex.sock")
         bundle = {
             "project": PROJECT,

@@ -1,4 +1,4 @@
-namespace codex
+namespace bridge
 
 @derive(std.Json)
 struct Model {

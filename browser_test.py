@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 RELAY_MEMORY_PROJECTS=json.dumps({PROJECT: "demo.docs"}),
             ),
             patch.object(
-                host.provider_http,
+                host.clients,
                 "request",
                 return_value=["Use <b>fixed clocks</b> in " + "a" * 100],
             ) as lookup,

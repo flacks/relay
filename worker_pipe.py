@@ -1,4 +1,4 @@
-"""Private synchronous JSON-lines channels to the Blood worker and Git helper."""
+"""Private synchronous JSON-lines channels to Relay’s Blood processes."""
 
 import json
 import os
@@ -84,7 +84,8 @@ def _finish(proc, deadline):
 
 
 def exchange(proc, payload, timeout=None):
-    deadline = time.monotonic() + (timeout or TIMEOUT)
+    # A zero remaining provider budget must expire before the next write.
+    deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
     try:
         reply = _reply(proc, payload, deadline)
     except (OSError, ValueError, TypeError, RecursionError):
@@ -133,4 +134,7 @@ def channel(command, env, *, timeout=None, unavailable=ValueError):
             # A stopped run or failed model call can end between exchanges.
             if proc.poll() is None:
                 with suppress(ValueError, Failure):
-                    _finish(proc, time.monotonic() + (timeout or TIMEOUT))
+                    _finish(
+                        proc,
+                        time.monotonic() + (TIMEOUT if timeout is None else timeout),
+                    )

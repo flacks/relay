@@ -1,0 +1,160 @@
+namespace bridge
+
+// Derive rejects duplicate fields, including escaped aliases. Keep the raw
+// browser body intact until we can decode it against the action's schema.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MatrixRequest { path: str, action: str, body: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Alert { ID: str, Project: str, Reason: str }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct ListDevices {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Approval { version: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Device {
+    id: str
+    name: str
+    key: str
+    state: str
+    optional: bool
+    ready: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeviceReview { version: str, devices: Vec<Device> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeviceReply { OK: bool, Review: DeviceReview }
+
+priv fn matrix_pattern(pattern: str) -> regex.Matcher fails { Unavailable } {
+    regex.Matcher.compile(pattern,.{}) catch { _ => fail Unavailable {} }
+}
+
+priv fn check_version(version: str) fails { Unavailable } {
+    if !matrix_pattern("[a-f0-9]{64}")?.matches(version) { fail Unavailable {} }
+}
+
+// Only the sender knows the room and the identities behind a version.
+priv fn matrix_request(action: str, body: str) -> (str,str) fails { Unavailable } {
+    if action == "send" {
+        let alert = std.json.decode<Alert>(body) catch { _ => fail Unavailable {} }
+        if !matrix_pattern("relay-[1-9][0-9]{0,19}")?.matches(alert.ID) { fail Unavailable {} }
+        match alert.Reason {
+            "Review requested" | "Testing requested" | "Intervention required" => {},
+            _ => fail Unavailable {},
+        }
+        return (std.json.encode(alert),"")
+    }
+    if action == "devices" {
+        let _ = std.json.decode<ListDevices>(body) catch { _ => fail Unavailable {} }
+        return (r#"{"Action":"devices"}"#,"")
+    }
+    if action == "approve" {
+        let approval = std.json.decode<Approval>(body) catch { _ => fail Unavailable {} }
+        check_version(approval.version)?
+        let request = "{\"Action\":\"approve\",\"Version\":\"${approval.version}\"}"
+        return (request,approval.version)
+    }
+    fail Unavailable {}
+}
+
+priv fn matrix_review(raw: str, approved: str) -> str fails { Unavailable } {
+    let reply = std.json.decode<DeviceReply>(raw) catch { _ => fail Unavailable {} }
+    if !reply.OK || reply.Review.version == approved || reply.Review.devices.is_empty() ||
+        reply.Review.devices.len() > 256 { fail Unavailable {} }
+    check_version(reply.Review.version)?
+
+    // Count Unicode scalars and allow only printable categories plus ASCII space.
+    let id = matrix_pattern(r#"[ \p{L}\p{M}\p{N}\p{P}\p{S}]{1,255}"#)?
+    let name = matrix_pattern(r#"[ \p{L}\p{M}\p{N}\p{P}\p{S}]{0,512}"#)?
+    let key = matrix_pattern("[A-Za-z0-9+/]{43}")?
+    let seen = Set.new<str>()
+    for device in reply.Review.devices {
+        if !id.matches(device.id) || !name.matches(device.name) || !key.matches(device.key) ||
+            !seen.insert(device.id.clone()) { fail Unavailable {} }
+        match device.state {
+            "approved" => {},
+            "new" | "changed" | "removed" => if !approved.is_empty() { fail Unavailable {} },
+            _ => fail Unavailable {},
+        }
+    }
+    std.json.encode(reply.Review)
+}
+
+fn matrix(raw: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    let job = std.json.decode<MatrixRequest>(raw) catch { _ => fail Unavailable {} }
+    let (request,approved) = matrix_request(job.action,job.body)?
+    let alert = job.action == "send"
+    let wire = dial(job.path,75000)?
+    defer close_wire(move wire)
+    send(mut wire,request)?
+    let response = receive_limited(mut wire,if alert { 64 } else { 131072 })?
+    if wire.first != wire.end { fail Unavailable {} }
+    // A second line may already be queued past a full receive buffer.
+    // Probe the nonblocking socket once. The sender can wait for us to close.
+    let extra = std.os.recv(wire.fd,mut wire.buffer) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EAGAIN { fail Unavailable {} }
+            0
+        }
+    }
+    if extra != 0 { fail Unavailable {} }
+    if alert {
+        // Acknowledgement has a narrower grammar than an arbitrary JSON object.
+        if !matrix_pattern(r#"\{[ \t]*"OK"[ \t]*:[ \t]*true[ \t]*\}"#)?.matches(response) {
+            fail Unavailable {}
+        }
+        return "true"
+    }
+    matrix_review(response,approved)?
+}
+
+test "Matrix requests pin the action and reject escaped duplicate fields" {
+    let version = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let (request,approved) = matrix_request("approve","{\"version\":\"$version\"}")?
+    assert request == "{\"Action\":\"approve\",\"Version\":\"$version\"}" && approved == version
+    let duplicate = "{\"version\":\"$version\",\"versi\\u006fn\":\"$version\"}"
+    assert (try matrix_request("approve",duplicate)) is .Err(_)
+    assert (try matrix_request("devices",r#"{"id":"local"}"#)) is .Err(_)
+    assert (try matrix_request("other","{}")) is .Err(_)
+    let alert = r#"{"ID":"relay-1","Project":"Example","Reason":"Review requested"}"#
+    let (sent,_) = matrix_request("send",alert)?
+    assert sent == alert
+    assert (try matrix_request("send",alert.replace("relay-1","relay-01"))) is .Err(_)
+    assert (try matrix_request("send",alert.replace("Review requested","other"))) is .Err(_)
+}
+
+test "Matrix review validates printable scalar counts, unique IDs and approval transitions" {
+    let version = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let key = "01234567890123456789012345678901234567890+/"
+    let id = ""
+    for _ in 0..255 { id.push("雪") }
+    let device = "{\"id\":\"$id\",\"name\":\"📱 Lab\",\"key\":\"$key\",\"state\":\"new\",\"optional\":false,\"ready\":true}"
+    let review = "{\"version\":\"$version\",\"devices\":[$device]}"
+    let raw = "{\"OK\":true,\"Review\":$review}"
+    assert matrix_review(raw,"")? == review
+    for invalid in [
+        raw.replace(id,"${id}雪"),raw.replace("📱 Lab",r#"x\u200by"#),
+        raw.replace(device,"$device,$device"),raw.replace("true","1"),
+        raw.replace("\"ready\":true",r#""ready":true,"r\u0065ady":true"#),
+        raw.replace(key,"short")
+    ] {
+        assert (try matrix_review(invalid,"")) is .Err(_)
+    }
+    let previous = version.replace("a","b")
+    let confirmed = raw.replace("new","approved")
+    assert (try matrix_review(raw,previous)) is .Err(_)
+    assert (try matrix_review(confirmed,version)) is .Err(_)
+    assert matrix_review(confirmed,previous)? == review.replace("new","approved")
+}

@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 import board_fixture as board
+import clients
 import host
-import provider_http
 import test_retrieval as fixtures
 from test_retrieval import PROJECT, action, view
 
@@ -181,7 +181,7 @@ class ProjectMemory(unittest.TestCase):
 
     def test_only_ready_registered_mapped_tasks_can_search(self):
         card = self.new()
-        with patch.object(provider_http, "request") as client:
+        with patch.object(clients, "request") as client:
             with self.assertRaises(ValueError):
                 self.find(card)
             with patch.dict(os.environ, RELAY_MEMORY_URL="unused"):
@@ -227,7 +227,7 @@ class ProjectMemory(unittest.TestCase):
         self.assertEqual(host.invoke(worker, dict(request, matches=[])), {"hits": []})
         with (
             patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
-            patch.object(provider_http, "request", return_value=[CHOICE]) as client,
+            patch.object(clients, "request", return_value=[CHOICE]) as client,
         ):
             (hit,) = self.find(t)
             client.reset_mock()
@@ -248,7 +248,7 @@ class ProjectMemory(unittest.TestCase):
         other = self.new()
         with (
             patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
-            patch.object(provider_http, "request", return_value=[CHOICE]) as search,
+            patch.object(clients, "request", return_value=[CHOICE]) as search,
         ):
             (one,) = self.find(card)
 
@@ -282,7 +282,7 @@ class ProjectMemory(unittest.TestCase):
         t = self.new()
         with (
             patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
-            patch.object(provider_http, "request", return_value=[CHOICE]) as search,
+            patch.object(clients, "request", return_value=[CHOICE]) as search,
         ):
             (one,) = self.find(t)
 
@@ -308,7 +308,7 @@ class ProjectMemory(unittest.TestCase):
 
         with (
             patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
-            patch.object(provider_http, "request", side_effect=fill_slots) as search,
+            patch.object(clients, "request", side_effect=fill_slots) as search,
         ):
             with self.assertRaisesRegex(ValueError, "context slot"):
                 self.find(t)
@@ -325,7 +325,7 @@ class ProjectMemory(unittest.TestCase):
                 BEGIN SELECT raise(ABORT,'test'); END""")
         with (
             patch.dict(os.environ, RELAY_MEMORY_URL="unused"),
-            patch.object(provider_http, "request", return_value=[CHOICE]),
+            patch.object(clients, "request", return_value=[CHOICE]),
         ):
             (hit,) = self.find(t)
             with self.assertRaises(subprocess.CalledProcessError):

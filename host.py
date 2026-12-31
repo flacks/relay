@@ -15,11 +15,11 @@ from functools import lru_cache
 from pathlib import Path
 
 import adapters
+import clients
 import git_project
 import guides
 import library
 import project_bundle
-import provider_http
 import related
 import source_ask
 import web_server
@@ -32,12 +32,9 @@ from adapters import (
 from adapters import (
     saved_completion as saved_reply,
 )
+from clients import native
 
 ROOT = Path(__file__).resolve().parent
-
-
-def native(name):
-    return next((p for p in (ROOT / name, ROOT / "build" / name) if p.is_file()), None)
 
 
 PEEK_READER = native("relay-peek")
@@ -751,7 +748,7 @@ def project_memory(data):
     reply = worker_action("memory", request)
     if "lookup" in reply:
         try:
-            matches = provider_http.request("memory", reply["lookup"])
+            matches = clients.request("memory", reply["lookup"])
         except ValueError:
             raise ValueError(
                 "Local memory search unavailable. Try again later."

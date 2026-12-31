@@ -1,4 +1,4 @@
-namespace codex
+namespace bridge
 
 // Only canonical local thread and turn references cross the host boundary.
 fn saved_id(id: str) -> bool {

@@ -1,4 +1,4 @@
-namespace codex
+namespace bridge
 
 // Every frame includes its terminating LF in the byte budget. Keep unread
 // bytes in the wire so one recv can contain the end of one reply and the
@@ -81,6 +81,10 @@ fn send(mut wire: Wire, raw: str) needs { std.os.Libc, std.sys.Clock } fails { U
 }
 
 fn receive(mut wire: Wire) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+    receive_limited(mut wire,FRAME_LIMIT)?
+}
+
+fn receive_limited(mut wire: Wire, limit: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
     let frame = std.bytes.Bytes.new()
     loop {
         let _ = time_left(wire.deadline)?
@@ -98,7 +102,7 @@ fn receive(mut wire: Wire) -> str needs { std.os.Libc, std.sys.Clock } fails { U
         }
         let chunk = wire.buffer[wire.first..wire.end]
         let size = std.bytes.find_byte(chunk,0,chunk.len,10)
-        if frame.len() + size >= FRAME_LIMIT { fail Unavailable {} }
+        if frame.len() + size >= limit { fail Unavailable {} }
         frame.push_bytes(chunk[0..size])
         let complete = size < chunk.len
         wire.first += size

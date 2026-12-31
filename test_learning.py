@@ -10,8 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import board_fixture as board
+import clients
 import host
-import provider_http
 from test_http import http_server
 from test_retrieval import PROJECT, action, view
 
@@ -288,7 +288,7 @@ class Learning(unittest.TestCase):
         self.assertNotIn(RIGHT, view(self.new("Next"))["context"])
         self.assertEqual(self.related(), [])
 
-    @unittest.skipUnless(provider_http.BINARY, "Build the native HTTP client first")
+    @unittest.skipUnless(clients.HTTP, "Build the native HTTP client first")
     def test_private_endpoint_gets_correction_text_only(self):
         reply = {"model": "nomic-embed-text:latest", "embeddings": [[0, 1], [1, 0]]}
         with http_server(reply) as (url, calls):

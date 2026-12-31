@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import adapters
+import clients
 import host
-import provider_http
 import related
 import source_ask
 from test_ask import REQ, SOURCE
@@ -93,7 +93,7 @@ class Simulated(unittest.TestCase):
 
     def test_unavailable_client_does_not_simulate_a_live_response(self):
         with (
-            patch.object(provider_http, "BINARY", None),
+            patch.object(clients, "HTTP", None),
             patch.dict(
                 os.environ, RELAY_STRATA="live", RELAY_SUBQ_URL="https://unused.invalid"
             ),
@@ -103,7 +103,7 @@ class Simulated(unittest.TestCase):
                     adapters.completion(worker, worker_request(worker))
 
 
-@unittest.skipUnless(provider_http.BINARY, "Build the native HTTP client first")
+@unittest.skipUnless(clients.HTTP, "Build the native HTTP client first")
 class Providers(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -171,7 +171,7 @@ class Providers(unittest.TestCase):
                 dict(worker_request("strata"), stream=True),
             ]:
                 with self.assertRaises(ValueError):
-                    provider_http.request("strata", data)
+                    clients.request("strata", data)
             self.assertFalse(calls)
 
     def test_chat_errors_are_private_and_do_not_fall_back(self):

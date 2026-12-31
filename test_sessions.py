@@ -4,13 +4,12 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import adapters
-import codex_rpc
+import clients
 import host
 from test_retrieval import action, view
 
@@ -40,9 +39,9 @@ class Sessions(unittest.TestCase):
         self.provider.saved_turn.side_effect = self.turn
         self.connect = self.enterContext(
             patch.object(
-                codex_rpc,
-                "connect",
-                side_effect=lambda *a, **kw: nullcontext(self.provider),
+                clients,
+                "Codex",
+                return_value=self.provider,
             )
         )
         os.environ["RELAY_CODEX_SOCKET"] = str(root / "codex.sock")
@@ -300,7 +299,7 @@ class Sessions(unittest.TestCase):
     def test_failed_reconnect_keeps_checkpoint_without_temporary_fallback(self):
         self.steps = [PAUSE]
         paused = self.launch(self.ready, "save")
-        self.provider.saved_turn.side_effect = codex_rpc.Unavailable()
+        self.provider.saved_turn.side_effect = clients.Unavailable()
         blocked = self.launch(paused, "continue", "resume")
         self.assertEqual(blocked["stage"], "Blocked")
         info = view(blocked)["session"]

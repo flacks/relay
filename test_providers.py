@@ -11,15 +11,17 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import adapters
 import board_fixture as fixture
-import codex_rpc
+import clients
 import host
 from test_codex_rpc import ACCOUNT, MODEL, PARENT, TURN, wire_client
 
+ALERT = {"ID": "relay-18", "Project": "Relay docs", "Reason": "Review requested"}
 DEVICE = {
     "id": "A1",
     "name": "Example",
@@ -28,6 +30,141 @@ DEVICE = {
     "optional": False,
     "ready": True,
 }
+
+
+@contextmanager
+def matrix_sender(case, wire=None, reply=None):
+    """Expect one request or no connection. Raw replies script framing errors."""
+    done = threading.Event()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+                break
+            except TimeoutError:
+                if done.is_set():
+                    case.assertIsNone(wire, "Matrix sender was never contacted")
+                    return
+        listener.close()
+        with conn, conn.makefile("rb") as stream:
+            conn.settimeout(5)
+            case.assertIsNotNone(wire, "Invalid request contacted Matrix sender")
+            line = stream.readline(512)
+            case.assertTrue(line.endswith(b"\n"))
+            # Keep duplicate keys visible even if their values are identical.
+            case.assertCountEqual(
+                json.loads(line, object_pairs_hook=list), wire.items()
+            )
+            result = reply() if callable(reply) else reply
+            if isinstance(result, bytes):
+                conn.sendall(result)
+            else:
+                conn.sendall(json.dumps(result).encode() + b"\n")
+                case.assertEqual(stream.read(1), b"")
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        socket.socket(socket.AF_UNIX) as listener,
+    ):
+        path = tmp + "/sender"
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(0.05)
+        with ThreadPoolExecutor(1) as pool:
+            server = pool.submit(serve)
+            try:
+                yield path
+            finally:
+                done.set()
+                server.result()
+
+
+class Matrix(unittest.TestCase):
+    def test_matrix_refused_connection_is_unconfirmed(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            socket.socket(socket.AF_UNIX) as sender,
+        ):
+            path = tmp + "/sender"
+            sender.bind(path)
+            self.assertIs(adapters.send_matrix(path, ALERT), False)
+            with self.assertRaises(ValueError):
+                adapters.matrix_devices(path, "devices", b"{}")
+
+    def test_matrix_alert_sends_only_one_ticket(self):
+        for reason in (
+            "Review requested",
+            "Testing requested",
+            "Intervention required",
+        ):
+            alert = {**ALERT, "Reason": reason}
+            with (
+                self.subTest(reason=reason),
+                matrix_sender(self, alert, {"OK": True}) as path,
+            ):
+                self.assertIs(adapters.send_matrix(path, alert), True)
+
+    def test_matrix_alert_rejects_invalid_data_before_connecting(self):
+        with matrix_sender(self) as path:
+            for alert in [
+                {"ID": "relay-1", "Project": "Relay docs"},
+                {**ALERT, "ID": "relay-0"},
+                {**ALERT, "ID": "relay-01"},
+                {**ALERT, "ID": "relay-" + "1" * 21},
+                {**ALERT, "Project": ["private"]},
+                {**ALERT, "Reason": "private"},
+                {**ALERT, "input": "private"},
+                {**ALERT, "Project": "x" * 65536},
+            ]:
+                self.assertIs(adapters.send_matrix(path, alert), False)
+
+    def test_matrix_alert_requires_one_bounded_acknowledgment(self):
+        limit = b'{"OK":true'.ljust(62) + b"}\n"
+        with matrix_sender(self, ALERT, limit) as path:
+            self.assertIs(adapters.send_matrix(path, ALERT), True)
+        for raw in [
+            b"",
+            b'{"OK":false}\n',
+            b'{"OK":1}\n',
+            b'{"OK":true}',
+            b'{"OK":true}\n{}\n',
+            b'{"OK":false,"OK":true}\n',
+            b'{"OK":true,"secret":"private"}\n',
+            b'{"OK":true}\r\n',
+            b"{ " + limit[1:],
+        ]:
+            with self.subTest(raw=raw), matrix_sender(self, ALERT, raw) as path:
+                self.assertIs(adapters.send_matrix(path, ALERT), False)
+
+    def test_matrix_devices_rejects_other_operations_before_connecting(self):
+        version = b'"' + b"a" * 64 + b'"'
+        with matrix_sender(self) as path:
+            for action, body in [
+                ("send", json.dumps(ALERT).encode()),
+                ("devices", b'{"devices":[]}'),
+                ("approve", b'{"version":null}'),
+                ("approve", b'{"version":"\xff"}'),
+                ("approve", b'{"ver\\u0073ion":"bad","version":' + version + b"}"),
+            ]:
+                with self.assertRaises(ValueError):
+                    adapters.matrix_devices(path, action, body)
+
+    def test_matrix_devices_requires_one_bounded_review(self):
+        review = {"version": "a" * 64, "devices": [DEVICE]}
+        wire = {"Action": "devices"}
+        raw = json.dumps({"OK": True, "Review": review}).encode()
+        limit = raw.ljust(128 * 1024 - 1) + b"\n"
+        with matrix_sender(self, wire, limit) as path:
+            self.assertEqual(adapters.matrix_devices(path, "devices", b"{}"), review)
+        # The first line ends exactly at the bridge's socket buffer boundary.
+        extra = raw.ljust(16383) + b"\n{}\n"
+        for reply in [raw, raw + b"\n{}\n", b" " + limit, extra]:
+            with (
+                matrix_sender(self, wire, reply) as path,
+                self.assertRaises(ValueError),
+            ):
+                adapters.matrix_devices(path, "devices", b"{}")
 
 
 class Routing(unittest.TestCase):
@@ -41,9 +178,9 @@ class Routing(unittest.TestCase):
             )
         )
         self.enterContext(patch.object(adapters, "_CACHE", {}))
-        self.connect = self.enterContext(patch.object(codex_rpc, "connect"))
-        self.client = self.connect.return_value.__enter__.return_value
-        self.http = self.enterContext(patch.object(adapters.provider_http, "request"))
+        self.connect = self.enterContext(patch.object(clients, "Codex"))
+        self.client = self.connect.return_value
+        self.http = self.enterContext(patch.object(clients, "request"))
 
     def test_catalog_and_cached_policy_receive_only_route_metadata(self):
         adapters._policy.cache_clear()
@@ -107,7 +244,7 @@ class Routing(unittest.TestCase):
         )
 
         adapters._CACHE.clear()
-        self.client.models.side_effect = codex_rpc.Unavailable()
+        self.client.models.side_effect = clients.Unavailable()
         with self.assertRaisesRegex(ValueError, "unavailable"):
             adapters.completion("openai", request)
         self.client.complete.assert_called_once()
@@ -267,12 +404,6 @@ class Providers(unittest.TestCase):
         request = self.http()
         review = {"version": "a" * 64, "devices": [{**DEVICE, "state": "new"}]}
         approved = {"version": "b" * 64, "devices": [DEVICE]}
-        path = str(host.DB.parent / "sender")
-        os.environ["RELAY_MATRIX_SOCKET"] = path
-        listener = self.enterContext(socket.socket(socket.AF_UNIX))
-        listener.bind(path)
-        listener.listen()
-        listener.settimeout(5)
         with fixture.write() as c:
             c.executemany(
                 "INSERT INTO previews(task,channel,data) VALUES(1,'Matrix',?)",
@@ -281,13 +412,17 @@ class Providers(unittest.TestCase):
             c.execute("INSERT INTO matrix_outbox VALUES(1,3,123),(2,1,NULL)")
         wake = self.enterContext(patch.object(host.ALERTS, "set"))
 
-        def fetch(action, body, responses):
-            with request(
-                "/api/matrix/" + action, json.dumps(body).encode()
-            ) as response:
-                responses.append(
-                    (response.headers["Cache-Control"], json.load(response))
+        def reply():
+            self.assertTrue(host.MATRIX_LOCK.locked())
+            with fixture.write() as c:
+                self.assertEqual(
+                    c.execute(
+                        "SELECT due FROM matrix_outbox WHERE preview=1"
+                    ).fetchone()[0],
+                    123,
                 )
+            wake.assert_not_called()
+            return {"OK": True, "Review": result}
 
         for action, body, wire, result in [
             ("devices", {}, {"Action": "devices"}, review),
@@ -298,29 +433,13 @@ class Providers(unittest.TestCase):
                 approved,
             ),
         ]:
-            responses = []
-            thread = threading.Thread(target=fetch, args=(action, body, responses))
-            thread.start()
-            conn, _ = listener.accept()
-            with conn, conn.makefile("rb") as stream:
-                conn.settimeout(5)
-                line = stream.readline(512)
-                self.assertTrue(line.endswith(b"\n"))
-                self.assertEqual(json.loads(line), wire)
-                self.assertTrue(host.MATRIX_LOCK.locked())
-                with fixture.write() as c:
-                    self.assertEqual(
-                        c.execute(
-                            "SELECT due FROM matrix_outbox WHERE preview=1"
-                        ).fetchone()[0],
-                        123,
-                    )
-                wake.assert_not_called()
-                conn.sendall(
-                    json.dumps({"OK": True, "Review": result}).encode() + b"\n"
-                )
-            thread.join(5)
-            self.assertEqual(responses, [("no-store", result)])
+            with (
+                matrix_sender(self, wire, reply) as path,
+                patch.dict(os.environ, RELAY_MATRIX_SOCKET=path),
+                request("/api/matrix/" + action, json.dumps(body).encode()) as response,
+            ):
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertEqual(json.load(response), result)
         wake.assert_called_once_with()
         with fixture.read() as c:
             self.assertEqual(
@@ -337,35 +456,44 @@ class Providers(unittest.TestCase):
         request = self.http()
         view, approve = "/api/matrix/devices", "/api/matrix/approve"
         version = b'{"version":"' + b"a" * 64 + b'"}'
-        os.environ["RELAY_MATRIX_SOCKET"] = str(host.DB.parent / "sender")
         wake = self.enterContext(patch.object(host.ALERTS, "set"))
-        exchange = self.enterContext(patch.object(adapters, "_matrix_exchange"))
-        for path, body, headers in [
-            (view, None, {}),
-            (approve, None, {}),
-            (view, b"{}", {"X-Relay": "0"}),
-            (approve, version, {"Origin": "null"}),
-            (view, b"[]", {}),
-            (view, version, {}),
-            (approve, b"{}", {}),
-            (approve, version.replace(b"a", b"A"), {}),
-            (approve, b'{"version":"bad",' + version[1:], {}),
-            (approve, b'{"extra":false,' + version[1:], {}),
-            ("/api/cli", b'["matrix","devices"]', {}),
-        ]:
-            with self.assertRaises(urllib.error.HTTPError) as err:
-                request(path, body, **headers)
-            with err.exception as resp:
-                self.assertIn(resp.code, (400, 403, 409))
-        exchange.assert_not_called()
+        with (
+            matrix_sender(self) as sender,
+            patch.dict(os.environ, RELAY_MATRIX_SOCKET=sender),
+        ):
+            for path, body, headers in [
+                (view, None, {}),
+                (approve, None, {}),
+                (view, b"{}", {"X-Relay": "0"}),
+                (approve, version, {"Origin": "null"}),
+                (view, b"[]", {}),
+                (view, version, {}),
+                (approve, b"{}", {}),
+                (approve, version.replace(b"a", b"A"), {}),
+                (approve, b'{"version":"bad",' + version[1:], {}),
+                (approve, b'{"extra":false,' + version[1:], {}),
+                (approve, b'{"key":"private",' + version[1:], {}),
+                ("/api/cli", b'["matrix","devices"]', {}),
+            ]:
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    request(path, body, **headers)
+                with err.exception as resp:
+                    self.assertIn(resp.code, (400, 403, 409))
+                    self.assertNotIn(b"private", resp.read())
 
         def response(devices, digest="b" * 64):
             review = {"version": digest, "devices": devices}
             return json.dumps({"OK": True, "Review": review}).encode() + b"\n"
 
+        wire = {"Action": "approve", "Version": "a" * 64}
+        valid = response([DEVICE])
         for raw in [
             b'{"OK":false}\n',
             b'{"OK":true,"Review":{"secret":"private"}}\n',
+            b'{"OK":false,' + valid[1:],
+            b'{"secret":"private",' + valid[1:],
+            valid.replace(b'"version":', b'"version":"private","version":'),
+            valid.replace(b'"id":', b'"id":"private","id":'),
             response([DEVICE], "a" * 64),
             response([DEVICE, DEVICE]),
             response([{**DEVICE, "state": "changed"}]),
@@ -373,8 +501,11 @@ class Providers(unittest.TestCase):
             response([{**DEVICE, "key": "private"}]),
             response([{**DEVICE, "ready": 1}]),
         ]:
-            exchange.return_value = raw
-            with self.assertRaises(urllib.error.HTTPError) as err:
+            with (
+                matrix_sender(self, wire, raw) as sender,
+                patch.dict(os.environ, RELAY_MATRIX_SOCKET=sender),
+                self.assertRaises(urllib.error.HTTPError) as err,
+            ):
                 request(approve, version)
             with err.exception as resp:
                 self.assertEqual(resp.code, 409)
@@ -484,9 +615,9 @@ class Providers(unittest.TestCase):
             send.assert_not_called()
 
 
-@unittest.skipUnless(codex_rpc.BINARY, "Build the native Codex client first")
+@unittest.skipUnless(clients.BRIDGE, "Build the native Codex client first")
 class Protocol(unittest.TestCase):
-    def client(self, mode="priority"):
+    def client(self, mode="priority", *, target=PARENT):
         self.sent = []
         calls = [
             ("account/read", ACCOUNT),
@@ -505,7 +636,7 @@ class Protocol(unittest.TestCase):
             (
                 "thread/start",
                 {
-                    "thread": {"id": PARENT, "ephemeral": True},
+                    "thread": {"id": target, "ephemeral": True},
                     "model": MODEL,
                     "modelProvider": "openai",
                     "approvalPolicy": "never",
@@ -563,8 +694,38 @@ class Protocol(unittest.TestCase):
         self.assertEqual(calls[3]["effort"], "ultra")
         self.assertEqual(calls[3]["input"][0]["text"], "test input")
 
+    def test_large_escaped_prompt_survives_the_second_frame(self):
+        prompt = '🪶\t\n"\\' * 131072
+        self.assertEqual(len(prompt.encode()), 1048576)
+        with self.client() as client:
+            self.assertEqual(client.complete(MODEL, "ultra", "fast", prompt), "Final")
+        self.assertEqual(self.sent[-1]["params"]["input"][0]["text"], prompt)
+        with self.client() as client, self.assertRaises(clients.Unavailable):
+            client.complete(MODEL, "ultra", "fast", prompt + "x")
+        self.assertEqual(self.sent[-1]["method"], "thread/start")
+
+    def test_long_temporary_thread_identity_withholds_prompt(self):
+        with (
+            self.client(target="x" * 254) as client,
+            self.assertRaises(clients.Unavailable),
+        ):
+            client.complete(MODEL, "ultra", "fast", "private")
+        self.assertEqual(self.sent[-1]["method"], "thread/start")
+
+    def test_expired_open_check_does_not_begin_a_turn(self):
+        with self.client() as client, patch.object(clients, "time") as clock:
+            clock.monotonic.return_value = 10
+
+            def delay(target):
+                self.assertEqual(target, PARENT)
+                clock.monotonic.return_value += client.timeout
+
+            with self.assertRaises(clients.Unavailable):
+                client.complete(MODEL, "ultra", "fast", "private", on_open=delay)
+        self.assertEqual(self.sent[-1]["method"], "thread/start")
+
     def test_unconfirmed_mode_withholds_prompt(self):
         for mode, speed in [("default", "fast"), ("priority", "ultrafast")]:
-            with self.client(mode) as client, self.assertRaises(codex_rpc.Unavailable):
+            with self.client(mode) as client, self.assertRaises(clients.Unavailable):
                 client.complete(MODEL, "ultra", speed, "private content")
             self.assertNotIn("private content", str(self.sent))

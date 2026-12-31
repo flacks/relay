@@ -13,8 +13,8 @@ blood check
 blood test
 blood build --release -o relay
 export BLOOD_SOURCE=/path/to/blood
-bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git
-for p in codex http runner; do
+bash native/build.sh build/relay-peek build/relay-worker build/relay-web build/relay-git build/relay-bridge
+for p in http runner; do
   (cd native/$p && blood build --release -o ../../build/relay-$p)
 done
 python3 -m unittest -v
@@ -61,7 +61,7 @@ New tasks default to **GPT-6.3 Astra · Medium · Standard**. Choose Fast, Max o
 
 Configure the host process for each live connection. Check the destination shown before each **Ask** or **Start**. Cloud requests can include code, task history and approved project rules.
 
-- **OpenAI** requires `relay-codex` and a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
+- **OpenAI** requires `relay-bridge` and a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
 - **Strata** uses `RELAY_STRATA=live`, the local chat completions URL in `RELAY_STRATA_URL` and the `strata` credential.
 - **SubQ** uses the proxy’s chat completions URL in `RELAY_SUBQ_URL` and the `subq` credential. The proxy forwards requests to SubQ.
 

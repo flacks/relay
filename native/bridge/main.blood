@@ -1,6 +1,7 @@
-namespace codex
+namespace bridge
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct Request {
     path: str
     mode: str
@@ -73,21 +74,22 @@ priv fn answer(mut client: Client, target: str, turn: str) -> str
 // The first frame contains only route and session metadata. Even a short
 // prompt stays with the caller until the thread is verified and the host
 // has had a chance to cancel an obsolete run.
-priv fn header() -> Request needs { std.sys.Stdio } fails { Unavailable } {
+priv fn frame(limit: u64) -> str needs { std.sys.Stdio } fails { Unavailable } {
     let bytes = std.bytes.Bytes.new()
-    while bytes.len() < 4096 {
-        let n = std.sys.Stdio.read_in_max(mut bytes,4096-bytes.len()) catch { _ => fail Unavailable {} }
+    while bytes.len() < limit {
+        let n = std.sys.Stdio.read_in_max(mut bytes,limit-bytes.len()) catch { _ => fail Unavailable {} }
         if n == 0 { fail Unavailable {} }
         if bytes.view_of()[bytes.len()-1] == 10 {
-            let raw = bytes.to_str() catch { _ => fail Unavailable {} }
-            return std.json.decode<Request>(raw) catch { _ => fail Unavailable {} }
+            let raw = bytes.to_str_range(0,bytes.len()-1) catch { _ => fail Unavailable {} }
+            if raw.contains("\n") { fail Unavailable {} }
+            return raw
         }
     }
     fail Unavailable {}
 }
 
 fn run() -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Unavailable } {
-    let job = header()?
+    let job = std.json.decode<Request>(frame(4096)?) catch { _ => fail Unavailable {} }
     validate(job)?
     let client = Client { wire: dial(job.path,job.timeoutMs)? }
     defer shutdown(move client)
@@ -96,21 +98,38 @@ fn run() -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Unav
     if job.mode == "models" { return std.json.encode(rows) }
     let tier = tier_for(rows,job.model,job.effort,job.speed)?
     let target = open_thread(mut client,job,tier)?
-    std.sys.Stdio.write_out("${std.json.encode(target)}\n") catch { _ => fail Unavailable {} }
-    let data = std.sys.Stdio.read_all_bytes(1048576) catch { _ => fail Unavailable {} }
-    if data.is_empty() { fail Unavailable {} }
-    let prompt = data.to_str() catch { _ => fail Unavailable {} }
-    let result = rpc(mut client,"turn/start",turn_input(job,target,tier,prompt))?
+    let opened = std.json.encode(target)
+    // Keep the original limit on the encoded identity, including its LF.
+    if opened.len() >= 256 { fail Unavailable {} }
+    std.sys.Stdio.write_out("{\"op\":\"opened\",\"thread\":$opened}\n") catch { _ => fail Unavailable {} }
+    // A control byte can occupy six JSON bytes. The decoded prompt has
+    // its own limit, independent of how the host escaped the line.
+    let body = frame(6*1048576+32)?
+    let prompt = std.json.decode<Prompt>(body) catch { _ => fail Unavailable {} }
+    if prompt.text.is_empty() || prompt.text.len() > 1048576 { fail Unavailable {} }
+    let result = rpc(mut client,"turn/start",turn_input(job,target,tier,prompt.text))?
     let turn = required_text(property(result,"turn")?,"id")?
     if job.mode == "saved" && !saved_id(turn) { fail Unavailable {} }
     let text = answer(mut client,target,turn)?
     std.json.encode(Answer { text, thread: target, turn })
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Prompt { text: str }
+
+priv fn dispatch() -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { Unavailable } {
+    let args = std.os.args()
+    if args.len() != 1 { fail Unavailable {} }
+    if args[0] == "codex" { return run()? }
+    if args[0] == "matrix" { return matrix(frame(65536)?)? }
+    fail Unavailable {}
+}
+
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.SystemStdio, std.sys.Clock.Live } {
-        let result = run() catch { Unavailable {} => return 1 }
-        std.sys.Stdio.write_out(result) catch { std.sys.IoError { .. } => return 1 }
+    provide { std.os.Libc, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let result = dispatch() catch { Unavailable {} => return 1 }
+        std.sys.Stdio.write_out("{\"op\":\"done\",\"result\":$result}\n") catch { std.sys.IoError { .. } => return 1 }
         0
     }
 }

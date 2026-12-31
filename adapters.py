@@ -2,22 +2,19 @@
 
 import json
 import os
-import re
-import socket
 import subprocess
 import threading
 import time
 from functools import lru_cache
 from pathlib import Path
 
-import codex_rpc
+import clients
 import git_project
-import provider_http
 
 STRATA = "qwen4-35b-a3b"
 MODELS = {
     "strata": [STRATA],
-    "openai": list(codex_rpc.ASTRA),
+    "openai": ["gpt-6.3-astra", "gpt-6.2-astra"],
     "subq": ["subq-savant-1.5"],
 }
 PROJECTS = {
@@ -99,8 +96,7 @@ def astra():
         if path in _CACHE and now < _CACHE[path][0]:
             return _CACHE[path][1]
         try:
-            with codex_rpc.connect(path, timeout=8) as client:
-                models = client.models()
+            models = clients.Codex(path, timeout=8).models()
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             models = []
         _CACHE[path] = (now + (120 if models else 10), models)
@@ -132,18 +128,17 @@ def selection(data):
 def saved_completion(data, head, on_open):
     path = os.getenv("RELAY_CODEX_SOCKET")
     if not path:
-        raise codex_rpc.Unavailable()
-    with codex_rpc.connect(path) as client:
-        return client.saved_turn(
-            data["model"],
-            data["effort"],
-            data["speed"],
-            data["input"],
-            thread_id=head["thread"],
-            last_turn=head["turn"],
-            fork=head["mode"] == "fork",
-            on_open=on_open,
-        )
+        raise clients.Unavailable()
+    return clients.Codex(path).saved_turn(
+        data["model"],
+        data["effort"],
+        data["speed"],
+        data["input"],
+        thread_id=head["thread"],
+        last_turn=head["turn"],
+        fork=head["mode"] == "fork",
+        on_open=on_open,
+    )
 
 
 def completion(worker, data, *, on_open=None):
@@ -157,109 +152,31 @@ def completion(worker, data, *, on_open=None):
         )
     if route["transport"] == "codex":
         selected = route["selected"]
-        with codex_rpc.connect(os.environ["RELAY_CODEX_SOCKET"]) as client:
-            return client.complete(
-                selected["model"],
-                selected["effort"],
-                selected["speed"],
-                data["input"],
-                on_open=on_open,
-            )
+        return clients.Codex(os.environ["RELAY_CODEX_SOCKET"]).complete(
+            selected["model"],
+            selected["effort"],
+            selected["speed"],
+            data["input"],
+            on_open=on_open,
+        )
     if route["transport"] == "http":
-        return provider_http.request(worker, data)
+        return clients.request(worker, data)
     raise ValueError("Provider policy unavailable.")
 
 
 def send_matrix(path, alert):
-    """A separate, paired sender owns room access and encryption."""
-    if (
-        set(alert) != {"ID", "Project", "Reason"}
-        or not re.fullmatch(r"relay-[1-9][0-9]{0,19}", alert["ID"])
-        or alert["Reason"]
-        not in ("Review requested", "Testing requested", "Intervention required")
-    ):
+    """The separate, paired sender owns room access and encryption."""
+    try:
+        body = json.dumps(alert, ensure_ascii=False, allow_nan=False)
+        return clients.matrix(path, "send", body) is True
+    except (ValueError, TypeError):
         return False
-    reply = _matrix_exchange(path, alert, 64)
-    return bool(re.fullmatch(rb'\{[ \t]*"OK"[ \t]*:[ \t]*true[ \t]*\}\n', reply))
-
-
-def _matrix_exchange(path, request, limit):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        deadline = time.monotonic() + 75
-        conn.settimeout(75)
-        conn.connect(path)
-        conn.settimeout(max(0, deadline - time.monotonic()))
-        conn.sendall(json.dumps(request).encode() + b"\n")
-        reply = bytearray()
-        while len(reply) < limit and not reply.endswith(b"\n"):
-            conn.settimeout(max(0, deadline - time.monotonic()))
-            chunk = conn.recv(limit - len(reply))
-            if not chunk:
-                break
-            reply.extend(chunk)
-        if not reply.endswith(b"\n") or reply.count(b"\n") != 1:
-            raise ValueError("Incomplete Matrix reply.")
-        return bytes(reply)
-
-
-def _matrix_json(raw):
-    def unique(pairs):
-        data = dict(pairs)
-        if len(data) != len(pairs):
-            raise ValueError()
-        return data
-
-    return json.loads(raw.decode(), object_pairs_hook=unique)
 
 
 def matrix_devices(path, action, body):
-    # The browser may authorize a version, never supply identities or keys.
-    data = _matrix_json(body)
-    version = re.compile("[a-f0-9]{64}")
-    if action == "devices" and data == {}:
-        request = {"Action": "devices"}
-    elif (
-        action == "approve"
-        and isinstance(data, dict)
-        and set(data) == {"version"}
-        and version.fullmatch(data["version"])
-    ):
-        request = {"Action": "approve", "Version": data["version"]}
-    else:
-        raise ValueError()
-
-    result = _matrix_json(_matrix_exchange(path, request, 128 * 1024))
-    if set(result) != {"OK", "Review"} or result["OK"] is not True:
-        raise ValueError()
-    review = result["Review"]
-    if (
-        set(review) != {"version", "devices"}
-        or not version.fullmatch(review["version"])
-        or (action == "approve" and review["version"] == data["version"])
-        or not isinstance(review["devices"], list)
-        or not 1 <= len(review["devices"]) <= 256
-    ):
-        raise ValueError()
-    seen = set()
-    for device in review["devices"]:
-        if (
-            set(device) != {"id", "name", "key", "state", "optional", "ready"}
-            or not isinstance(device["id"], str)
-            or not 1 <= len(device["id"]) <= 255
-            or not device["id"].isprintable()
-            or device["id"] in seen
-            or not isinstance(device["name"], str)
-            or len(device["name"]) > 512
-            or not device["name"].isprintable()
-            or not re.fullmatch("[A-Za-z0-9+/]{43}", device["key"])
-            or device["state"] not in ("approved", "new", "changed", "removed")
-            or (action == "approve" and device["state"] != "approved")
-            or type(device["optional"]) is not bool
-            or type(device["ready"]) is not bool
-        ):
-            raise ValueError()
-        seen.add(device["id"])
-    return review
+    if action not in ("devices", "approve"):
+        raise ValueError("Unknown Matrix action.")
+    return clients.matrix(path, action, body.decode())
 
 
 # Simulated, project-scoped memory-mcp search. No client or credentials.

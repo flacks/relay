@@ -89,15 +89,15 @@ VIEWER_FILES = [
 ASK_FILES = ["investigation.blood", "source_ask.py", "test_ask.py"]
 PROVIDER_FILES = [
     "LICENSE",
-    "codex_rpc.py",
-    "native/codex/catalog.blood",
-    "native/codex/main.blood",
-    "native/codex/package.blood",
-    "native/codex/rpc.blood",
-    "native/codex/sessions.blood",
-    "native/codex/transport.blood",
+    "clients.py",
+    "native/bridge/catalog.blood",
+    "native/bridge/main.blood",
+    "native/bridge/package.blood",
+    "native/bridge/rpc.blood",
+    "native/bridge/sessions.blood",
+    "native/bridge/transport.blood",
     "test_codex_rpc.py",
-    "provider_http.py",
+    "native/bridge/matrix.blood",
     "native/http/main.blood",
     "native/http/package.blood",
     "native/git/package.blood",
@@ -204,6 +204,14 @@ FILES = sorted(BASE_FILES + VIEWER_FILES + ASK_FILES + PROVIDER_FILES + NATIVE_F
 # Retired files can appear in previous snapshots only.
 PREVIOUS_FILES = [
     *FILES,
+    "codex_rpc.py",
+    "provider_http.py",
+    "native/codex/catalog.blood",
+    "native/codex/main.blood",
+    "native/codex/package.blood",
+    "native/codex/rpc.blood",
+    "native/codex/sessions.blood",
+    "native/codex/transport.blood",
     "cadence_check.py",
     "subq_checks.py",
     "reviews.py",
@@ -462,19 +470,19 @@ ROUTES = {
     "Codex session": [
         (
             "Catalog",
-            "native/codex/catalog.blood",
+            "native/bridge/catalog.blood",
             "fn catalog(",
             "Relay checks the signed-in account and the model options available on this connection.",
         ),
         (
             "Thread",
-            "native/codex/sessions.blood",
+            "native/bridge/sessions.blood",
             "fn confirm_open(",
             "The client checks the requested model, speed, effort and read-only sandbox before releasing any prompt.",
         ),
         (
             "Fork",
-            "native/codex/sessions.blood",
+            "native/bridge/sessions.blood",
             "fn position(",
             "When a fork has new turn IDs, Relay compares the child length with the saved cutoff in the original thread.",
         ),
@@ -486,7 +494,7 @@ ROUTES = {
         ),
         (
             "Answer",
-            "native/codex/main.blood",
+            "native/bridge/main.blood",
             "fn answer(",
             "Only the matching completed turn can supply a final answer to the task.",
         ),
@@ -702,8 +710,8 @@ ROUTES = {
         ),
         (
             "Send",
-            "adapters.py",
-            "def send_matrix(",
+            "native/bridge/matrix.blood",
+            "fn matrix_request(",
             "Check the three allowed fields and ask the paired sender to deliver the encrypted notification.",
         ),
         (

@@ -66,6 +66,12 @@ def review(card, link="peek/README.md"):
 
 
 class Documentation(unittest.TestCase):
+    def test_shipped_guides_fit_the_editable_project(self):
+        # An oversized fixed preset silently disappears from the project picker.
+        root = Path(__file__).resolve().parent
+        paths = ("README.md", "peek/README.md")
+        self.assertLessEqual(sum((root / name).stat().st_size for name in paths), 13000)
+
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(host, "DB", Path(tmp) / "db"))

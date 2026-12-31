@@ -23,17 +23,15 @@ Open [the board](http://127.0.0.1:8492/). The service listens on loopback and ha
 3. Choose 6, 12 or 24 calls. Follow **Activity** and send a **Guide** to redirect the worker. **Resume worker** continues paused work after confirmation.
 4. For a Git-backed edit, open **Changes** to review file diffs and checks, then choose **Accept review**. Approval marks the task Done without merging or deploying. **Follow up** creates a separate Ready task.
 
-In the completed task’s **Changes** tab, choose **Download patch** or run `./relay patch ID COMMIT > change.patch` with the full approved commit ID. A follow-up patch is relative to its immediate base.
+**Changes → Download patch** exports the approved commit. For a follow-up, the patch starts at its immediate base. With a local checkout, **Check integration** shows the branch, author, files and checks. **Commit locally** checks again before creating one commit. Push and deployment stay manual.
 
-If your operator enabled a local checkout, use **Check integration** to see the branch, author, files and checks. **Commit locally** creates one commit on that branch after a second check. Nothing is pushed or deployed. See `PROJECTS.md` for the CLI and conflict handling.
+After a branch advances, use **Check for updates → Refresh snapshot** for new tasks. Existing tasks retain their files. **Rebase task…** previews changes and carries clean edits into a linked Ready task. See `PROJECTS.md` for conflicts and CLI commands.
 
-When a registered branch advances, select the project and choose **Check for updates**. Review the committed changes and choose **Refresh snapshot** for future tasks. Existing tasks and forks keep their files. To carry an older task forward, open **Rebase task…** and review the snapshot changes and any remaining edits. Confirmation creates a linked Ready task. See “Rebase an existing task” in `PROJECTS.md` for details.
+[**Sessions**](native/README.md#native-conversations) lets personal Codex edit a registered checkout directly. Close the tab and pick up the conversation in another browser. Use isolated tasks for review before editing your checkout.
 
-Open [**Sessions**](native/README.md#native-conversations) to work directly in a registered checkout with personal Codex. Create a conversation, send a message and pick it up from another browser. The server keeps working when you close the tab. Use the board's isolated tasks instead when you want a proposed patch to review before it touches your files.
+[**History & terminal**](native/README.md#personal-codex-handoff) offers saved threads, resume commands, private forks and optional [live sharing](native/README.md#shared-terminal). Forks share the checkout. Confirm separately before sending a follow-up.
 
-With [personal Codex handoff](native/README.md#personal-codex-handoff) enabled, open **History & terminal** to find a saved thread, fork a completed turn or copy a resume command. The fork shares the checkout. Sending a question to the new child requires separate confirmation.
-
-Run `relay mcp "Example"` from a [project-scoped MCP client](native/README.md#read-only-mcp-tools) to read open tasks and the latest handoff. With [task sync](native/README.md#terminal-task-sync) enabled, a CLI session can claim work, post progress, ask for help and submit a report. [Live terminal sharing](native/README.md#shared-terminal) is a separate, optional integration.
+Run `relay mcp "Example"` from a [project-scoped client](native/README.md#read-only-mcp-tools) for tasks and handoffs. With [task sync](native/README.md#terminal-task-sync) enabled, claim work, post progress, ask for help and submit a report.
 
 ## CLI
 

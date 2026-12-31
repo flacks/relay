@@ -107,7 +107,7 @@ def connect(worker, database, git_env=None):
 
 
 @contextmanager
-def channel(command, env, *, timeout=None, unavailable=ValueError):
+def channel(command, env, *, timeout=None, unavailable=ValueError, pass_fds=()):
     try:
         proc = subprocess.Popen(
             command,
@@ -115,6 +115,7 @@ def channel(command, env, *, timeout=None, unavailable=ValueError):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
+            pass_fds=pass_fds,
             bufsize=0,
         )
     except OSError:

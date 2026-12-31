@@ -331,13 +331,15 @@ python3 -m unittest test_codex_rpc test_providers test_sessions
 ~~~
 
 The host starts a fresh bridge for each operation. The command selects
-one protocol. The host sends the socket path and request on a private
-pipe, with no credentials or prompts in the command line. The board's
+one protocol. The host sends each request over a private pipe. Credentials and prompts
+stay off the command line. The board's
 shared process channel checks frame sizes, deadlines and exit status.
 
-In Matrix mode, Blood checks the raw browser request before opening the
-sender socket. The browser can request a device list or approve a specific
-version. The outbox can send a delivery ID, registered project and reason.
+In Matrix mode the bridge inherits a new, unconnected Unix socket.
+Blood checks the original request before asking the board to connect.
+This lets the sender verify the board process ID with SO_PEERCRED.
+The board closes its copy and Blood handles the entire exchange.
+The browser can request a device list or approve a specific version. The outbox can send a delivery ID, registered project and reason.
 The bridge validates the single reply within 75 seconds. Only the paired
 sender handles room access and encryption.
 

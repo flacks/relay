@@ -1,6 +1,7 @@
 """Private request channels to the Blood provider clients."""
 
 import os
+import socket
 import time
 from pathlib import Path
 
@@ -51,13 +52,28 @@ def request(worker, payload):
 
 
 def matrix(path, action, body):
-    # Pass the original JSON through so Blood can reject duplicate keys.
-    return _call(
-        [BRIDGE, "matrix"],
-        {"path": str(path), "action": action, "body": body},
-        {"LANG": "C.UTF-8"},
-        77,
-    )
+    if not BRIDGE:
+        raise ValueError("Matrix client unavailable.")
+    # The paired sender checks the board PID. Inherit only this new,
+    # unconnected socket and let Blood validate the request before dialing.
+    end = time.monotonic() + 75
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            fd = sock.fileno()
+            with worker_pipe.channel(
+                [BRIDGE, "matrix", str(fd)], {"LANG": "C.UTF-8"}, pass_fds=(fd,)
+            ) as send:
+                if send({"action": action, "body": body}) != {"op": "connect"}:
+                    raise ValueError()
+                sock.settimeout(end - time.monotonic())
+                sock.connect(str(path))
+                sock.setblocking(False)
+                sock.close()
+                return _result(
+                    send({"connected": True}, timeout=end - time.monotonic())
+                )
+    except (OSError, ValueError, TypeError, worker_pipe.Failure):
+        raise ValueError("Matrix request failed.") from None
 
 
 class Unavailable(ValueError):

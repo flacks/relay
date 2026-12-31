@@ -4,7 +4,7 @@ namespace bridge
 // browser body intact until we can decode it against the action's schema.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct MatrixRequest { path: str, action: str, body: str }
+priv struct MatrixRequest { action: str, body: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -92,11 +92,15 @@ priv fn matrix_review(raw: str, approved: str) -> str fails { Unavailable } {
     std.json.encode(reply.Review)
 }
 
-fn matrix(raw: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Unavailable } {
+fn matrix(fd: i32, raw: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { Unavailable } {
     let job = std.json.decode<MatrixRequest>(raw) catch { _ => fail Unavailable {} }
     let (request,approved) = matrix_request(job.action,job.body)?
     let alert = job.action == "send"
-    let wire = dial(job.path,75000)?
+    // The sender authenticates the connecting board process. Validate
+    // before asking the parent to connect the inherited, unused socket.
+    std.sys.Stdio.write_out("{\"op\":\"connect\"}\n") catch { _ => fail Unavailable {} }
+    if frame(32)? != r#"{"connected":true}"# { fail Unavailable {} }
+    let wire = Wire { fd: std.os.from_raw(fd), deadline: std.sys.Clock.now() + 75000000000 }
     defer close_wire(move wire)
     send(mut wire,request)?
     let response = receive_limited(mut wire,if alert { 64 } else { 131072 })?

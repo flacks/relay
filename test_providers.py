@@ -4,7 +4,9 @@ import gzip
 import json
 import os
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -50,6 +52,12 @@ def matrix_sender(case, wire=None, reply=None):
         with conn, conn.makefile("rb") as stream:
             conn.settimeout(5)
             case.assertIsNotNone(wire, "Invalid request contacted Matrix sender")
+            if sys.platform == "linux":
+                # The paired sender accepts only the board service's MainPID.
+                pid, _, _ = struct.unpack(
+                    "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                )
+                case.assertEqual(pid, os.getpid())
             line = stream.readline(512)
             case.assertTrue(line.endswith(b"\n"))
             # Keep duplicate keys visible even if their values are identical.
@@ -81,16 +89,22 @@ def matrix_sender(case, wire=None, reply=None):
 
 
 class Matrix(unittest.TestCase):
-    def test_matrix_refused_connection_is_unconfirmed(self):
+    def test_matrix_refusal_is_unconfirmed_and_reaps_bridge(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
             socket.socket(socket.AF_UNIX) as sender,
+            patch.object(
+                clients.worker_pipe, "exchange", wraps=clients.worker_pipe.exchange
+            ) as exchange,
         ):
             path = tmp + "/sender"
             sender.bind(path)
             self.assertIs(adapters.send_matrix(path, ALERT), False)
+            self.assertIsNotNone(exchange.call_args.args[0].returncode)
+            exchange.reset_mock()
             with self.assertRaises(ValueError):
                 adapters.matrix_devices(path, "devices", b"{}")
+            self.assertIsNotNone(exchange.call_args.args[0].returncode)
 
     def test_matrix_alert_sends_only_one_ticket(self):
         for reason in (

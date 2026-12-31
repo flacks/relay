@@ -27,7 +27,7 @@ In the completed task’s **Changes** tab, choose **Download patch** or run `./r
 
 If your operator enabled a local checkout, use **Check integration** to see the branch, author, files and checks. **Commit locally** creates one commit on that branch after a second check. Nothing is pushed or deployed. See `PROJECTS.md` for the CLI and conflict handling.
 
-When a registered branch advances, select the project and choose **Check for updates**. Review the committed changes and choose **Refresh snapshot** for future tasks. Existing tasks and forks keep their files. To carry an older task forward, open **Rebase task…** and review the snapshot changes and any remaining edits. [Rebasing a task](PROJECTS.md#rebase-an-existing-task) creates a linked Ready task.
+When a registered branch advances, select the project and choose **Check for updates**. Review the committed changes and choose **Refresh snapshot** for future tasks. Existing tasks and forks keep their files. To carry an older task forward, open **Rebase task…** and review the snapshot changes and any remaining edits. Confirmation creates a linked Ready task. See “Rebase an existing task” in `PROJECTS.md` for details.
 
 ## CLI
 

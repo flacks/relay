@@ -1,0 +1,78 @@
+namespace personal
+
+struct Wire {
+    deadline: u64
+    input: std.bytes.Bytes
+    serial: u64 = 0
+    consumed: u64 = 0
+    total: u64 = 0
+}
+
+fn launch(exe: str, seconds: u64) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["app-server","--listen","stdio://","--disable","shell_tool","--disable","plugins",
+        "--disable","hooks","--disable","goals","--disable","multi_agent","--disable","apps",
+        "--disable","memories","-c","web_search=\"disabled\"","-c","analytics.enabled=false"]
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    std.sys.spawn_io(cmd,pipes) catch { _ => fail Failure {} }
+}
+
+// Several notifications can share a pipe read with the actual reply.
+// Consume each frame exactly once and keep any suffix for the next call.
+fn receive(mut child: std.sys.IoChild, mut w: Wire) -> std.json.Value
+    needs { std.sys.Clock } fails { Failure } {
+    if w.consumed == w.input.len() {
+        w.input.clear()
+        w.consumed = 0
+    }
+    let scan = w.consumed
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= w.deadline { fail Failure {} }
+        let end = std.bytes.find_byte(w.input,scan,w.input.len(),10)
+        if end-w.consumed > 4_194_304 { fail Failure {} }
+        if end < w.input.len() {
+            let line = w.input.to_str_range(w.consumed,end) catch { _ => fail Failure {} }
+            w.consumed = end+1
+            return std.json.Value.parse(line) catch { _ => fail Failure {} }
+        }
+        scan = end
+        let count = child.read_stdout_within(mut w.input,w.deadline-now) catch { _ => fail Failure {} }
+        w.total += count
+        if count == 0 || w.total > 12_582_912 { fail Failure {} }
+    }
+}
+
+fn send(mut child: std.sys.IoChild, raw: str) fails { Failure } {
+    child.write_all("$raw\n") catch { _ => fail Failure {} }
+}
+
+// Fixed local application requests only. Never answer a server request or
+// propagate either provider diagnostics or notifications to the socket.
+fn rpc(mut child: std.sys.IoChild, mut w: Wire, method: str, params: str) -> std.json.Value
+    needs { std.sys.Clock } fails { Failure } {
+    if std.sys.Clock.now() >= w.deadline { fail Failure {} }
+    w.serial += 1
+    send(mut child,"{\"id\":${w.serial},\"method\":\"$method\",\"params\":$params}")?
+    for _ in 0..128 {
+        let msg = receive(mut child,mut w)?
+        if !msg.is_object() || msg.get_view("error") is .Some(_) { fail Failure {} }
+        if msg.get_view("id") is .Some(_) {
+            if msg.get_view("method") is .Some(_) || member(msg,"id").as_u64() != .Some(w.serial) { fail Failure {} }
+            let result = member(msg,"result")
+            if !result.is_object() { fail Failure {} }
+            return result
+        }
+        let name = field(msg,"method")
+        if name.is_empty() || name == "error" || name == "model/rerouted" || name == "turn/started" || name == "item/started" { fail Failure {} }
+    }
+    fail Failure {}
+}
+
+fn initialize(mut child: std.sys.IoChild, mut w: Wire) needs { std.sys.Clock } fails { Failure } {
+    let _ = rpc(mut child,mut w,"initialize",
+        r#"{"clientInfo":{"name":"relay_personal","version":"1"},"capabilities":{"experimentalApi":true}}"#)?
+    send(mut child,r#"{"method":"initialized"}"#)?
+}

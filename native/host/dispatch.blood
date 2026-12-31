@@ -11,6 +11,7 @@ struct Pending {
     integrations: Vec<IntegrationTicket> = []
     refreshes: Vec<RefreshTicket> = []
     rebases: Vec<RebaseTicket> = []
+    previews: Vec<CodexTicket> = []
     alert: bool = true
     compare: bool = true
     until: u64 = 0
@@ -25,6 +26,8 @@ service Dispatch {
     fn take_integration(key: str) -> Option<IntegrationTicket>;
     fn issue_refresh(ticket: RefreshTicket);
     fn issue_rebase(ticket: RebaseTicket);
+    fn issue_codex(ticket: CodexTicket);
+    fn take_codex(key: str) -> Option<CodexTicket>;
     fn take_rebase(key: str) -> Option<RebaseTicket>;
     fn take_refresh(key: str) -> Option<RefreshTicket>;
     fn wake(compare: bool);
@@ -63,6 +66,22 @@ layer Dispatcher(q: std.sync.Shared<std.sync.Mutex<Pending>>): Dispatch {
             for i in 0..p.integrations.len() {
                 if p.integrations[i].token == key {
                     return .Some(p.integrations.remove(i) catch { _ => return .None })
+                }
+            }
+            .None
+        })
+    }
+    fn issue_codex(ticket: CodexTicket) {
+        q.with_mutex(|mut p: Pending| -> () {
+            if p.previews.len() >= 32 { p.previews = p.previews.slice(1,32) }
+            p.previews.push(ticket.clone())
+        })
+    }
+    fn take_codex(key: str) -> Option<CodexTicket> {
+        q.with_mutex(|mut p: Pending| -> Option<CodexTicket> {
+            for i in 0..p.previews.len() {
+                if p.previews[i].token == key {
+                    return .Some(p.previews.remove(i) catch { _ => return .None })
                 }
             }
             .None

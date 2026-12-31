@@ -1,0 +1,6 @@
+Package {
+    name: "personal"
+    src: "."
+    entry: "personal.main"
+    ffi: Ffi {}
+}

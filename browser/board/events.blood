@@ -197,6 +197,7 @@ fn update(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
             return
         }
     }
+    if codex_event(mut s.codex,s.cfg.codex,e,data,mut out) { return }
     if snapshot_event(mut s,e,data,mut out) { return }
     if integration_event(mut s,e,data,mut out) { return }
     if note_event(mut s,e,data,mut out) { return }

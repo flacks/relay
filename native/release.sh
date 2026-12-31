@@ -11,7 +11,7 @@ blood check
 blood test
 blood build --release -o relay
 install -m755 relay "$out/relay"
-for p in http runner; do
+for p in http runner personal; do
     (cd "native/$p"; blood check; blood test; blood build --release -o "$out/relay-$p")
 done
 # The optional third argument builds the test-only pipe adapter.

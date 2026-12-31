@@ -1,0 +1,117 @@
+namespace personal
+
+@derive(Copy)
+struct Failure {}
+
+struct Request { op: str, id: str, turn: str }
+struct Projects { paths: Vec<str>, labels: Vec<str> }
+
+fn valid_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn absolute(path: str) -> bool {
+    path.len() > 1 && path.len() <= 1024 && path.starts_with("/") &&
+        path == std.path.normalize(path) && !path.contains("\n") && !path.contains("\r")
+}
+
+// The socket has no option for paths or RPC names. The operator supplies
+// each display name and its exact local directory in the service unit.
+fn projects(args: Vec<str>) -> Projects fails { Failure } {
+    if args.len() < 3 || args.len() > 65 || args.len() % 2 == 0 || !absolute(args[0]) { fail Failure {} }
+    let p = Projects { paths: [], labels: [] }
+    let i = 1u64
+    while i < args.len() {
+        let label = args[i]
+        let path = args[i+1]
+        if !absolute(path) || p.paths.contains(path) || p.labels.contains(label) ||
+            label.is_empty() || label.len() > 80 || label.trim() != label { fail Failure {} }
+        for c in label.chars() { if c < 32 || c == 127 { fail Failure {} } }
+        p.paths.push(path.clone())
+        p.labels.push(label.clone())
+        i += 2
+    }
+    p
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound {} => .Null } }
+fn field(v: std.json.Value, key: str) -> str { member(v,key).as_str() ?? "" }
+
+priv fn parse(raw: str) -> Request fails { Failure } {
+    if raw.contains("\r") || raw.contains("\n") { fail Failure {} }
+    let data = std.json.Value.parse(raw) catch { _ => fail Failure {} }
+    if !data.is_object() { fail Failure {} }
+    let op = field(data,"op")
+    let id = field(data,"id")
+    let turn = field(data,"turn")
+    let ok = match op {
+        "list" => data.len() == 1,
+        "turns" => data.len() == 2 && valid_id(id),
+        "fork" => data.len() == 3 && valid_id(id) && valid_id(turn),
+        _ => false,
+    }
+    if !ok { fail Failure {} }
+    Request { op, id, turn }
+}
+
+priv fn request() -> Request needs { std.sys.Stdio } fails { Failure } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 2048 {
+        let n = std.sys.Stdio.read_in_max(mut buf,2048-buf.len()) catch { _ => fail Failure {} }
+        if n == 0 { fail Failure {} }
+        let end = std.bytes.find_byte(buf,buf.len()-n,buf.len(),10)
+        if end == buf.len() { continue }
+        if end+1 != buf.len() { fail Failure {} }
+        let raw = buf.to_str_range(0,end) catch { _ => fail Failure {} }
+        return parse(raw)?
+    }
+    fail Failure {}
+}
+
+priv fn run(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let allowed = projects(args)?
+    let job = request()?
+    let process = launch(args[0],20)?
+    let wire = Wire { deadline: std.sys.Clock.now()+20_000_000_000, input: std.bytes.Bytes.new() }
+    initialize(mut process,mut wire) catch { e => { process.abort(); fail e } }
+    let result = handle(mut process,mut wire,allowed,job) catch { e => { process.abort(); fail e } }
+    // Permit normal shutdown to persist the new thread. Never retry after
+    // an uncertain exit, including failure after the fork has been created.
+    let status = process.close_exit() catch { _ => fail Failure {} }
+    if status != (.Code { code: 0 }) { fail Failure {} }
+    if result.len() >= 65536 { fail Failure {} }
+    result
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let args = std.os.args()
+        // Only a separate service unit can select the one-turn sender.
+        if args.len() > 0 && args[0] == "send" {
+            continue_child(args.slice(1,args.len())) catch { Failure {} => return 1 }
+            return 0
+        }
+        let reply = run(args) catch { Failure {} => r#"{"error":"Personal Codex request unavailable."}"# }
+        std.sys.Stdio.write_out("$reply\n") catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+test "requests cannot pass RPC options, paths or additional frames" {
+    assert parse(r#"{"op":"list"}"#)?.op == "list"
+    for raw in [r#"{"op":"list","id":""}"#,r#"{"op":"turn/start"}"#,
+        r#"{"op":"fork","id":"../other","turn":"pending"}"#,
+        r#"{"op":"list","op":"list"}"#,"{}\n{}"] {
+        assert (try parse(raw)).is_err()
+    }
+    assert projects(["/bin/codex","A project","/home/example/app"])?.labels[0] == "A project"
+    assert (try projects(["/bin/codex","a","/one/../two"])).is_err()
+    assert (try projects(["/bin/codex","a","/one","b","/one"])).is_err()
+}

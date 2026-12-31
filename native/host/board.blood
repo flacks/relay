@@ -135,6 +135,7 @@ fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Rando
         ("registered",registered_projects(c)),("plans",plans),("source",member(c.source,"revision")),
         ("live",flag(live(c,"strata"))),("memoryProjects",path_array(file_keys(memory_projects(c)))),
         ("refreshProjects",path_array(refresh_projects(c))),
+        ("codex",flag(setting(c,"RELAY_PERSONAL_SOCKET").starts_with("/"))),
         ("integrationProjects",path_array(file_keys(integration_sockets(c)))),
         ("library",library_status(c)?)
     ]),lessons)
@@ -166,6 +167,7 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
         "read" => read_api(c,call.path)?,
         "ask" => ask_source(c,parse(call.body)?)?,
         "rebase" => rebase_task(c,tid,parse(call.body)?)?,
+        "codex" => codex_session(c,parse(call.body)?)?,
         "refresh" => refresh_project(c,parse(call.body)?)?,
         "integration" => integrate(c,tid,parse(call.body)?)?,
         "matrix" => matrix(c,call.path,call.body)?,

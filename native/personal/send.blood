@@ -1,0 +1,100 @@
+namespace personal
+
+// This entry point has its own socket. Browsing never needs a connection
+// to a provider. The caller has already consumed the new child's ticket.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Message { op: str, id: str, parent: str, cutoff: str, text: str }
+
+priv fn read_message() -> Message needs { std.sys.Stdio } fails { Failure } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 32768 {
+        let n = std.sys.Stdio.read_in_max(mut bytes,32768-bytes.len()) catch { _ => fail Failure {} }
+        if n == 0 { fail Failure {} }
+        let end = std.bytes.find_byte(bytes,bytes.len()-n,bytes.len(),10)
+        if end == bytes.len() { continue }
+        if end+1 != bytes.len() { fail Failure {} }
+        let raw = bytes.to_str_range(0,end) catch { _ => fail Failure {} }
+        let m = std.json.decode<Message>(raw) catch { _ => fail Failure {} }
+        if m.op != "send" || !valid_id(m.id) || !valid_id(m.parent) || !valid_id(m.cutoff) ||
+            m.id == m.parent || m.text.trim().is_empty() || m.text.len() > 4096 ||
+            m.text.contains("\u{0}") { fail Failure {} }
+        return m
+    }
+    fail Failure {}
+}
+
+priv fn resume(mut child: std.sys.IoChild, mut w: Wire, p: Projects, m: Message)
+    needs { std.sys.Clock, std.sys.Process } fails { Failure } {
+    let (rows,_) = sessions(mut child,mut w,p,m.id)?
+    if rows.len() != 1 || rows[0].id != m.id || rows[0].parent != m.parent ||
+        latest(mut child,mut w,m.id)? != m.cutoff { fail Failure {} }
+    let cwd = ""
+    for i in 0..p.paths.len() {
+        if rows[0].project == p.labels[i] { cwd = p.paths[i].clone() }
+    }
+    if cwd.is_empty() { fail Failure {} }
+    let params = "{\"threadId\":\"${m.id}\","
+    params.push(r#""sandbox":"read-only","approvalPolicy":"never","excludeTurns":true,"modelProvider":"openai","model":"gpt-6.3-astra","serviceTier":"default","config":{"model_reasoning_effort":"medium"},"useSearchMcp":false,"developerInstructions":"Answer the new message from the saved context. No tools, file access or external actions."}"#)
+    let info = rpc(mut child,mut w,"thread/resume",params)?
+    let thread = member(info,"thread")
+    let sandbox = member(info,"sandbox")
+    if field(thread,"id") != m.id || field(thread,"forkedFromId") != m.parent ||
+        !saved(thread,cwd) ||
+        field(info,"modelProvider") != "openai" || field(info,"model") != "gpt-6.3-astra" ||
+        field(info,"serviceTier") != "default" || field(info,"reasoningEffort") != "medium" ||
+        field(info,"approvalPolicy") != "never" || field(sandbox,"type") != "readOnly" ||
+        member(sandbox,"networkAccess").as_bool() != .Some(false) ||
+        latest(mut child,mut w,m.id)? != m.cutoff { fail Failure {} }
+}
+
+priv fn finish(mut child: std.sys.IoChild, mut w: Wire, thread: str, turn: str)
+    needs { std.sys.Clock } fails { Failure } {
+    loop {
+        let event = receive(mut child,mut w)?
+        if event.get_view("id") is .Some(_) || event.get_view("error") is .Some(_) { fail Failure {} }
+        let name = field(event,"method")
+        let data = member(event,"params")
+        if name == "error" && field(data,"threadId") == thread && field(data,"turnId") == turn &&
+            member(data,"willRetry").as_bool() == .Some(true) { continue }
+        if name == "error" || name == "model/rerouted" { fail Failure {} }
+        if name == "item/started" || name == "item/completed" {
+            let kind = field(member(data,"item"),"type")
+            if kind != "userMessage" && kind != "agentMessage" && kind != "reasoning" &&
+                kind != "contextCompaction" { fail Failure {} }
+        }
+        if name == "turn/completed" {
+            let result = member(data,"turn")
+            if field(data,"threadId") != thread || field(result,"id") != turn ||
+                field(result,"status") != "completed" { fail Failure {} }
+            return
+        }
+    }
+}
+
+priv fn run_message(mut child: std.sys.IoChild, allowed: Projects, m: Message)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let w = Wire { deadline: std.sys.Clock.now()+20_000_000_000, input: std.bytes.Bytes.new() }
+    initialize(mut child,mut w)?
+    resume(mut child,mut w,allowed,m)?
+    let payload = "{\"threadId\":\"${m.id}\",\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(m.text)},\"text_elements\":[]}],"
+    payload.push(r#""environments":[],"effort":"medium","serviceTierForTurn":"default"}"#)
+    let result = rpc(mut child,mut w,"turn/start",payload)?
+    let turn = field(member(result,"turn"),"id")
+    if !valid_id(turn) || turn == m.cutoff { fail Failure {} }
+
+    // Report acceptance, then stay attached until the new turn is saved.
+    // No further requests or retries, even after a lost acknowledgement.
+    let _ = try std.sys.Stdio.write_out("{\"id\":\"${m.id}\",\"turn\":\"$turn\"}\n")
+    w.deadline = std.sys.Clock.now()+275_000_000_000
+    finish(mut child,mut w,m.id,turn)?
+}
+
+fn continue_child(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let allowed = projects(args)?
+    let m = read_message()?
+    let child = launch(args[0],300)?
+    run_message(mut child,allowed,m) catch { e => { child.abort(); fail e } }
+    let status = child.close_exit() catch { _ => fail Failure {} }
+    if status != (.Code { code: 0 }) { fail Failure {} }
+}

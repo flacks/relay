@@ -1,0 +1,424 @@
+namespace page
+
+@derive(std.Json)
+struct CodexThread {
+    id: str = ""
+    title: str = ""
+    project: str = ""
+    updated: u64 = 0
+    parent: str = ""
+}
+
+@derive(std.Json)
+struct CodexTurn {
+    id: str
+    user: str = ""
+    assistant: str = ""
+    completed: bool = false
+}
+
+@derive(std.Json)
+priv struct CodexThreads { threads: Vec<CodexThread>, more: bool = false }
+
+@derive(std.Json)
+priv struct CodexTurns { id: str, turns: Vec<CodexTurn>, token: str = "", more: bool = false }
+
+// Private history exists only for the lifetime of this picker. Keep the
+// sequence across closes so an old response can never populate a new dialog.
+struct CodexPicker {
+    view: str = ""
+    sequence: u64 = 0
+    pending: str = ""
+    threads: Vec<CodexThread> = []
+    search: str = ""
+    project: str = ""
+    thread: CodexThread = CodexThread {}
+    turns: Vec<CodexTurn> = []
+    moreThreads: bool = false
+    moreTurns: bool = false
+    draft: str = ""
+    sent: str = ""
+    cutoff: u64 = 0
+    token: str = ""
+}
+
+priv fn thread_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let parts = id.split("-")
+    parts.len() == 5 && hex_id(parts[0],8) && hex_id(parts[1],4) &&
+        hex_id(parts[2],4) && hex_id(parts[3],4) && hex_id(parts[4],12)
+}
+
+priv fn session_time(at: u64) -> str {
+    if at == 0 || at > 9223372036 { return "" }
+    let stamp = std.time.Timestamp { ns:(at*1000000000).to_i64() }
+    std.time.format_civil(std.time.utc(stamp),"%d %b %Y · %H:%M UTC")
+}
+
+priv fn session_title(t: CodexThread) -> str {
+    if t.title.trim().is_empty() { "Untitled session" } else { esc(t.title) }
+}
+
+priv fn session_project(t: CodexThread) -> str {
+    if t.project.is_empty() { "No project" } else { esc(t.project) }
+}
+
+priv fn codex_matches(d: CodexPicker,mut out: Vec<Command>) {
+    let query = std.text.lower(d.search.trim())
+    let body = ""
+    let n = 0u64
+    for i in 0..d.threads.len() {
+        let t = d.threads[i]
+        if !d.project.is_empty() && d.project != t.project { continue }
+        if !query.is_empty() && !std.text.lower("${t.project} ${t.title} ${t.id}").contains(query) { continue }
+        let fork = if t.parent.is_empty() { "" } else { ico("fork") }
+        let label = "<span class=\"codex-meta\"><strong>$fork${session_project(t)}</strong>${session_time(t.updated)}</span><span class=\"codex-title\">${session_title(t)}</span>"
+        body.push(btn("codex-thread",label,"codex-row","$i"))
+        n += 1
+    }
+    if n == 0 {
+        let what = if d.threads.is_empty() { "No saved sessions found." } else { "No sessions match these filters." }
+        body.push("<p>$what</p>")
+    }
+    let label = if d.moreThreads || !d.project.is_empty() || !query.is_empty() {
+        if n == 1 { "1 match" } else { "$n matches" }
+    } else if n == 1 { "1 session" } else { "$n sessions" }
+    text(mut out,"#codex-count",label)
+    markup(mut out,"#codex-results",move body)
+    emit(mut out,"scroll","#codex-results","0")
+}
+
+priv fn codex_list(mut d: CodexPicker,mut out: Vec<Command>) {
+    d.view = "list"
+    d.thread = CodexThread {}
+    d.turns.clear()
+    d.token = ""
+    d.sent = ""
+    d.draft = ""
+    d.pending = ""
+    let projects = Vec.new<str>()
+    for t in d.threads {
+        if !t.project.is_empty() && !projects.contains(t.project) { projects.push(t.project.clone()) }
+    }
+    projects.sort()
+    if !projects.contains(d.project) { d.project = "" }
+    let body = r#"<div class="codex-filters">
+      <input id="codex-search" type="search" aria-label="Search Codex sessions" placeholder="Find a session…" autocomplete="off" spellcheck="false">
+      <select id="codex-project" aria-label="Filter by project"><option value="">All projects</option>"#
+    for name in projects { body.push("<option value=\"${esc(name)}\">${esc(name)}</option>") }
+    let range = if d.moreThreads { "Latest ${d.threads.len()} sessions" } else { "Newest first" }
+    body.push("</select></div><div class=\"codex-meta\"><span role=\"status\" id=\"codex-count\"></span>$range</div><div id=\"codex-results\"></div>")
+    markup(mut out,"#codex-page",move body)
+    emit(mut out,"value","#codex-project",d.project)
+    emit(mut out,"value","#codex-search",d.search)
+    codex_matches(d,mut out)
+    emit(mut out,"focus","#codex-search")
+}
+
+priv fn resume_command(id: str) -> str {
+    if !thread_uuid(id) { return "" }
+    // Only the verified UUID can enter the literal command. Never interpolate
+    // the saved project name, working directory or session title.
+    "<div class=\"codex-command\"><label for=\"codex-resume\">Resume in a terminal</label>${btn("codex-select","Select command")}<textarea id=\"codex-resume\" readonly rows=\"1\" autocomplete=\"off\" spellcheck=\"false\">codex resume $id</textarea></div><p>Use the same host, user and working directory. The original session may still be active. Keep only one writer in this checkout.</p>"
+}
+
+priv fn turn_text(t: CodexTurn) -> str {
+    let body = ""
+    if !t.user.is_empty() { body.push("<span><b>You</b> ${esc(t.user)}</span>") }
+    if !t.assistant.is_empty() { body.push("<span><b>Codex</b> ${esc(t.assistant)}</span>") }
+    if body.is_empty() { body = "<span>No message preview</span>" }
+    body
+}
+
+priv fn session_heading(t: CodexThread) -> str {
+    "<div class=\"codex-heading\"><strong>${session_project(t)}</strong><span dir=\"auto\">${session_title(t)}</span></div>"
+}
+
+priv fn codex_turns(mut d: CodexPicker,mut out: Vec<Command>) {
+    d.view = "turns"
+    let body = session_heading(d.thread)
+    if !d.sent.is_empty() && !d.turns.is_empty() && d.turns[0].completed {
+        for t in d.turns { if t.id == d.sent && t.completed { d.sent = ""; break } }
+    }
+    if d.sent.is_empty() { body.push(resume_command(d.thread.id)) }
+    else {
+        d.token = ""
+        body.push("<p>Completion unconfirmed. Keep the fork closed in other clients and refresh to check again.</p>")
+    }
+    let range = if d.moreTurns { "Latest ${d.turns.len()} turns" } else { "Newest first" }
+    body.push("<div class=\"codex-meta\"><strong>Saved turns</strong>$range</div>")
+    if d.token.is_empty() { body.push("<p>View only · No fork is available.</p>") }
+    else { body.push("<p>Choose a completed turn to preview a private fork.</p>") }
+    for i in 0..d.turns.len() {
+        let t = d.turns[i]
+        let available = t.completed && thread_uuid(t.id) && !d.token.is_empty()
+        let disabled = if available { "" } else { " disabled" }
+        let label = if !t.completed { "Incomplete" } else if available { "Preview fork →" } else { "View only" }
+        let turn = if i == 0 { "Latest turn" } else if i == 1 { "Previous turn" } else { "$i turns earlier" }
+        body.push("<button class=\"codex-row codex-turn\" data-do=\"codex-turn\" data-id=\"$i\"$disabled><span class=\"codex-meta\">$turn<strong>$label</strong></span>${turn_text(t)}</button>")
+    }
+    if d.turns.is_empty() { body.push("<p>No saved turns found.</p>") }
+    markup(mut out,"#codex-page",move body)
+}
+
+priv fn codex_confirmation(d: CodexPicker) -> str {
+    let body = session_heading(d.thread)
+    let later = if d.cutoff == 0 { "This is the latest saved turn." }
+        else if d.cutoff == 1 { "The newer turn stays out." }
+        else { "${d.cutoff} newer turns stay out." }
+    body.push("<h3>Fork through this turn?</h3><p>Copy saved context through the selected turn, including tool output. $later</p>")
+    body.push("<div class=\"codex-cutoff\">${turn_text(d.turns[d.cutoff])}</div>")
+    body.push("<p>The original session stays intact. Both sessions use the same checkout. No new branch, model request or worker start.</p>")
+    body.push(btn("codex-confirm","Create private fork","primary"))
+    body
+}
+
+priv fn message_valid(d: CodexPicker) -> bool {
+    !d.draft.trim().is_empty() && d.draft.len() <= 4096 && !d.draft.contains("\u{0}") && !d.token.is_empty()
+}
+
+priv fn message_limit(d: CodexPicker,mut out: Vec<Command>) {
+    let n = d.draft.len()
+    text(mut out,"#codex-size","$n/4096 bytes")
+    toggle(mut out,"#codex-size","removed",n > 4096)
+    flag(mut out,"#codex [data-do=codex-preview]","disabled",!message_valid(d))
+}
+
+priv fn child_page(mut d: CodexPicker,mut out: Vec<Command>) {
+    d.view = "done"
+    let body = "<h3>Private fork created</h3>${session_heading(d.thread)}<p>The original is unchanged. This fork uses the same checkout.</p>"
+    if !d.token.is_empty() {
+        body.push(r#"<label for="codex-message">One message to this fork</label>
+          <textarea id="codex-message" rows="3" autocomplete="off" placeholder="Ask a read-only question…"></textarea>
+          <div class="codex-compose"><small id="codex-size"></small><button data-do="codex-preview">Preview message</button></div>"#)
+    }
+    body.push(resume_command(d.thread.id))
+    markup(mut out,"#codex-page",move body)
+    if !d.token.is_empty() {
+        emit(mut out,"value","#codex-message",d.draft)
+        message_limit(d,mut out)
+    }
+}
+
+priv fn preview_message(d: CodexPicker) -> str {
+    let body = session_heading(d.thread)
+    body.push("<h3>Send one message to this fork?</h3><p><strong>GPT‑6.3 Astra · read-only</strong></p>")
+    body.push("<div class=\"codex-cutoff\">${esc(d.draft)}</div>")
+    body.push("<p>OpenAI receives the inherited context and your message. This uses your personal Codex allowance. Keep this thread closed in other clients.</p>")
+    body.push(btn("codex-send","Send to OpenAI","primary"))
+    body
+}
+
+priv fn codex_controls(d: CodexPicker,mut out: Vec<Command>) {
+    let confirm = d.view == "confirm"
+    let back = "#codex [data-do=codex-back]"
+    let reload = "#codex [data-do=codex-refresh]"
+    let sending = d.view == "fork" || d.view == "send"
+    text(mut out,back,if confirm { "Turns" } else if d.view == "message" { "Edit message" } else { "Sessions" })
+    flag(mut out,back,"hidden",d.view == "list" || sending)
+    flag(mut out,reload,"hidden",confirm || sending || d.view == "done" || d.view == "message")
+    flag(mut out,reload,"disabled",!d.pending.is_empty())
+    emit(mut out,"scroll","#codex-page","0")
+}
+
+priv fn codex_request(mut d: CodexPicker,op: str,mut out: Vec<Command>) {
+    d.sequence += 1
+    d.pending = "codex:$op:${d.sequence}"
+    d.view = op.clone()
+    let payload = std.json.object()
+    payload.push("op",encode_text(op))
+    if op != "list" { payload.push("id",encode_text(d.thread.id)) }
+    if op == "fork" {
+        payload.push("turn",encode_text(d.turns[d.cutoff].id))
+        payload.push("token",encode_text(d.token))
+    }
+    if op == "send" {
+        payload.push("text",encode_text(d.draft))
+        payload.push("token",encode_text(d.token))
+        d.draft = ""
+    }
+    d.token = ""
+    d.turns.clear()
+    let message = if op == "send" { "Sending to OpenAI… Closing this window won’t cancel the request." }
+        else if op == "fork" { "Creating a private fork… Closing this window won’t cancel it." }
+        else if op == "list" { "Loading saved sessions…" } else { "Loading saved turns…" }
+    markup(mut out,"#codex-page","<p role=\"status\">$message</p>")
+    request(mut out,d.pending,"codex",payload.finish().encode())
+}
+
+priv fn codex_result(mut d: CodexPicker,data:[u8],mut out: Vec<Command>) -> bool {
+    if d.view == "list" {
+        let result = std.json.decode_bytes<CodexThreads>(data) catch { _ => return false }
+        let sessions = Vec.new<CodexThread>()
+        for t in result.threads {
+            if thread_uuid(t.id) { sessions.push(t.clone()) }
+        }
+        sessions.sort_by(|a: CodexThread,b: CodexThread| -> std.Ordering { b.updated.cmp(a.updated) })
+        d.moreThreads = result.more
+        d.threads = sessions
+        codex_list(mut d,mut out)
+        return true
+    }
+    if d.view == "turns" {
+        let r = std.json.decode_bytes<CodexTurns>(data) catch { _ => return false }
+        if r.id != d.thread.id { return false }
+        d.moreTurns = r.more
+        d.turns = r.turns.clone()
+        if hex_id(r.token,64) { d.token = r.token.clone() }
+        codex_turns(mut d,mut out)
+        return true
+    }
+    let receipt = reply(data)
+    if d.view == "send" {
+        let turn = string(receipt,"turn")
+        if string(receipt,"id") != d.thread.id || !thread_uuid(turn) { return false }
+        d.view = "started"
+        d.sent = turn
+        markup(mut out,"#codex-page","<h3>Turn started</h3>${session_heading(d.thread)}<p>Choose Refresh to check the response. Keep this fork closed in other clients until it finishes.</p>")
+        return true
+    }
+    if d.view != "fork" { return false }
+    let child = string(receipt,"id")
+    if !thread_uuid(child) || child == d.thread.id || string(receipt,"parent") != d.thread.id { return false }
+    let token = string(receipt,"token")
+    if hex_id(token,64) { d.token = token }
+    d.thread.parent = d.thread.id.clone()
+    d.thread.id = child
+    child_page(mut d,mut out)
+    true
+}
+
+priv fn codex_reply(mut d: CodexPicker,e: Signal,data:[u8],mut out: Vec<Command>) {
+    d.pending = ""
+    if ok(e) && codex_result(mut d,data,mut out) { return }
+    let message = if e.status >= 400 && e.status < 500 { problem(data) }
+        else if d.view == "send" { "Send unconfirmed. Refresh to check the session before sending anything else. Relay won’t retry." }
+        else if d.view == "fork" { "Fork unconfirmed. Refresh sessions and check for a new fork before trying again." }
+        else { "Couldn’t load Codex history. Refresh to try again." }
+    if d.view == "fork" { d.view = "list" }
+    if d.view == "send" { d.view = "started"; d.sent = "unknown" }
+    markup(mut out,"#codex-page","<p role=\"alert\">${esc(message)}</p>")
+}
+
+fn codex_event(mut d: CodexPicker,enabled: bool,e: Signal,data:[u8],mut out: Vec<Command>) -> bool {
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    if action == "codex" {
+        if !enabled || e.modal || !d.view.is_empty() { return true }
+        emit(mut out,"append","body",r#"<dialog id="codex" aria-labelledby="codex-title">
+          <div class="codex-bar"><h2 id="codex-title">Codex sessions</h2>
+            <button data-do="codex-close" aria-label="Close" title="Close"></button></div>
+          <div class="codex-nav"><button data-do="codex-back" hidden>Sessions</button>
+            <button data-do="codex-refresh">Refresh</button></div>
+          <div id="codex-page" tabindex="-1"></div>
+        </dialog>"#)
+        markup(mut out,"#codex [data-do=codex-close]",ico("close"))
+        emit(mut out,"open","#codex")
+        codex_request(mut d,"list",mut out)
+    } else if d.view.is_empty() { return false }
+    else if action == "codex-close" { emit(mut out,"close","#codex"); return true }
+    else if e.op == "close" && e.id == "codex" {
+        emit(mut out,"detach","#codex")
+        d = CodexPicker { sequence:d.sequence }
+        return true
+    } else if !e.modal || !enabled { return false }
+    else if e.op == "response" && !d.pending.is_empty() && e.id == d.pending {
+        codex_reply(mut d,e,data,mut out)
+    } else if action == "codex-back" && d.view != "fork" && d.view != "send" {
+        if d.view == "message" { child_page(mut d,mut out) }
+        else if d.view == "confirm" { codex_turns(mut d,mut out) }
+        else { codex_list(mut d,mut out) }
+    } else if !d.pending.is_empty() { return false }
+    else if action == "codex-refresh" && (d.view == "list" || d.view == "turns" || d.view == "started") {
+        let op = if d.view == "list" { "list" } else { "turns" }
+        codex_request(mut d,op,mut out)
+    } else if (e.op == "input" && e.id == "codex-search") || (e.op == "change" && e.id == "codex-project") {
+        if d.view != "list" { return true }
+        if e.id == "codex-search" { d.search = e.value.clone() } else { d.project = e.value.clone() }
+        codex_matches(d,mut out)
+        return true
+    } else if e.op == "input" && e.id == "codex-message" && d.view == "done" {
+        d.draft = e.value.clone()
+        message_limit(d,mut out)
+        return true
+    } else if action == "codex-preview" && d.view == "done" && message_valid(d) {
+        d.view = "message"
+        markup(mut out,"#codex-page",preview_message(d))
+    } else if action == "codex-send" && d.view == "message" && message_valid(d) {
+        codex_request(mut d,"send",mut out)
+    } else if action == "codex-select" && (d.view == "turns" || d.view == "done") {
+        emit(mut out,"focus","#codex-resume")
+        // The command has a fixed ASCII prefix and a canonical UUID.
+        emit(mut out,"select","#codex-resume","0","${"codex resume ".len()+36}")
+        return true
+    } else if action == "codex-thread" && d.view == "list" {
+        let i = std.num.parse_u64(field(e.meta,"id")) catch { _ => return true }
+        if i >= d.threads.len() { return true }
+        d.thread = d.threads[i].clone()
+        codex_request(mut d,"turns",mut out)
+    } else if action == "codex-turn" && d.view == "turns" && !d.token.is_empty() {
+        let i = std.num.parse_u64(field(e.meta,"id")) catch { _ => return true }
+        if i >= d.turns.len() || !d.turns[i].completed || !thread_uuid(d.turns[i].id) { return true }
+        d.cutoff = i
+        d.view = "confirm"
+        markup(mut out,"#codex-page",codex_confirmation(d))
+    } else if action == "codex-confirm" && d.view == "confirm" && !d.token.is_empty() {
+        codex_request(mut d,"fork",mut out)
+    } else { return false }
+    codex_controls(d,mut out)
+    if d.view != "list" && d.pending.is_empty() { emit(mut out,"focus","#codex-page") }
+    true
+}
+
+test "Codex history requires a visible picker and late replies cannot reopen it" {
+    let d = CodexPicker {}
+    let out = Vec.new<Command>()
+    let click = Signal {op:"click"}
+    click.meta.insert("do","codex")
+    assert codex_event(mut d,false,click,[],mut out) && out.is_empty()
+    assert codex_event(mut d,true,click,[],mut out) && d.pending == "codex:list:1"
+    let late = Signal {op:"response",id:d.pending.clone(),status:200,modal:true}
+    d.search = "private"
+    assert codex_event(mut d,true,Signal {op:"close",id:"codex"},[],mut out)
+    assert d.view.is_empty() && d.search.is_empty()
+    assert codex_event(mut d,true,click,[],mut out)
+    let _ = codex_event(mut d,true,late,[],mut out)
+    assert d.pending == "codex:list:2" && d.threads.is_empty()
+    assert resume_command("not-a-uuid").is_empty()
+    assert session_title(CodexThread {title:"<img>"}) == "&lt;img&gt;"
+}
+
+test "personal Codex fork and message consume separate confirmations exactly once" {
+    let t = "11111111-0000-0000-0000-000000000000"
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let d = CodexPicker { view:"turns",thread:CodexThread {id:t.clone()},token:token.clone(),
+        turns:[CodexTurn { id:t.clone(),user:"Question" }] }
+    let click = Signal {op:"click",modal:true}
+    click.meta.insert("do","codex-turn")
+    click.meta.insert("id","0")
+    let out = Vec.new<Command>()
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.view == "turns"
+    d.turns[0].completed = true
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.view == "confirm" && d.pending.is_empty()
+    click.meta.insert("do","codex-confirm")
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.view == "fork" && d.token.is_empty() && d.pending == "codex:fork:1"
+    let result = r#"{"parent":"11111111-0000-0000-0000-000000000000","id":"22222222-0000-0000-0000-000000000000","token":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+    let _ = codex_event(mut d,true,Signal {op:"response",id:"codex:fork:1",status:200,modal:true},std.bytes.of_str(result),mut out)
+    assert d.view == "done" && d.token != token
+    d.draft = "Check the earlier decision."
+    click.meta.insert("do","codex-send")
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.pending.is_empty()
+    click.meta.insert("do","codex-preview")
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.view == "message" && d.pending.is_empty()
+    click.meta.insert("do","codex-send")
+    let _ = codex_event(mut d,true,click,[],mut out)
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.pending == "codex:send:2" && d.token.is_empty() && d.draft.is_empty()
+    let _ = codex_event(mut d,true,Signal {op:"response",id:"codex:send:2",modal:true},[],mut out)
+    let _ = codex_event(mut d,true,click,[],mut out)
+    assert d.pending.is_empty() && d.sequence == 2
+}

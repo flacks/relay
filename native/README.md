@@ -445,6 +445,23 @@ Codex route with an unavailable client stays unavailable. Offline simulation
 does not require the client. The wire tests use disposable sockets and
 scripted responses, with no sign-in or model requests.
 
+### Personal Codex handoff
+
+This optional integration requires a private, single-user board. Anyone with board access can read the selected projects' titles and message excerpts and create forks. Enabling the second socket also lets that person spend the Codex user's model allowance. Leave both unset on a shared board.
+
+The release includes `relay-personal`. Run it under the account that owns the sessions, behind a Unix socket restricted to the board. Accept one connection per process with stdin and stdout on the socket. Use absolute paths and an exact list of project labels and working directories. Example service commands follow.
+
+~~~text
+relay-personal /opt/bin/codex Example /work/example
+relay-personal send /opt/bin/codex Example /work/example
+~~~
+
+Set `RELAY_PERSONAL_SOCKET` to the first listener's path. This helper needs no network. Give only the second listener a provider connection and set `RELAY_PERSONAL_SEND_SOCKET` to its path if you want to allow a first message. Keep both separate from the board worker's `RELAY_CODEX_SOCKET`. Keep the original absolute `CODEX_HOME` and the indexed sessions there. Hide personal and project configuration, hooks, plugins, skills and checkouts inside each service. Mask the user's config with an empty file inside the service mount namespace. Even a fork can start configured MCP servers. Keep requests, responses and provider diagnostics out of logs.
+
+The browser calls `POST /api/codex` on demand. The history helper checks exact directories and returns recent metadata or bounded excerpts. The board holds random, single-use confirmations in memory for ten minutes. A fork binds the source and a completed turn. A separate send binds the new child, its parent and its saved tip. The sender checks the tip around resume and checks the provider, model, effort, tier and read-only policy before submitting the message. It acknowledges the started turn and waits for completion for up to 275 seconds. A lost reply never causes an automatic resubmission.
+
+These checks cannot lock out a second, independent Codex process. Leave the new child closed elsewhere during the handoff. The helper uses the Codex 0.179 app-server protocol. A personal fork stays in Codex's session store. Relay's SQLite database and the dedicated worker login stay independent.
+
 ## Strata, SubQ, local embeddings and memory
 
 ```sh

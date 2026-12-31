@@ -1,0 +1,223 @@
+namespace personal
+
+@derive(std.Json)
+struct Thread { id: str, title: str, project: str, updated: u64, parent: str }
+
+@derive(std.Json)
+struct Turn { id: str, user: str = "", assistant: str = "", completed: bool = false }
+
+priv fn excerpt(s: str, limit: u64) -> str {
+    let result = ""
+    for c in s.chars() {
+        if c < 32 && c != 10 && c != 9 || c >= 127 && c <= 159 ||
+            c >= 8232 && c <= 8238 || c >= 8294 && c <= 8297 { continue }
+        let part = std.text.from_scalar(c)
+        if result.len() + part.len() > limit {
+            let end = result.floor_char_boundary(limit-3)
+            return "${result[0..end]}…"
+        }
+        result.push(part)
+    }
+    result.trim()
+}
+
+fn saved(thread: std.json.Value, cwd: str) -> bool {
+    let source = field(thread,"source")
+    let state = field(member(thread,"status"),"type")
+    valid_id(field(thread,"id")) && field(thread,"cwd") == cwd &&
+        (source == "cli" || source == "vscode" || source == "appServer") &&
+        (state == "idle" || state == "notLoaded") &&
+        member(thread,"ephemeral").as_bool() == .Some(false) &&
+        member(thread,"parentThreadId").is_null() && member(thread,"attachedToThreadId").is_null()
+}
+
+priv fn entry(v: std.json.Value, project: str) -> Thread fails { Failure } {
+    let id = field(v,"id")
+    let parent = field(v,"forkedFromId")
+    if !member(v,"forkedFromId").is_null() && (!valid_id(parent) || parent == id) { fail Failure {} }
+    let .Some(updated) = member(v,"updatedAt").as_u64() else { fail Failure {} }
+    let title = excerpt(field(v,"name"),160)
+    if title.is_empty() { title = excerpt(field(v,"preview"),160) }
+    if title.is_empty() { title = "Untitled session" }
+    Thread { id, project: project.clone(), title, updated, parent }
+}
+
+priv fn more(page: std.json.Value) -> bool { !member(page,"nextCursor").is_null() }
+
+fn sessions(mut child: std.sys.IoChild, mut w: Wire, p: Projects, selected: str) -> (Vec<Thread>,bool)
+    needs { std.sys.Clock } fails { Failure } {
+    let args = r#"{"archived":false,"useStateDbOnly":true,"sourceKinds":["cli","vscode","appServer"],"modelProviders":[],"limit":50,"sortKey":"updated_at","sortDirection":"desc","cwd":"#
+    args.push(std.json.encode(p.paths))
+    if !selected.is_empty() { args.push(",\"includedThreadIds\":[\"$selected\"]") }
+    args.push("}")
+    let page = rpc(mut child,mut w,"thread/list",args)?
+    let .List { items } = member(page,"data") else { fail Failure {} }
+    if items.len() > 50 { fail Failure {} }
+    let rows = Vec.new<Thread>()
+    let ids = std.Set.new<str>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let id = field(row,"id")
+        let cwd = field(row,"cwd")
+        if !p.paths.contains(cwd) || !saved(row,cwd) || (!selected.is_empty() && id != selected) { continue }
+        if !ids.insert(id.clone()) { fail Failure {} }
+        // State DB list rows can omit forkedFromId even for native forks.
+        // Read only metadata and recheck identity before exposing the title.
+        let info = rpc(mut child,mut w,"thread/read","{\"threadId\":\"$id\",\"includeTurns\":false}")?
+        let t = member(info,"thread")
+        if field(t,"id") != id || !saved(t,cwd) { fail Failure {} }
+        for j in 0..p.paths.len() {
+            if p.paths[j] == cwd { rows.push(entry(t,p.labels[j])?) }
+        }
+    }
+    (rows,more(page))
+}
+
+priv fn visible_parents(mut rows: Vec<Thread>) {
+    for i in 0..rows.len() {
+        if rows[i].parent.is_empty() { continue }
+        let visible = false
+        for row in rows {
+            if row.id == rows[i].parent && row.project == rows[i].project { visible = true }
+        }
+        if !visible { rows[i].parent = "" }
+    }
+}
+
+priv fn append_text(mut out: str, text: str) {
+    if text.is_empty() || out.len() >= 1500 { return }
+    if !out.is_empty() { out.push("\n") }
+    out.push(excerpt(text,1500))
+    if out.len() > 1500 { out = excerpt(out,1500) }
+}
+
+priv fn turn_view(v: std.json.Value) -> Turn fails { Failure } {
+    let id = field(v,"id")
+    let status = field(v,"status")
+    if !valid_id(id) || !(status == "completed" || status == "failed" || status == "interrupted" ||
+        status == "inProgress") { fail Failure {} }
+    let turn = Turn { id, completed: status == "completed" && member(v,"error").is_null() }
+    let .List { items } = member(v,"items") else { fail Failure {} }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        match field(item,"type") {
+            "userMessage" => {
+                let .List { items: parts } = member(item,"content") else { fail Failure {} }
+                for j in 0..parts.len() {
+                    let part = parts.get(j)
+                    if field(part,"type") == "text" { append_text(mut turn.user,field(part,"text")) }
+                }
+            },
+            "agentMessage" => {
+                let phase = member(item,"phase")
+                if phase.is_null() || phase.as_str() == .Some("final_answer") || phase.as_str() == .Some("finalAnswer") {
+                    append_text(mut turn.assistant,field(item,"text"))
+                }
+            },
+            _ => ()
+        }
+    }
+    turn
+}
+
+priv fn fork_result(v: std.json.Value, parent: str, cwd: str) -> str fails { Failure } {
+    let t = member(v,"thread")
+    let id = field(t,"id")
+    if !saved(t,cwd) || field(t,"forkedFromId") != parent || id == parent { fail Failure {} }
+    id
+}
+
+// A successful fork must have a saved, completed tip. Check it again
+// before using the child to distinguish the fork from later conversation.
+fn latest(mut child: std.sys.IoChild, mut w: Wire, id: str) -> str
+    needs { std.sys.Clock } fails { Failure } {
+    if !valid_id(id) { fail Failure {} }
+    let params = "{\"threadId\":\"$id\",\"limit\":1,\"itemsView\":\"notLoaded\",\"sortDirection\":\"desc\"}"
+    let page = rpc(mut child,mut w,"thread/turns/list",params)?
+    let .List { items } = member(page,"data") else { fail Failure {} }
+    if items.len() != 1 { fail Failure {} }
+    let tip = items.get(0)
+    let turn = field(tip,"id")
+    if !valid_id(turn) || field(tip,"status") != "completed" || !member(tip,"error").is_null() { fail Failure {} }
+    turn
+}
+
+fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) -> str
+    needs { std.sys.Clock } fails { Failure } {
+    let (rows,has_more) = sessions(mut child,mut w,p,job.id)?
+    if job.op == "list" {
+        visible_parents(mut rows)
+        return "{\"threads\":${std.json.encode(rows)},\"more\":$has_more}"
+    }
+    if rows.len() != 1 || rows[0].id != job.id { fail Failure {} }
+    let id = job.id
+    let params = "{\"threadId\":\"$id\",\"limit\":12,\"itemsView\":\"summary\",\"sortDirection\":\"desc\"}"
+    let page = rpc(mut child,mut w,"thread/turns/list",params)?
+    let .List { items } = member(page,"data") else { fail Failure {} }
+    if items.len() > 12 { fail Failure {} }
+    let turns = Vec.new<Turn>()
+    let seen = std.Set.new<str>()
+    let confirmed = false
+    for i in 0..items.len() {
+        let t = turn_view(items.get(i))?
+        if !seen.insert(t.id.clone()) { fail Failure {} }
+        if t.id == job.turn && t.completed { confirmed = true }
+        turns.push(t)
+    }
+    if job.op == "turns" {
+        return "{\"id\":\"$id\",\"turns\":${std.json.encode(turns)},\"more\":${more(page)}}"
+    }
+    if job.op != "fork" || !confirmed { fail Failure {} }
+    // Fork once through exactly the displayed completed turn. Never start
+    // or resume a turn, including on the new child.
+    let cwd = ""
+    for j in 0..p.paths.len() {
+        if p.labels[j] == rows[0].project { cwd = p.paths[j].clone() }
+    }
+    if cwd.is_empty() { fail Failure {} }
+    let args = "{\"threadId\":\"$id\",\"lastTurnId\":\"${job.turn}\",\"cwd\":${std.json.encode(cwd)},"
+    args.push(r#""sandbox":"read-only","approvalPolicy":"never","ephemeral":false,"excludeTurns":true,"deferGoalContinuation":true,"useSearchMcp":false}"#)
+    let fork = fork_result(rpc(mut child,mut w,"thread/fork",args)?,id,cwd)?
+    let cutoff = latest(mut child,mut w,fork)?
+    if cutoff != job.turn { fail Failure {} }
+    "{\"id\":\"$fork\",\"parent\":\"$id\",\"cutoff\":\"$cutoff\"}"
+}
+
+test "turn summaries expose message text only" {
+    let data = std.json.Value.parse(r#"{"id":"12345678-abcd-1234-aaaa-123456789abc","status":"completed","items":[
+        {"type":"userMessage","content":[{"type":"text","text":"ask"},{"type":"image","text":"hidden"}]},
+        {"type":"agentMessage","phase":"commentary","text":"hidden"},
+        {"type":"reasoning","text":"hidden"},{"type":"commandExecution","text":"hidden"},
+        {"type":"agentMessage","phase":"final_answer","text":"done"}]}"#)?
+    let turn = turn_view(data)?
+    assert turn.completed && turn.user == "ask" && turn.assistant == "done"
+    assert excerpt("abc🌙x",7) == "abc…"
+}
+
+test "a fork cannot link to another project or expose an unlisted parent" {
+    let a = Thread { id:"a", project:"One", parent:"", title:"", updated:1 }
+    let b = Thread { id:"b", project:"Two", parent:"a", title:"", updated:2 }
+    let c = Thread { id:"c", project:"One", parent:"a", title:"", updated:3 }
+    let rows: Vec<Thread> = [a,b,c]
+    visible_parents(mut rows)
+    assert rows[1].parent.is_empty() && rows[2].parent == "a"
+}
+
+test "fork acknowledgements require an independent, saved child in the exact directory" {
+    let parent = "12345678-abcd-1234-aaaa-123456789abc"
+    let id = "12345678-abcd-1234-aaaa-123456789def"
+    let raw = r#"{"thread":{"id":"12345678-abcd-1234-aaaa-123456789def","forkedFromId":"12345678-abcd-1234-aaaa-123456789abc","cwd":"/example","status":{"type":"idle"},"source":"appServer","ephemeral":false}}"#
+    assert fork_result(std.json.Value.parse(raw)?,parent,"/example")? == id
+    for changed in [raw.replace(id,parent),raw.replace(parent,id),raw.replace("/example","/example-copy"),
+        raw.replace("idle","active"),raw.replace("false","true"),raw.replace("appServer","unknown")] {
+        assert (try fork_result(std.json.Value.parse(changed)?,parent,"/example")).is_err()
+    }
+}
+
+test "failed, partial or interrupted turns do not qualify as saved checkpoints" {
+    let raw = r#"{"id":"12345678-abcd-1234-aaaa-123456789def","status":"completed","items":[],"error":null}"#
+    for changed in [raw.replace("completed","interrupted"), raw.replace("completed","failed"),
+        raw.replace("completed","inProgress"),raw.replace("null","{}")] {
+        assert !turn_view(std.json.Value.parse(changed)?)?.completed
+    }
+}

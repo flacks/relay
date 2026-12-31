@@ -32,7 +32,7 @@ fn json_type(value: str) -> bool {
 // come from a JSON field or a portion of a user-supplied path.
 fn post_routes() -> Vec<(str,str)> {
     [
-        ("/api/action","action"), ("/api/cli","cli"),
+        ("/api/action","action"), ("/api/cli","cli"), ("/api/codex","codex"),
         ("/api/integration","integration"), ("/api/refresh","refresh"), ("/api/rebase","rebase"),
         ("/api/history","history"), ("/api/lesson-guides","lesson-guides"),
         ("/api/reviews","reviews"), ("/api/guides","guides"),
@@ -122,8 +122,35 @@ fn rebase_call(request: RebaseIntent) -> Call fails { BadView } {
     Call { op: "rebase", task_id, rev, body: std.json.encode(request) }
 }
 
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+enum CodexIntent {
+    List {},
+    Turns { id: str },
+    Fork { id: str, turn: str, token: str },
+    Send { id: str, text: str, token: str },
+}
+
+fn codex_id(id: str) -> bool {
+    let parts = std.text.split(id,"-")
+    parts.len()==5 && route_hex(parts[0],8) && route_hex(parts[1],4) && route_hex(parts[2],4) &&
+        route_hex(parts[3],4) && route_hex(parts[4],12)
+}
+
 priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadView } {
     match op {
+        "codex" => {
+            let req = std.json.decode<CodexIntent>(body) catch { _ => fail BadView {} }
+            let valid = match req {
+                .List {} => true,
+                .Turns { id } => codex_id(id),
+                .Fork { id, turn, token } => codex_id(id) && codex_id(turn) && route_hex(token,64),
+                .Send { id, text, token } => codex_id(id) && route_hex(token,64) &&
+                    !text.trim().is_empty() && text.len() <= 4096 && !text.contains("\u{0}"),
+            }
+            if !valid { fail BadView { reason: "Choose a saved Codex session and a completed turn." } }
+            Call { op: "codex", body: std.json.encode(req) }
+        }
         "cli" => cli_call(body)?,
         "rebase" => {
             let req = std.json.decode<RebaseIntent>(body) catch {
@@ -192,7 +219,7 @@ fn dispatch(req: http.Request, authority: str) -> http.Response needs { Backend 
         let (route, op) = routes[index]
         if route != path { return reject(400) }
         let exact = target == path
-        if (op == "matrix" || checkout_operation(op)) && (origin is .None || !exact) { return reject(403) }
+        if (op == "matrix" || op == "codex" || checkout_operation(op)) && (origin is .None || !exact) { return reject(403) }
         let marker = single(req, "X-Relay") catch { _ => return reject(400) }
         let mime = single(req, "Content-Type") catch { _ => return reject(400) }
         let limit: u64 = match path {

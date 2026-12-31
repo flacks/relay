@@ -22,6 +22,114 @@ ROOT = Path(__file__).resolve().parent
 
 
 class NativeHost(unittest.TestCase):
+    def test_codex_disabled_without_socket(self):
+        self.start()
+        self.assertFalse(self.api("settings")["codex"])
+        self.api("codex", {"op": "list"}, 409)
+
+    def test_personal_sessions_require_distinct_single_use_confirmations(self):
+        source, child, turn, newer = [
+            f"01234567-89ab-7000-8000-{n:012d}" for n in range(4)
+        ]
+        session = {
+            "id": source,
+            "project": "Test",
+            "parent": "",
+            "title": "Sample",
+            "updated": 1,
+        }
+        done = {"id": turn, "user": "Ask", "assistant": "Answer", "completed": True}
+        page = {"id": source, "turns": [done, dict(done, id=newer, completed=False)]}
+        sockets = []
+        for key in ("RELAY_PERSONAL_SOCKET", "RELAY_PERSONAL_SEND_SOCKET"):
+            s = self.enterContext(socket.socket(socket.AF_UNIX))
+            self.env[key] = str(self.base / key)
+            s.bind(self.env[key])
+            s.listen()
+            s.settimeout(5)
+            sockets.append(s)
+        calls = []
+
+        def reply():
+            for index, response in [
+                (0, {"threads": [dict(session, path="private")]}),
+                (0, page),
+                (0, page),
+                (0, page),
+                (0, {"id": child, "parent": source, "cutoff": turn}),
+                (1, {"id": child, "turn": newer}),
+            ]:
+                with sockets[index].accept()[0] as conn, conn.makefile("rb") as f:
+                    calls.append(json.loads(f.readline()))
+                    conn.sendall(
+                        json.dumps(dict(response, private="hidden")).encode() + b"\n"
+                    )
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        self.start()
+        self.assertTrue(self.api("settings")["codex"])
+        board = self.api("board")
+        self.assertFalse(select.select(sockets, [], [], 0)[0])
+        self.assertEqual(self.http("/api/codex?x", {"op": "list"})[0], 403)
+        self.assertEqual(self.http("/api/codex", {"op": "list"}, Origin="null")[0], 403)
+        for bad in [
+            {"op": "resume"},
+            {"op": "list", "cwd": "/"},
+            {"op": "turns", "id": "x"},
+            b'{"op":"list","op":"list"}',
+        ]:
+            self.api("codex", bad, 409)
+        listing = self.api("codex", {"op": "list"})
+        self.assertEqual(listing, {"threads": [session], "more": False})
+
+        def preview():
+            data = self.api("codex", {"op": "turns", "id": source})
+            token = data.pop("token")
+            self.assertEqual(data, dict(page, more=False))
+            self.assertRegex(token, r"^[a-f0-9]{64}$")
+            return token
+
+        attempt = {
+            "op": "send",
+            "id": source,
+            "text": "Do not deliver",
+            "token": preview(),
+        }
+        self.api("codex", attempt, 409)
+        fork = {"op": "fork", "id": source, "turn": turn, "token": preview()}
+        self.api("codex", dict(fork, turn=newer), 409)
+        self.api("codex", fork, 409)
+        fork["token"] = preview()
+        result = self.api("codex", fork)
+        self.api("codex", fork, 409)
+        token = result.pop("token")
+        self.assertEqual(result, {"id": child, "parent": source})
+        self.assertNotEqual(token, fork["token"])
+        msg = {"op": "send", "id": child, "token": token, "text": "One message"}
+        self.api("codex", dict(msg, text=" "), 409)
+        self.api("codex", dict(msg, text="x" * 4097), 409)
+        self.assertEqual(self.api("codex", msg), {"id": child, "turn": newer})
+        self.api("codex", msg, 409)
+        worker.join(timeout=2)
+        self.assertEqual(
+            calls,
+            [
+                {"op": "list"},
+                *[{"op": "turns", "id": source}] * 3,
+                {"op": "fork", "id": source, "turn": turn},
+                {
+                    "op": "send",
+                    "id": child,
+                    "parent": source,
+                    "cutoff": turn,
+                    "text": "One message",
+                },
+            ],
+        )
+        self.assertFalse(select.select(sockets, [], [], 0)[0])
+        self.assertEqual(self.api("board"), board)
+
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.root = self.base / "app"

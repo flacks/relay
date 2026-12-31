@@ -38,6 +38,7 @@ BASE_FILES = [
     "test_schema.py",
     "library.blood",
     "test_rebase.py",
+    "test_personal.py",
     "test_refresh.py",
     "test_integration.py",
     "test_rebase_git.py",
@@ -85,6 +86,11 @@ ASK_FILES = ["investigation.blood", "test_ask.py"]
 PROVIDER_FILES = [
     "LICENSE",
     "native/bridge/catalog.blood",
+    "native/personal/package.blood",
+    "native/personal/main.blood",
+    "native/personal/transport.blood",
+    "native/personal/history.blood",
+    "native/personal/send.blood",
     "native/bridge/main.blood",
     "native/bridge/package.blood",
     "native/bridge/rpc.blood",
@@ -203,6 +209,7 @@ NATIVE_FILES = [
 ]
 APPLICATION_FILES = [
     "browser/board/context.blood",
+    "browser/board/codex.blood",
     "browser/board/delivery.blood",
     "browser/board/detail.blood",
     "browser/board/dialog.blood",
@@ -233,6 +240,7 @@ APPLICATION_FILES = [
     "native/host/board.blood",
     "native/host/build.sh",
     "native/host/channel.blood",
+    "native/host/codex.blood",
     "native/host/dispatch.blood",
     "native/host/git.blood",
     "native/host/integration.blood",

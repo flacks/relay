@@ -1,0 +1,99 @@
+namespace web
+
+// Never pass a provider request, credential or arbitrary RPC to this socket.
+// An open preview stores only identifiers in memory, for up to ten minutes.
+struct CodexTicket { token: str, expires: u64, thread: str, turns: Vec<str>, parent: str = "" }
+
+@derive(std.Json)
+priv struct SessionRow { id: str, project: str, title: str, parent: str, updated: u64 }
+@derive(std.Json)
+priv struct Sessions { threads: Vec<SessionRow>, more: bool = false }
+@derive(std.Json)
+priv struct TurnExcerpt { id: str, user: str, assistant: str, completed: bool }
+@derive(std.Json)
+priv struct TurnPage { id: str, turns: Vec<TurnExcerpt>, more: bool = false }
+@derive(std.Json)
+priv struct ForkResult { id: str, parent: str, cutoff: str }
+@derive(std.Json)
+priv struct StartedTurn { id: str, turn: str }
+
+priv fn issue_preview(id: str, turns: Vec<str>, parent: str) -> str
+    needs { Dispatch, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let entropy = std.sys.Random.bytes(32) catch { _ => fail unavailable() }
+    let token = std.enc.hex_str(entropy.view_of())
+    Dispatch.issue_codex(CodexTicket { token: token.clone(), expires: std.sys.Clock.now()+600_000_000_000,
+        thread: id.clone(), turns: turns.clone(), parent: parent.clone() })
+    token
+}
+
+priv fn saved_sessions(raw: str) -> std.json.Value fails { Problem } {
+    let page = std.json.decode<Sessions>(raw) catch { _ => fail unavailable() }
+    if page.threads.len() > 50 { fail unavailable() }
+    for item in page.threads {
+        if !codex_id(item.id) || (!item.parent.is_empty() && !codex_id(item.parent)) { fail unavailable() }
+    }
+    parse(std.json.encode(page))?
+}
+
+priv fn preview_turns(raw: str, id: str) -> std.json.Value
+    needs { Dispatch, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let page = std.json.decode<TurnPage>(raw) catch { _ => fail unavailable() }
+    if page.id != id || page.turns.len() > 12 { fail unavailable() }
+    let turns = Vec.new<str>()
+    for turn in page.turns {
+        if !codex_id(turn.id) { fail unavailable() }
+        if turn.completed { turns.push(turn.id.clone()) }
+    }
+    let token = if turns.is_empty() { "" } else { issue_preview(id,turns,"")? }
+    overlay(parse(std.json.encode(page))?,obj([("token",js(token))]))
+}
+
+// Only a successful fork grants one send. A history view can never mint
+// this permission, even when the viewed session is itself an older fork.
+priv fn first_message(c: Settings, id: str, intent: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let socket = setting(c,"RELAY_PERSONAL_SEND_SOCKET")
+    if !socket.starts_with("/") { fail invalid("Sending is disabled.") }
+    let expired = invalid("This handoff expired. Continue the child in Codex.")
+    let .Some(ticket) = Dispatch.take_codex(field(intent,"token")) else { fail expired }
+    if ticket.thread != id || ticket.parent.is_empty() || ticket.turns.len() != 1 ||
+        std.sys.Clock.now() >= ticket.expires { fail expired }
+    let packet = overlay(pick(intent,["op","id","text"]),obj([
+        ("parent",js(ticket.parent)),("cutoff",js(ticket.turns[0]))]))
+    let uncertain = invalid("Send not confirmed. Check the child in Codex before sending again.")
+    let .Some(raw) = bridge.checkout_request(socket,dump(packet)) else { fail uncertain }
+    let ack = std.json.decode<StartedTurn>(raw) catch { _ => fail uncertain }
+    if ack.id != id || !codex_id(ack.turn) || ack.turn == ticket.turns[0] { fail uncertain }
+    parse(std.json.encode(ack))?
+}
+
+fn codex_session(c: Settings, intent: std.json.Value) -> std.json.Value
+    needs { Dispatch, std.sys.Random, std.os.Libc, std.sys.Clock } fails { Problem } {
+    let socket = setting(c,"RELAY_PERSONAL_SOCKET")
+    if !socket.starts_with("/") { fail invalid("Personal Codex sessions are disabled.") }
+    let op = field(intent,"op")
+    let id = field(intent,"id")
+    if op == "send" { return first_message(c,id,intent)? }
+    if op == "fork" {
+        let stale = invalid("Reopen the session and choose a completed turn.")
+        let .Some(ticket) = Dispatch.take_codex(field(intent,"token")) else { fail stale }
+        if ticket.thread != id || !ticket.parent.is_empty() || !ticket.turns.contains(field(intent,"turn")) ||
+            std.sys.Clock.now() >= ticket.expires { fail stale }
+    } else if op != "list" && op != "turns" { fail unavailable() }
+    let uncertain = invalid("Fork not confirmed. Refresh the session list before trying again.")
+    let packet = dump(pick(intent,["op","id","turn"]))
+    let .Some(raw) = bridge.checkout_request(socket,packet,65537) else {
+        if op == "fork" { fail uncertain }
+        fail unavailable()
+    }
+    if op == "list" { return saved_sessions(raw)? }
+    if op == "turns" { return preview_turns(raw,id)? }
+    let child = std.json.decode<ForkResult>(raw) catch { _ => fail uncertain }
+    if !codex_id(child.id) || child.id == id || child.parent != id || child.cutoff != field(intent,"turn") {
+        fail uncertain
+    }
+    let token = if setting(c,"RELAY_PERSONAL_SEND_SOCKET").starts_with("/") {
+        issue_preview(child.id,[child.cutoff.clone()],id)?
+    } else { "" }
+    obj([("id",js(child.id)),("parent",js(id)),("token",js(token))])
+}

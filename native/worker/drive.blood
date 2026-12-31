@@ -86,7 +86,11 @@ priv fn turn_inputs(path: str, run: i64, packet: PacketRows, head: Checkpoint)
     let matched = db.query_params("SELECT 1 FROM tasks WHERE id=? AND data=? AND files=?",
         [.Int(job.id.to_i64()),bsqlite.OwnedVal.text(packet.data),bsqlite.OwnedVal.text(packet.files)])?
     if matched.len() != 1 { return ToolInputs {} }
-    ToolInputs { state: "ok", repository: repository_files(mut db,job)? }
+    let repository = repository_files(mut db,job)?
+    let _ = db.exec("COMMIT")?
+    // A corrupt snapshot is terminal. Do not redirect to another turn.
+    if verified_repository(job,repository).is_none() { fail bsqlite.Error.Mismatch }
+    ToolInputs { state: "ok", repository }
 }
 
 priv fn turn_signal() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
@@ -202,7 +206,8 @@ test "only a matching Codex model can continue a well-formed session" {
 test "preflight checks run, revision and saved head before disclosing local tool inputs" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let job = Task { id: 5, worker: "openai", model: "test", effort: "medium",
-            stage: "Working", turn: 2, rev: 3, repository: "saved" }
+            stage: "Working", turn: 2, rev: 3,
+            repository: "61a1d9fdf7a977bc50413dac56e46041427c5a0205cf535577bf0d93b622926c" }
         let head = Checkpoint { mode: "saved", model: "test", thread: "a", turn: "b", turns: 1 }
         let files = r#"{"app":"code"}"#
         let repo = r#"{ "guide": "private ✏" }"#
@@ -217,8 +222,8 @@ test "preflight checks run, revision and saved head before disclosing local tool
                 [bsqlite.OwnedVal.text(std.json.encode(job)),bsqlite.OwnedVal.text(files)])?
             let _ = db.exec("INSERT INTO events VALUES(2,5,'started'),(3,5,'started'),(4,5,'read')")?
             let _ = db.exec("INSERT INTO codex_sessions VALUES(5,'test','saved',1,'a','b')")?
-            let _ = db.exec_params("INSERT INTO repository_snapshots VALUES('other','{}'),('saved',?)",
-                [bsqlite.OwnedVal.text(repo)])?
+            let _ = db.exec_params("INSERT INTO repository_snapshots VALUES('other','{}'),(?,?)",
+                [bsqlite.OwnedVal.text(job.repository),bsqlite.OwnedVal.text(repo)])?
         }
         assert check_before_turn("/board",3,job,head)? == "ok"
         let packet = PacketRows { job: job.clone(), data: std.json.encode(job), files: files.clone() }
@@ -236,6 +241,16 @@ test "preflight checks run, revision and saved head before disclosing local tool
                       turn_inputs("/board",3,packet,moved)?,turn_inputs("/board",3,other,head)?] {
             assert stale.state == "stale" && stale.repository.is_empty()
         }
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE repository_snapshots SET files=replace(files,'private','changed')")?
+        }
+        let invalid = turn_inputs("/board",3,packet,head) catch {
+            bsqlite.Error.Mismatch => ToolInputs { state: "failed" },
+            e => fail e
+        }
+        assert invalid.state == "failed" && invalid.repository.is_empty()
         {
             let db = bsqlite.Database.open_rw("/board")?
             defer bsqlite.Database.close(move db)

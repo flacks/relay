@@ -334,19 +334,32 @@ def recent_commits(repo, tip, paths, selection=""):
     )["history"]
 
 
-def expand(state, task, files, refs, paths, originals):
-    internal = task["project"] == CODE
+def expand(state, task, files, refs, bundle, offer, **request):
+    """Build or recheck an edit preview against this task's Git checkout."""
+    fields = (
+        "id",
+        "project",
+        "sourceRev",
+        "base",
+        "scope",
+        "repository",
+        "registration",
+    )
     return _review(
         task_repository(state, task),
         "scope",
         {
-            "base": task["base"],
+            "task": {k: task[k] for k in fields if k in task},
             "files": files,
             "references": refs,
-            "paths": paths,
-            "originals": originals,
-            "expandable": EXPANDABLE if internal else [],
-            "internal": internal,
+            "registered": offer["scopes"][0]["id"] if offer else "",
+            "revision": offer["revision"] if offer else "",
+            "originals": bundle["files"] | bundle.get("references", {})
+            if bundle
+            else {},
+            "expandable": EXPANDABLE,
+            "presets": [s.describe(k) for k, s in SCOPES.items()],
+            **request,
         },
     )
 

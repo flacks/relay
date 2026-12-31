@@ -394,7 +394,7 @@ class SelectedFiles(unittest.TestCase):
             "src/grid.ts": "unrequested prefix\n"
             + "/* 桜 */\n" * 1500
             + "function gridSize() {\n  return 24\n}\n",
-            "src/unused.ts": "unrequested sibling\n",
+            "src/unused.ts": 'unrequested sibling\t"桜"\\🌙\n',
         }
         cfg = host.read("/api/settings")
         self.assertNotIn("gridSize", str(cfg))
@@ -419,7 +419,7 @@ class SelectedFiles(unittest.TestCase):
             self.assertNotIn("unrequested sibling", str(call.args[1]))
         return inspect(card)
 
-    def propose(self, edit=False):
+    def propose(self, edit=False, reason="Keep the two limits in sync."):
         self.repository()
         task = host.change(
             board.cli(["add", self.project, "Review the grid", "--repository"])
@@ -429,7 +429,7 @@ class SelectedFiles(unittest.TestCase):
             {
                 "action": "request_scope",
                 "paths": ["src/grid.ts"],
-                "summary": "Keep the two limits in sync.",
+                "summary": reason,
             },
         ]
         if edit:
@@ -468,28 +468,31 @@ class SelectedFiles(unittest.TestCase):
             ],
         )
         self.assertIn("JSON/TOML", preview["scope"]["checks"])
-        self.assertNotIn("Keep the two limits", str(host.read("/api/board")))
+        self.assertNotIn(reason.splitlines()[0], str(host.read("/api/board")))
         decision = board.cli(
             ["approve-scope", str(task["id"]), str(paused["rev"]), preview["version"]]
         )
         return view, decision
 
     def test_approve_pending_request_written_by_python(self):
-        view, decision = self.propose()
+        reason = 'Keep "桜" in sync.\nCheck the path\tui\\grid 🧭'
+        view, decision = self.propose(edit=True, reason=reason)
         task = view["task"]
         path = "src/grid.ts"
-        body = host.PROJECT_BUNDLES[self.project]["references"][path]
+        remaining = host.PROJECT_BUNDLES[self.project]["references"].copy()
+        body = remaining.pop(path)
 
         def compact(value):
             return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
         # Old requests appended new targets to the ordered, saved files.
         # Only the list in the scope description was sorted again.
-        targets = dict(sorted(self.files.items())) | {path: body}
+        targets = dict(sorted(self.files.items()))
+        targets.update({"web/ui.json": '{"x":24}\n', path: body})
         key = hashlib.sha256("\0".join(sorted(targets)).encode()).hexdigest()[:16]
         preview = {
             "paths": [{"path": path, "bytes": len(body.encode())}],
-            "reason": "Keep the two limits in sync.",
+            "reason": reason,
             "scope": {
                 "id": "ranges-" + key,
                 "label": "Selected ranges",
@@ -524,6 +527,14 @@ class SelectedFiles(unittest.TestCase):
         ready = host.change(decision)
         self.assertEqual(ready["scope"], preview["scope"]["id"])
         self.assertEqual(inspect(ready)["files"], targets)
+        saved = compact([self.project, PIN, ready["scope"], remaining])
+        self.assertEqual(
+            ready["repository"], hashlib.sha256(saved.encode()).hexdigest()
+        )
+        self.assertEqual(
+            host.project_snapshot("inspect", ready["id"])["repository"],
+            compact(remaining),
+        )
 
     def scope_rows(self):
         with board.read() as db:
@@ -552,6 +563,36 @@ class SelectedFiles(unittest.TestCase):
         with board.write() as db:
             db.execute("DROP TRIGGER reject_approval")
         self.assertEqual(host.change(decision)["stage"], "Ready")
+
+    def test_changed_snapshot_blocks_access_but_allows_denial(self):
+        view, decision = self.propose()
+        version = view["task"]["repository"]
+        card = host.change({**self.add, "repository": version})
+        tid = str(card["id"])
+        start = board.cli(["start", tid, "0", "--confirm-cloud", "--repository"])
+        fork = {"op": "fork", "id": card["id"], "rev": 0, "text": "Follow up"}
+        with board.write() as db:
+            db.execute(
+                """UPDATE repository_snapshots SET files=replace(files,'24','25')
+                   WHERE version=?""",
+                (version,),
+            )
+        before = self.scope_rows()
+        with (
+            patch.object(host.threading, "Thread") as thread,
+            patch.object(host, "completion") as model,
+        ):
+            for action in (start, fork, decision):
+                with self.subTest(op=action["op"]), self.assertRaises(ValueError):
+                    host.change(action)
+            thread.assert_not_called()
+            model.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "snapshot is unavailable"):
+            board.cli_request(["read", tid, "src/grid.ts:1503"])
+        self.assertEqual(self.scope_rows(), before)
+        denied = host.change({**decision, "op": "deny-scope"})
+        self.assertEqual(denied["stage"], "Ready")
+        self.assertEqual(denied["scope"], self.key)
 
     def test_scope_rechecks_saved_inputs_after_preflight(self):
         invoke = host.invoke

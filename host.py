@@ -282,12 +282,6 @@ def choose_project(
     )
 
 
-def repository_version(project, revision, scope, files):
-    # A path list alone is not a binding if an offline export is replaced.
-    data = dump([project, revision, scope, files])
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
 def fits_repository(files, scope):
     size = sum(len(path.encode()) + len(body.encode()) for path, body in files.items())
     return size <= (
@@ -295,19 +289,6 @@ def fits_repository(files, scope):
         if git_project.ranged(scope)
         else project_bundle.MAX_WITH_REFERENCES
     )
-
-
-def check_repository(task, raw):
-    if not raw and not task.get("repository"):
-        return {}
-    if raw:
-        files = json.loads(raw)
-        if (
-            repository_version(task["project"], task["sourceRev"], task["scope"], files)
-            == task["repository"]
-        ):
-            return files
-    raise ValueError("The saved repository snapshot is unavailable.")
 
 
 def valid_edit(project, files, scope=""):
@@ -337,85 +318,35 @@ def registration_matches(t, bundle, files):
     return True
 
 
-def expansion(t, files, refs, paths, reason):
-    """Check the current registration, then resolve only saved file contents."""
-    project = t["project"]
-    originals = {}
-    if project != git_project.CODE:
-        if not git_project.selected(t["scope"]):
-            raise ValueError("This project has fixed edit targets.")
-        bundle = PROJECT_BUNDLES.get(project)
-        if (
-            not registration_matches(t, bundle, files)
-            or bundle["revision"] != t["sourceRev"]
-        ):
-            raise ValueError(
-                "Registration changed. Create a task on the current snapshot."
-            )
-        originals = bundle["files"] | bundle.get("references", {})
-    plan = git_project.expand(DB.parent, t, files, refs, paths, originals)
-    targets = plan["targets"]
-    # Preserve the compact JSON binding of pre-upgrade requests, including
-    # insertion order. Only the host chooses a check profile.
-    preview = {
-        "paths": plan["paths"],
-        "reason": reason,
-        "scope": git_project.scope_info({**t, "scope": plan["key"]}, targets),
-        "totalBytes": plan["totalBytes"],
-    }
-    binding = [t["id"], t["base"], t["scope"], t["repository"], targets, preview]
-    preview["version"] = hashlib.sha256(dump(binding).encode()).hexdigest()
-    return preview, plan
-
-
-def check_scope(t, preview):
-    if not t.get("pendingScope"):
-        return None
-    if preview is None:
-        raise ValueError("Missing scope request.")
-    if preview["version"] != t["pendingScope"]:
-        raise ValueError("Scope request changed.")
-    return preview
+def expansion(t, files, refs, **request):
+    # Installed profiles and originals come from the operator, never the board.
+    bundle = PROJECT_BUNDLES.get(t["project"])
+    offer = registry().get(t["project"]) if bundle else None
+    return git_project.expand(DB.parent, t, files, refs, bundle, offer, **request)
 
 
 def decide_scope(data):
-    if (
-        set(data) != {"op", "id", "rev", "version"}
-        or type(data["id"]) is not int
-        or type(data["rev"]) is not int
-    ):
+    if set(data) != {"op", "id", "rev", "version"}:
         raise ValueError("Reopen the task and check the current scope request.")
-    row = project_snapshot("scope", data["id"])
-    t = decode_task(row["data"])
-    preview = check_scope(t, json.loads(row["pending"]))
-    if not preview or data["rev"] != t["rev"] or data["version"] != preview["version"]:
-        raise ValueError("Reopen the task and check the current scope request.")
-    request = {**data, **{k: row[k] for k in ("data", "files", "pending")}}
     approve = data["op"] == "approve-scope"
-    # No Git operations under the write lock. The worker compares the
-    # checked rows byte-for-byte before consuming this exact request.
+    row = worker_action("snapshot", {**data, "op": "scope" if approve else "decline"})
+    request = {**data, **{k: row[k] for k in ("data", "files", "pending")}}
+    # Verify against Git before joining the writer queue. The worker
+    # reconstructs the approved file set and rechecks the saved rows.
     if approve:
-        refs = check_repository(t, row["repository"])
-        paths = [item["path"] for item in preview["paths"]]
-        fresh, plan = expansion(
-            t, json.loads(row["files"]), refs, paths, preview["reason"]
+        t = decode_task(row["data"])
+        plan = expansion(
+            t,
+            json.loads(row["files"]),
+            json.loads(row["repository"]),
+            pending=row["pending"],
         )
-        if dump(fresh) != row["pending"]:
-            raise ValueError("Scope changed. Review the request again.")
-        project, revision, key = t["project"], t["sourceRev"], plan["key"]
-        request.update(key=key, targets=dump(plan["targets"]), references=dump(refs))
+        request["references"] = row["repository"]
         if plan["seed"]:
             request["base"] = git_project.seed(
-                DB.parent, project, revision, plan["seed"], key
+                DB.parent, t["project"], t["sourceRev"], plan["seed"], plan["key"]
             )
-        remaining = plan["remaining"]
-        if remaining:
-            request.update(
-                repository=repository_version(project, revision, key, remaining),
-                remaining=dump(remaining),
-            )
-    with WORKER_LOCK:
-        return invoke([require_worker(), DB, "scope"], request)["task"]
+    return worker_action("scope", request)["task"]
 
 
 def prepare(
@@ -505,7 +436,6 @@ def fork_source(t, row, data):
                 "Repository access requires a registered scope within its byte limit."
             )
         refs = row["repository"]
-        check_repository(t, refs)
     return {
         "parent": t["id"],
         "title": data["text"].strip(),
@@ -923,7 +853,6 @@ def change(data):
         current = decode_task(row["data"])
         if data.get("expectedRepository", "") != current.get("repository", ""):
             raise ValueError("Reopen the task and confirm the read-only repository.")
-        check_repository(current, row["repository"])
         if git_project.scope_id(current) and current["project"] != git_project.CODE:
             active = PROJECT_BUNDLES.get(current["project"])
             if not registration_matches(current, active, json.loads(row["files"])):
@@ -1080,7 +1009,7 @@ def inspect_task(tid, request):
     row = project_snapshot("inspect", tid)
     t, files = decode_task(row["data"]), json.loads(row["files"])
     check_files(t, files)
-    inputs = tool_inputs(t, files, check_repository(t, row["repository"]))
+    inputs = tool_inputs(t, files, json.loads(row["repository"] or "{}"))
     if request["action"] == "history":
         return commit_summary(t)
     if request["action"] not in ("list", "read", "search"):
@@ -1166,7 +1095,7 @@ class Run:
         notify = t["project"] in matrix_projects()
         if inputs["state"] == "stale":
             return {"state": "stale", "notify": notify}
-        self.references = check_repository(t, inputs["repository"])
+        self.references = json.loads(inputs["repository"] or "{}")
         return {
             "state": "answer",
             "text": raw,
@@ -1195,12 +1124,15 @@ class Run:
         if frame["op"] == "history":
             return {"history": commit_summary(self.task)}
         try:
-            preview, _ = expansion(
-                self.task, self.files, self.references, frame["paths"], frame["reason"]
+            return expansion(
+                self.task,
+                self.files,
+                self.references,
+                paths=frame["paths"],
+                reason=frame["reason"],
             )
         except ValueError as exc:
             return {"failure": str(exc)}
-        return {"preview": dump(preview)}
 
 
 def work(tid, run_id):

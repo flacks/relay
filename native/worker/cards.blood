@@ -124,7 +124,8 @@ priv fn insert_card(mut db: bsqlite.Database, card: Card) -> BoardResult
             return BoardResult { task: saved }
         }
     }
-    if !job.repository.is_empty() && !save_references(mut db,job.repository,card.references,card.parent == 0)? {
+    if verified_repository(job,card.references).is_none() ||
+        (!job.repository.is_empty() && !save_references(mut db,job.repository,card.references,card.parent == 0)?) {
         return BoardResult { error: "The saved repository snapshot is unavailable." }
     }
     let n = db.exec_params("INSERT INTO tasks(files) VALUES(?)", [bsqlite.OwnedVal.text(card.files)])?

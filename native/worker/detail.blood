@@ -227,12 +227,6 @@ priv fn present(move rows: Inspection, move resolved: Resolved) -> str fails { b
     std.json.encode(view)
 }
 
-priv fn detail_repository(job: Task, raw: str) -> Option<str> {
-    if job.repository.is_empty() { return .Some("") }
-    let files = std.json.decode<std.Map<str,str>>(raw) catch { std.json.Bad { .. } => return .None }
-    review.saved_repository_info(job.project,job.sourceRev,job.scope,files,job.repository)
-}
-
 fn inspect_task(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let req = std.json.decode<ViewRequest>(read_frame()?) catch { _ => fail bsqlite.Error.Mismatch }
     let result = read_retry(path,req,false,0)?
@@ -242,7 +236,7 @@ fn inspect_task(path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fa
     }
     let .Inspecting(rows) = result else { fail bsqlite.Error.Mismatch }
     // read_retry has closed SQLite before any project or memory lookup.
-    let .Some(repository) = detail_repository(rows.packet.job,rows.repository) else {
+    let .Some(repository) = verified_repository(rows.packet.job,rows.repository,true) else {
         send_frame(r#"{"op":"done","view":{"error":"The saved repository snapshot is unavailable."}}"#)?
         return
     }
@@ -258,11 +252,13 @@ test "detail exposes the saved order and byte total without repository text" {
     let job = Task { project: "Workshop", sourceRev: "0123456789abcdef0123456789abcdef01234567",
         scope: "files-1234567890abcdef", repository: "1ad6a58d924c7b96256b5d6b49d80921324c9a4e91863b1543ab04a050aec6f5" }
     let raw = r#"{"z/notes.md":"Café\t🧭\n","A.txt":"a/\"b\"\\c\n","docs/empty.md":""}"#
-    let info = detail_repository(job,raw) ?? ""
+    let info = verified_repository(job,raw,true) ?? ""
     assert info == "{\"version\":\"${job.repository}\",\"files\":[\"z/notes.md\",\"A.txt\",\"docs/empty.md\"],\"bytes\":19}"
-    assert detail_repository(job,raw.replace("Café","Cafe")).is_none()
-    assert detail_repository(job,"").is_none()
-    assert detail_repository(job,"{}").is_none()
-    assert detail_repository(job,"invalid").is_none()
-    assert detail_repository(Task {},"") == .Some("")
+    assert verified_repository(job,raw.replace("Café","Cafe")).is_none()
+    assert verified_repository(job,"").is_none()
+    assert verified_repository(job,"{}").is_none()
+    assert verified_repository(job,"invalid").is_none()
+    assert verified_repository(job,raw.replace("{",r#"{"\u0041.txt":"hidden","#)).is_none()
+    assert verified_repository(Task {},raw).is_none()
+    assert verified_repository(Task {},"") == .Some("")
 }

@@ -1,27 +1,57 @@
 namespace review
 
 @derive(std.Json)
-priv struct Expansion {
+priv struct ScopeTask {
+    id: u64
+    project: str
+    sourceRev: str
     base: str
+    scope: str
+    repository: str
+    registration: str = ""
+}
+
+@derive(std.Json)
+priv struct Expansion {
+    task: ScopeTask
     files: std.Map<str,str>
     references: std.Map<str,str>
-    paths: Vec<str>
+    paths: Vec<str> = []
+    reason: str = ""
+    pending: str = ""
     originals: std.Map<str,str>
+    registered: str = ""
+    revision: str = ""
     expandable: Vec<str>
-    internal: bool
+    presets: Vec<Preset>
 }
 
 @derive(std.Json)
 priv struct Addition { path: str, bytes: u64 }
 
+// Persisted order is part of the approval format, including the order
+// of in-progress targets before the newly requested files.
 @derive(std.Json)
-priv struct Expanded {
-    key: str
+priv struct ScopePreview {
+    paths: Vec<Addition>
+    reason: str
+    scope: CatalogScope
+    totalBytes: u64
+    @std.Json(omit_empty) version: str = ""
+}
+
+priv struct Partition {
     targets: std.Map<str,str>
     remaining: std.Map<str,str>
-    seed: std.Map<str,str>
-    paths: Vec<Addition>
-    totalBytes: u64
+    additions: Vec<Addition>
+    total: u64
+}
+
+pub struct ScopeUpdate {
+    pub key: str
+    pub targets: str
+    pub repository: str = ""
+    pub remaining: str = ""
 }
 
 fn editable(body: str) -> bool {
@@ -125,66 +155,132 @@ fn check_plan(raw: str) -> str {
     std.json.encode(plan)
 }
 
+// Resolve only saved references. Keep their original order after removal.
+// This is reused at the final decision boundary so the host never supplies
+// a replacement edit set or a new repository version.
+priv fn partition(files: std.Map<str,str>, move refs: std.Map<str,str>, paths: Vec<str>) -> Option<Partition> {
+    if files.is_empty() || paths.is_empty() || paths.len() > 4 { return .None }
+    for name in files.keys_view() { if refs.contains(name) { return .None } }
+    let targets = files.clone()
+    let additions = Vec.new<Addition>()
+    let ordered = paths.clone()
+    ordered.sort()
+    for name in ordered {
+        if !safe_path(name) { return .None }
+        let .Some(body) = refs.shift_remove(name) else { return .None }
+        additions.push(Addition { path: name.clone(), bytes: body.len() })
+        targets.insert(name.clone(),move body)
+    }
+    let total = 0u64
+    for name in targets.keys_view() {
+        let .Some(body) = targets.get_view(name) else { return .None }
+        total += name.len() + body.len()
+    }
+    .Some(Partition { targets, remaining: refs, additions, total })
+}
+
+priv fn preview_text(task: ScopeTask, change: Partition, reason: str, scope: CatalogScope) -> str {
+    let preview = ScopePreview {
+        paths: change.additions.clone(), reason: reason.clone(), scope: scope.clone(), totalBytes: change.total
+    }
+    let fields = std.json.encode(preview)
+    let targets = std.json.encode(change.targets)
+    let binding = "[${task.id},${std.json.encode(task.base)},${std.json.encode(task.scope)},${std.json.encode(task.repository)},$targets,$fields]"
+    preview.version = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(binding)))
+    std.json.encode(preview)
+}
+
+priv fn requested(preview: ScopePreview) -> Vec<str> {
+    let names = Vec.new<str>()
+    for item in preview.paths { names.push(item.path.clone()) }
+    names
+}
+
+// Reconstruct the approved files independently of the Git preflight. The
+// writer will still compare all four input rows in its SQLite transaction.
+pub fn approved_scope(data: str, files: str, references: str, pending: str) -> Option<ScopeUpdate> {
+    let task = std.json.decode<ScopeTask>(data) catch { _ => return .None }
+    let preview = std.json.decode<ScopePreview>(pending) catch { _ => return .None }
+    let .Some(edits) = snapshot_map(files) else { return .None }
+    let .Some(refs) = snapshot_map(references) else { return .None }
+    if refs.is_empty() || repository_digest(task.project,task.sourceRev,task.scope,refs) != task.repository { return .None }
+    let .Some(change) = partition(edits,move refs,requested(preview)) else { return .None }
+    if change.total > 131072 || preview_text(task,change,preview.reason,preview.scope) != pending { return .None }
+    let update = ScopeUpdate { key: preview.scope.id.clone(), targets: std.json.encode(change.targets) }
+    if !change.remaining.is_empty() {
+        update.repository = repository_digest(task.project,task.sourceRev,update.key,change.remaining)
+        update.remaining = std.json.encode(change.remaining)
+    }
+    .Some(update)
+}
+
 fn expand_scope(repo: str, raw: str) -> str needs { std.sys.Process } fails { GitError } {
     let job = std.json.decode<Expansion>(raw) catch { _ => return rejected("Invalid scope request.") }
-    if !oid(job.base) || job.files.is_empty() || job.paths.is_empty() || job.paths.len() > 4 {
-        return rejected("Choose distinct read-only files from this task.")
-    }
-    if !job.internal {
+    let task = job.task
+    let internal = task.project == "Relay code"
+    if !oid(task.base) || task.id == 0 || !oid(task.sourceRev) { return rejected("Invalid scope request.") }
+    if !internal {
+        let original = if task.registration.is_empty() { task.scope.clone() } else { task.registration.clone() }
+        if !task.scope.starts_with("files-") && !task.scope.starts_with("ranges-") {
+            return rejected("This project has fixed edit targets.")
+        }
+        if job.registered != original || job.revision != task.sourceRev {
+            return rejected("Registration changed. Create a task on the current snapshot.")
+        }
         for name in job.references.keys_view() {
             if job.originals.get_view(name) != job.references.get_view(name) {
                 return rejected("The registered reference files changed.")
             }
         }
     }
-    let targets = job.files.clone()
-    let additions = Vec.new<Addition>()
-    // Keep existing entries in their original order for versioned approvals.
-    job.paths.sort()
-    for name in job.paths {
-        if !safe_path(name) || targets.contains(name) {
-            return rejected("Choose distinct read-only files from this task.")
-        }
-        let .Some(body) = job.references.shift_remove(name) else {
-            return rejected("Choose distinct read-only files from this task.")
-        }
-        additions.push(Addition { path: name.clone(), bytes: body.len() })
-        targets.insert(name.clone(),move body)
+    let stale = "Scope changed. Review the request again."
+    if !job.pending.is_empty() {
+        if !job.paths.is_empty() || !job.reason.is_empty() { return rejected(stale) }
+        let saved = std.json.decode<ScopePreview>(job.pending) catch { _ => return rejected(stale) }
+        job.paths = requested(saved)
+        job.reason = saved.reason
     }
-    let names = targets.keys()
+    let .Some(change) = partition(job.files,move job.references,job.paths) else {
+        return rejected("Choose distinct read-only files from this task.")
+    }
+    let names = change.targets.keys()
     let seed = std.Map.new<str,str>()
-    let key = if job.internal {
+    let scope = if internal {
         let bits = relay_key(names,job.expandable)
         if bits.is_empty() { return rejected("No isolated checks registered for this file.") }
-        bits
+        let plan = relay_plan(PlanRequest {
+            project: task.project.clone(), scope: bits.clone(), expandable: job.expandable.clone(), presets: job.presets.clone()
+        })?
+        CatalogScope { id: bits, label: "Approved files", files: plan.files, checks: plan.checks }
     } else {
         let id = selection_id(names) catch { _ => return rejected("Choose up to eight eligible files.") }
-        "ranges-$id"
+        selected_description("ranges-$id",names,true)
     }
-    let total: u64 = 0
     for name in names {
-        let .Some(body) = targets.get_view(name) else { fail GitError.Failed }
-        total += name.len() + body.len()
-        if total > 131072 || !editable(body) {
+        let .Some(body) = change.targets.get_view(name) else { fail GitError.Failed }
+        if change.total > 131072 || !editable(body) {
             return rejected("Keep the combined edit targets within 128 KiB of LF text.")
         }
         let existing = job.files.contains(name)
-        if job.internal && existing { continue }
-        let original = if job.internal { body.to_owned() } else {
+        if internal && existing { continue }
+        let original = if internal { body.to_owned() } else {
             let .Some(value) = job.originals.get_view(name) else { return rejected("The registered files changed.") }
-            seed.insert(name.clone(),value.to_owned())
+            if !job.pending.is_empty() { seed.insert(name.clone(),value.to_owned()) }
             value.to_owned()
         }
-        // New external checkouts must start at the registered revision.
-        // Preserve in-progress edits in targets, never in the seed commit.
-        if job.internal || existing {
-            if !safe_path(name) || git(repo,["--git-dir=.git","cat-file","blob","${job.base}:$name"])? != original {
-                if job.internal { return rejected("Additional files must match this task's build inputs.") }
+        // New external checkouts start at the registered revision. Preserve
+        // in-progress edits in targets, never in the seed commit.
+        if internal || existing {
+            if !safe_path(name) || git(repo,["--git-dir=.git","cat-file","blob","${task.base}:$name"])? != original {
+                if internal { return rejected("Additional files must match this task's build inputs.") }
                 return rejected("Expand from the registered revision before committing this fork.")
             }
         }
     }
-    std.json.encode(Expanded { key, targets, remaining: job.references, seed, paths: additions, totalBytes: total })
+    let preview = preview_text(task,change,job.reason,scope)
+    if job.pending.is_empty() { return "{\"preview\":${std.json.encode(preview)}}" }
+    if preview != job.pending { return rejected(stale) }
+    "{\"key\":${std.json.encode(scope.id)},\"seed\":${std.json.encode(seed)}}"
 }
 
 test "scope flags follow registered order and edit targets must be LF text" {
@@ -194,4 +290,22 @@ test "scope flags follow registered order and edit targets must be LF text" {
     assert editable("📖\tline\n")
     assert !editable("line\r\n")
     assert !editable("\u{7f}")
+}
+
+test "a saved approval preserves the in-progress edit and rebinds only remaining references" {
+    let task = r#"{"id":5,"project":"Workshop","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sourceRev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","scope":"files-8195fbfbf122805a","repository":"827f3b1a99ecf0103d452758ffc319d7858d3cba0f76f8daf3c9d875ec8b3e31"}"#
+    let files = r#"{"z.md":"Edit ✓"}"#
+    let refs = r#"{"b.md":"B🌒","a.md":"A"}"#
+    let saved = r#"{"paths":[{"path":"a.md","bytes":1}],"reason":"Restore","scope":{"id":"ranges-fbe98c411bd00256","label":"Selected ranges","files":["a.md","z.md"],"checks":"Text checks and JSON/TOML syntax only"},"totalBytes":17,"version":"d0e8a082d437281ef1e7a15072bcd256167647369541f5e8d148f4fe29e46245"}"#
+    let result = approved_scope(task,files,refs,saved)
+    assert result.is_some()
+    if result is .Some(change) {
+        assert change.targets == r#"{"z.md":"Edit ✓","a.md":"A"}"#
+        assert change.remaining == r#"{"b.md":"B🌒"}"#
+        assert change.repository == "79d4cb383753a7f7637df16ab3b2b18fe1b1a0047eccacc3c6e0b438965e4909"
+    }
+    assert approved_scope(task,files.replace("Edit","Undo"),refs,saved).is_none()
+    assert approved_scope(task,files,refs.replace("🌒","🌙"),saved).is_none()
+    assert approved_scope(task,files,refs,saved.replace("Restore","Replace")).is_none()
+    assert approved_scope(task,files,refs,saved.replace("a.md","b.md")).is_none()
 }

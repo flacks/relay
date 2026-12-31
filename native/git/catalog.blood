@@ -3,7 +3,7 @@ namespace review
 // Only the host supplies registrations and runner descriptions. The catalog
 // contains names, counts and versions, never file bodies or build commands.
 @derive(std.Json)
-priv struct CatalogScope {
+struct CatalogScope {
     id: str
     label: str
     files: Vec<str>
@@ -65,6 +65,16 @@ priv fn offer_scope(mut catalog: Catalog, move choice: CatalogScope, files: std.
     catalog.scopes.push(move choice)
 }
 
+fn selected_description(key: str, names: Vec<str>, ranged: bool) -> CatalogScope {
+    let paths = names.clone()
+    paths.sort()
+    CatalogScope {
+        id: key.clone(), files: paths,
+        label: if ranged { "Selected ranges" } else { "Selected files" },
+        checks: "Text checks and JSON/TOML syntax only"
+    }
+}
+
 priv fn describe(req: RegistrationInput) -> Catalog {
     let result = Catalog { project: req.project.clone(), revision: req.revision.clone() }
     if !oid(req.revision) { return result }
@@ -77,14 +87,8 @@ priv fn describe(req: RegistrationInput) -> Catalog {
     for name in req.inputs { if !files.contains(name) { return result } }
     if req.profile == "files" || req.profile == "ranges" {
         let paths = files.keys()
-        paths.sort()
         let id = selection_id(paths) catch { _ => return result }
-        let ranged = req.profile == "ranges"
-        let choice = CatalogScope {
-            id: "${req.profile}-$id", files: paths,
-            label: if ranged { "Selected ranges" } else { "Selected files" },
-            checks: "Text checks and JSON/TOML syntax only"
-        }
+        let choice = selected_description("${req.profile}-$id",paths,req.profile == "ranges")
         offer_scope(mut result,move choice,files,req.references)
         return result
     }

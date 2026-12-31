@@ -48,12 +48,30 @@ fn repository_digest(project: str, revision: str, scope: str, files: std.Map<str
     repository_binding(project,revision,scope,files,false,[]).version
 }
 
+// Preserve insertion order. A direct map decode loses duplicate names,
+// and a lone surrogate must not turn into an unrelated replacement glyph.
+fn snapshot_map(raw: str) -> Option<std.Map<str,str>> {
+    if raw.contains("\\u") {
+        let _ = std.json.Doc.parse_with(raw,std.json.ParseOptions { surrogates: .Reject }) catch { _ => return .None }
+    }
+    let value = std.json.decode<std.json.Value>(raw) catch { _ => return .None }
+    let .Object { keys, values } = value else { return .None }
+    let files = std.Map.new<str,str>()
+    for i in 0..keys.len() {
+        let .Str { value: body } = values[i] else { return .None }
+        if files.contains(keys[i]) { return .None }
+        files.insert(keys[i].clone(),body.clone())
+    }
+    .Some(files)
+}
+
 // The detail reader sends only verified metadata across the host pipe.
-pub fn saved_repository_info(project: str, revision: str, scope: str, files: std.Map<str,str>, version: str) -> Option<str> {
+pub fn saved_repository_info(project: str, revision: str, scope: str, raw: str, version: str, metadata: bool) -> Option<str> {
+    let .Some(files) = snapshot_map(raw) else { return .None }
     if files.is_empty() { return .None }
     let info = repository_binding(project,revision,scope,files,false,[])
     if info.version != version { return .None }
-    .Some(std.json.encode(info))
+    .Some(if metadata { std.json.encode(info) } else { "" })
 }
 
 test "repository IDs match the previous host for sorted and stored inputs" {
@@ -90,4 +108,11 @@ test "excluding writable paths omits their names, bytes and contents from the ca
     assert files.len() == 3
     let _ = files.shift_remove("src/code")
     assert info.version == repository_info("Project","rev","scope",files).version
+}
+
+test "saved files reject ambiguous names and broken Unicode escapes" {
+    assert snapshot_map(r#"{"a":"one","\u0061":"two"}"#).is_none()
+    assert snapshot_map(r#"{"a":"\ud800"}"#).is_none()
+    assert snapshot_map(r#"{"a":"\ud83c\udf12"}"#).is_some()
+    assert snapshot_map(r#"{"a":"\\ud800"}"#).is_some()
 }

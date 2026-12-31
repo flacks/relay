@@ -258,12 +258,19 @@ A duplicate JSON key or a malformed Unicode escape invalidates the bundle.
 main branch against the registered snapshot. History starts at the task's
 commit or base and shows up to eight commits touching the allowed paths.
 
-When a worker asks to edit a read-only file, `relay-git` resolves
-the proposed edit targets and verifies them against the pinned inputs.
-The host computes the version hash from compact JSON. The worker saves
-the request with the matching turn. On approval or denial, `relay-worker` checks the
-pending request and saves the decision, task changes and activity event
-in one transaction.
+When a worker asks to edit a read-only file, `relay-git` checks the
+proposed targets against the pinned inputs and builds the versioned
+preview. The version covers the task, base, existing scope, repository,
+in-progress files and exact preview. Approval repeats the Git checks
+before seeding any new checkout. Only registered originals enter its
+base commit. The worker reconstructs the edits and remaining references
+from the saved snapshots, compares the input rows again under the write
+lock, and saves the decision and activity together. Declining needs the
+matching request but can proceed if the reference snapshot is gone.
+
+The worker checks saved references before inspection, fork, launch and
+tool use. Launch checks twice, including in the transaction that starts
+the run. The launch preview returns no reference bodies.
 
 For review, a private pipe carries the base commit, allowed paths,
 fixed inputs and proposed file contents. The helper checks the base

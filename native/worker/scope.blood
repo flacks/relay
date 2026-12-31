@@ -3,6 +3,7 @@ namespace relay
 // The board supplies only the decision and a version. Preparation fills the
 // remaining fields privately, using the saved task and registered inputs.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct ScopeDecision {
     id: i64
     op: str
@@ -12,11 +13,7 @@ priv struct ScopeDecision {
     files: str
     pending: str
     references: str = ""
-    key: str = ""
     base: str = ""
-    targets: str = ""
-    repository: str = ""
-    remaining: str = ""
 }
 
 @derive(std.Json)
@@ -34,6 +31,10 @@ fn decide_scope(path: str, raw: str) -> str
     if id <= 0 || a.rev < 0 || a.version.is_empty() || (!approve && a.op != "deny-scope") {
         return action_error(stale)
     }
+    // Rebuild from the exact saved inputs outside the write transaction.
+    // The board and host cannot submit replacement targets or versions.
+    let update: Option<review.ScopeUpdate> = if approve { review.approved_scope(a.data,a.files,a.references,a.pending) } else { .None }
+    if approve && update.is_none() { return action_error(stale) }
     let db = begin_write(path,id.to_u64())?
     defer bsqlite.Database.close(move db)
     let matchRows = db.query_params(r#"SELECT 1 FROM tasks t JOIN scope_requests s ON s.task=t.id
@@ -51,19 +52,19 @@ fn decide_scope(path: str, raw: str) -> str
     let files = a.files.clone()
     let direction = "Declined. Keep these files read-only and do not request them again"
     if approve {
-        if a.key.is_empty() || a.targets.is_empty() || a.references.is_empty() ||
-            a.repository.is_empty() != a.remaining.is_empty() { return action_error(stale) }
+        let .Some(change) = update else { return action_error(stale) }
+        if (job.project == "Relay code") != a.base.is_empty() { return action_error(stale) }
         if !save_references(mut db,job.repository,a.references,false)? { return action_error(stale) }
         if !a.base.is_empty() {
             if job.registration.is_empty() { job.registration = job.scope.clone() }
             job.base = a.base.clone()
         }
-        job.scope = a.key.clone()
-        job.repository = a.repository.clone()
-        if !a.repository.is_empty() && !save_references(mut db,a.repository,a.remaining,true)? {
+        job.scope = change.key
+        job.repository = change.repository
+        if !job.repository.is_empty() && !save_references(mut db,job.repository,change.remaining,true)? {
             return action_error(stale)
         }
-        files = a.targets.clone()
+        files = change.targets
         direction = "Approved as additional targets. Read again before editing in edit mode"
     }
     let names = std.text.join(paths,", ")

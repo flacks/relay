@@ -2,7 +2,10 @@ namespace relay
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SnapshotRequest { op: str, id: i64 }
+priv struct SnapshotRequest { op: str, id: i64, rev: i64 = -1, version: str = "" }
+
+@derive(std.Json)
+priv struct PendingVersion { version: str }
 
 // Keep the exact stored JSON for byte-for-byte revalidation after the host
 // has checked the project. No private session state belongs in this reply.
@@ -31,6 +34,16 @@ fn repository_files(mut db: bsqlite.Database, job: Task) -> str
         bsqlite.OwnedVal.text(job.repository))?
 }
 
+// Any operation releasing reference bodies or accepting their use checks
+// the same ordered snapshot. Only task detail needs the metadata as JSON.
+fn verified_repository(job: Task, raw: str, metadata: bool = false) -> Option<str> {
+    if job.repository.is_empty() {
+        if !raw.is_empty() { return .None }
+        return .Some("")
+    }
+    review.saved_repository_info(job.project,job.sourceRev,job.scope,raw,job.repository,metadata)
+}
+
 priv fn board_records(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT data FROM tasks ORDER BY json_extract(data,'$.priority') DESC,id")?
     let items = Vec.new<str>()
@@ -47,7 +60,9 @@ fn project_snapshot(path: str, raw: str) -> str
     let req = std.json.decode<SnapshotRequest>(raw) catch { _ => return invalid }
     let op = req.op
     let board = op == "board" && req.id == 0
-    let files = op == "launch" || op == "inspect" || op == "scope" || op == "fork"
+    let decision = op == "scope" || op == "decline"
+    if !decision && (req.rev != -1 || !req.version.is_empty()) { return invalid }
+    let files = op == "launch" || op == "inspect" || decision || op == "fork"
     let review = op == "review" || op == "patch" || op == "fork"
     if !board && !files && !review && op != "task" && op != "run" { return invalid }
     let id = req.id
@@ -64,14 +79,21 @@ fn project_snapshot(path: str, raw: str) -> str
     let job = stored_task(data)?
     if job.id != id.to_u64() { fail bsqlite.Error.Mismatch }
     let result = ProjectSnapshot { data }
-    if op == "scope" {
+    if decision {
+        let stale = r#"{"error":"Reopen the task and check the current scope request."}"#
+        if req.rev < 0 || job.rev != req.rev.to_u64() || req.version.is_empty() || job.pendingScope != req.version {
+            return stale
+        }
         result.pending = snapshot_text(mut db,"SELECT data FROM scope_requests WHERE task=?",.Int(id))?
         if result.pending.is_empty() { return r#"{"error":"Missing scope request."}"# }
+        let pending = std.json.decode<PendingVersion>(result.pending) catch { _ => return stale }
+        if pending.version != req.version { return stale }
     }
     if files {
         let .Some(rawFiles) = rows.rows[0].vals[1].as_str() else { fail bsqlite.Error.Mismatch }
         result.files = rawFiles
-        result.repository = repository_files(mut db,job)?
+        // Declining an edit must work even after a snapshot is withdrawn.
+        if op != "decline" { result.repository = repository_files(mut db,job)? }
     }
     if review || op == "run" {
         result.run = history_mark(mut db,id,"started")? ?? 0
@@ -80,6 +102,11 @@ fn project_snapshot(path: str, raw: str) -> str
             result.report = snapshot_text(mut db,"SELECT result FROM git_reviews WHERE run=?",.Int(result.run))?
         }
     }
+    let _ = db.exec("COMMIT")?
+    if files && op != "decline" && verified_repository(job,result.repository).is_none() {
+        return r#"{"error":"The saved repository snapshot is unavailable."}"#
+    }
+    if op == "launch" { result.repository = "" }
     std.json.encode(result)
 }
 
@@ -107,7 +134,8 @@ test "board snapshot preserves raw metadata in priority and ID order" {
 test "snapshot operations project only the requested raw records" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let _ = initialize("/board")?
-        let data = r#"{"id": 1, "repository":"v", "pendingScope":"s", "future":"é", "worker":"openai", "effort":null}"#
+        let version = "a69c8c8d65068448c5de6eb60d0170293b3a37030b56185ecac5e9d7c9326ca0"
+        let data = r#"{"id": 1, "repository":"VERSION", "pendingScope":"s", "future":"é", "worker":"openai", "effort":null}"#.replace("VERSION",version)
         let files = r#"{"z": "text\n", "a":"\u03bb"}"#
         let repository = r#"{"read-only": "first"}"#
         let pending = r#"{"version": "s" }"#
@@ -118,7 +146,8 @@ test "snapshot operations project only the requested raw records" {
             let _ = db.exec_params("INSERT INTO tasks VALUES(1,?,?)",
                 [bsqlite.OwnedVal.text(data),bsqlite.OwnedVal.text(files)])?
             let _ = db.exec(r#"INSERT INTO tasks VALUES(9,'{"id":9}',NULL)"#)?
-            let _ = db.exec_params("INSERT INTO repository_snapshots VALUES('v',?)",[bsqlite.OwnedVal.text(repository)])?
+            let _ = db.exec_params("INSERT INTO repository_snapshots VALUES(?,?)",
+                [bsqlite.OwnedVal.text(version),bsqlite.OwnedVal.text(repository)])?
             let _ = db.exec_params("INSERT INTO scope_requests VALUES(1,?)",[bsqlite.OwnedVal.text(pending)])?
             let _ = db.exec(r#"INSERT INTO events(seq,task,kind) VALUES
                 (1,1,'started'),(2,1,'started'),(3,2,'started'),(4,1,'note')"#)?
@@ -129,11 +158,20 @@ test "snapshot operations project only the requested raw records" {
         let plain = ProjectSnapshot { data: data.clone() }
         let tree = ProjectSnapshot { files, repository, ..plain.clone() }
         let proof = ProjectSnapshot { run: 2, report: report.clone(), ..plain.clone() }
-        for op in ["task","run","launch","inspect","scope","review","patch","fork"] {
+        let approve = r#"{"op":"scope","id":1,"rev":0,"version":"s"}"#
+        let decline = approve.replace("scope","decline")
+        let expected = ProjectSnapshot { pending: pending.clone(), ..tree.clone() }
+        assert project_snapshot("/board",approve)? == std.json.encode(expected)
+        for req in [approve.clone(),decline.clone()] {
+            for stale in [req.replace(":0",":1"), req.replace("\"s\"","\"old\"")] {
+                assert project_snapshot("/board",stale)?.contains("Reopen the task")
+            }
+        }
+        for op in ["task","run","launch","inspect","review","patch","fork"] {
             let expected = match op {
                 "run" => ProjectSnapshot { run: 2, ..plain.clone() },
-                "launch" | "inspect" => tree.clone(),
-                "scope" => ProjectSnapshot { pending: pending.clone(), ..tree.clone() },
+                "launch" => ProjectSnapshot { files: tree.files.clone(), ..plain.clone() },
+                "inspect" => tree.clone(),
                 "review" | "patch" => proof.clone(),
                 "fork" => ProjectSnapshot { run: 2, report: report.clone(), ..tree.clone() },
                 _ => plain.clone()
@@ -145,15 +183,27 @@ test "snapshot operations project only the requested raw records" {
             let db = bsqlite.Database.open_rw("/board")?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("INSERT INTO events(seq,task,kind) VALUES(5,1,'started')")?
-            let _ = db.exec("DELETE FROM scope_requests")?
             let _ = db.exec("DELETE FROM repository_snapshots")?
         }
-        let next = ProjectSnapshot { data, files: tree.files, run: 5 }
-        assert project_snapshot("/board",r#"{"op":"fork","id":1}"#)? == std.json.encode(next)
+        for req in [approve.clone(),r#"{"op":"fork","id":1}"#,r#"{"op":"inspect","id":1}"#,r#"{"op":"launch","id":1}"#] {
+            assert project_snapshot("/board",req)? == r#"{"error":"The saved repository snapshot is unavailable."}"#
+        }
+        let launch = Launch { request: Input { op: "start", task: stored_task(data)? },
+            receipt: "0123456789abcdef0123456789abcdef", notify: false }
+        assert start_run("/board",launch)?.error == "The saved repository snapshot is unavailable."
+        let declined = ProjectSnapshot { data: data.clone(), files: tree.files, pending }
+        assert project_snapshot("/board",decline)? == std.json.encode(declined)
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DELETE FROM scope_requests")?
+        }
+        let next = ProjectSnapshot { data, run: 5 }
+        assert project_snapshot("/board",r#"{"op":"review","id":1}"#)? == std.json.encode(next)
         let unstarted = ProjectSnapshot { data: r#"{"id":9}"# }
         assert project_snapshot("/board",r#"{"op":"review","id":9}"#)? == std.json.encode(unstarted)
         assert project_snapshot("/board",r#"{"op":"task","id":1,"head":true}"#)? == r#"{"error":"Invalid snapshot request."}"#
-        assert project_snapshot("/board",r#"{"op":"scope","id":1}"#)? == r#"{"error":"Missing scope request."}"#
+        assert project_snapshot("/board",approve)? == r#"{"error":"Missing scope request."}"#
         assert project_snapshot("/board",r#"{"op":"task","id":2}"#)? == r#"{"error":"Unknown task"}"#
     }
 }

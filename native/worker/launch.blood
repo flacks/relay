@@ -41,6 +41,10 @@ fn start_run(path: str, launch: Launch) -> LaunchResult
         return LaunchResult { error: "Task changed. Refresh and retry." }
     }
 
+    // A snapshot can disappear between the launch preview and this write.
+    if verified_repository(current,repository_files(mut db,current)?).is_none() {
+        return LaunchResult { error: "The saved repository snapshot is unavailable." }
+    }
     let memory = db.query_params("SELECT 1 FROM task_memories WHERE task=?", [.Int(id)])?
     if launch.withMemory != (memory.len() == 1) {
         return LaunchResult { error:"Check the selected project memory before starting. Use --with-memory in the CLI." }

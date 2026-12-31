@@ -447,6 +447,12 @@ scripted responses, with no sign-in or model requests.
 
 ### Personal Codex handoff
 
+Open **Codex sessions**. Filter the latest 50 sessions by title or project. Select one to see short excerpts from its latest 12 turns. For terminal use, select the resume command and run it on the same host in the same user account and directory. Keep only one client writing to a thread at a time.
+
+Choose a completed turn and review the cutoff. **Create private fork** asks Codex to save a child with the history through that turn, including earlier tool output. The parent stays intact. Both sessions point at the same checkout. Use a separate Git worktree for parallel edits.
+
+When sending is enabled, the new fork offers one read-only question for ten minutes. Review the text and select **Send to OpenAI** to use the personal Codex account. Choose **Refresh** to check the result. If you lose the reply, check the saved conversation before trying again. The session picker does not create board tasks, run project workers or add anything to shared memory.
+
 This optional integration requires a private, single-user board. Anyone with board access can read the selected projects' titles and message excerpts and create forks. Enabling the second socket also lets that person spend the Codex user's model allowance. Leave both unset on a shared board.
 
 The release includes `relay-personal`. Run it under the account that owns the sessions, behind a Unix socket restricted to the board. Accept one connection per process with stdin and stdout on the socket. Use absolute paths and an exact list of project labels and working directories. Example service commands follow.

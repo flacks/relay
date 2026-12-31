@@ -29,13 +29,7 @@ If your operator enabled a local checkout, use **Check integration** to see the 
 
 When a registered branch advances, select the project and choose **Check for updates**. Review the committed changes and choose **Refresh snapshot** for future tasks. Existing tasks and forks keep their files. To carry an older task forward, open **Rebase task…** and review the snapshot changes and any remaining edits. Confirmation creates a linked Ready task. See “Rebase an existing task” in `PROJECTS.md` for details.
 
-## Continue a personal Codex session
-
-On a server with the optional [personal session helper](native/README.md#personal-codex-handoff), open **Codex sessions**. Filter the latest 50 sessions by title or project. Select one to see short excerpts from its latest 12 turns. For terminal use, select the resume command and run it on the same host in the same user account and directory. Keep only one client writing to a thread at a time.
-
-Choose a completed turn and review the cutoff. **Create private fork** asks Codex to save a child with the history through that turn, including earlier tool output. The parent stays intact. Both sessions point at the same checkout. Use a separate Git worktree for parallel edits.
-
-When sending is enabled, the new fork offers one read-only question for ten minutes. Review the text and select **Send to OpenAI** to use the personal Codex account. Choose **Refresh** to check the result. If you lose the reply, check the saved conversation before trying again. The session picker does not create board tasks, run project workers or add anything to shared memory.
+With [personal Codex handoff](native/README.md#personal-codex-handoff) enabled, open **Codex sessions** to find a saved thread, fork a completed turn or copy a resume command. The fork shares the checkout. Sending a question to the new child requires separate confirmation.
 
 ## CLI
 

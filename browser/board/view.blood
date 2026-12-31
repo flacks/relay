@@ -3,6 +3,7 @@ namespace page
 fn ico(name: str) -> str {
     let path = match name {
         "terminal" => "M4 6l6 6-6 6m8 0h8",
+        "conversation" => "M4 4h16v13H9l-5 4zM8 9h8M8 13h5",
         "jump" => "M12 4v13m-5-5 5 5 5-5M6 21h12",
         "Relay code" => "M8 7 3 12l5 5m8-10 5 5-5 5M14 3l-4 18",
         "Relay docs" => "M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3",
@@ -108,9 +109,10 @@ fn nav(s: Model, board: Board, mut out: Vec<Command>) {
     let pending = rows(s.cfg.related,"pairs").len()
     for skill in s.cfg.skills { if string(skill,"state") == "Suggested" { pending += 1 } }
     let content = menu_item(s,"Board","board","${board.open}")
+    if s.cfg.sessions { content.push(btn("sessions","${ico("conversation")}Sessions")) }
     content.push(menu_item(s,"Learning","learn","$pending"))
     content.push(menu_item(s,"Completed","done","${board.done}"))
-    if s.cfg.codex { content.push(btn("codex","${ico("terminal")}Codex sessions")) }
+    if s.cfg.codex { content.push(btn("codex","${ico("terminal")}History &amp; terminal")) }
     if !s.cfg.library.is_null() {
         let count = html(s.cfg.library,"count")
         content.push("<a class=\"source-link\" href=\"/library/\">${ico("library")}Skill library <b>$count</b></a>")

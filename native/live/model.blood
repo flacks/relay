@@ -1,0 +1,55 @@
+namespace live
+
+@derive(Copy)
+struct Failure {}
+
+@derive(std.Json)
+struct Item { kind: str, text: str, id: u64 = 0 }
+
+@derive(std.Json)
+struct Session {
+    id: str, title: str, project: str
+    status: str = "idle"
+    rev: u64 = 0
+    items: Vec<Item> = []
+    approval: str = ""
+    thread: str = ""
+    serial: u64 = 0
+    epoch: u64 = 0
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound {} => .Null } }
+fn field(v: std.json.Value, key: str) -> str { member(v,key).as_str() ?? "" }
+
+@derive(std.Json)
+struct Row { id: str, project: str, title: str, status: str, rev: u64 }
+
+@derive(std.Json)
+struct Listing { projects: Vec<str>, sessions: Vec<Row> }
+
+@derive(std.Json)
+struct Page {
+    id: str, project: str, title: str, status: str, rev: u64
+    items: Vec<Item>, approval: str
+}
+
+fn summary(s: Session) -> Row {
+    Row { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),status:s.status.clone(),rev:s.rev }
+}
+
+fn record(mut s: Session, kind: str, text: str) {
+    s.serial += 1
+    let display = if text.len() > 24576 {
+        let cut = text.floor_char_boundary(24576)
+        "${text[0..cut]}… [truncated]"
+    } else { text.clone() }
+    s.items.push(Item { kind:kind.clone(),text:display,id:s.serial })
+}
+
+test "two identical tool reports survive as distinct events scoped to the session" {
+    let s = Session { id:"x",title:"Demo",project:"Project" }
+    record(mut s,"tool","checking")
+    record(mut s,"tool","checking")
+    assert s.items[0].id == 1 && s.items[1].id == 2
+    assert !std.json.encode(summary(s)).contains("checking")
+}

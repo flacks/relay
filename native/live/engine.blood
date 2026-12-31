@@ -1,0 +1,286 @@
+namespace live
+
+priv fn codex_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn authorized(info: std.json.Value, cwd: str, existing: str) -> bool {
+    let thread = member(info,"thread")
+    let sandbox = member(info,"sandbox")
+    let id = field(thread,"id")
+    let .List { items } = member(sandbox,"writableRoots") else { return false }
+    items.len() == 0 && codex_id(id) && (existing.is_empty() || existing == id) &&
+        field(info,"cwd") == cwd && field(thread,"cwd") == cwd &&
+        member(thread,"ephemeral").as_bool() == .Some(false) &&
+        field(member(thread,"status"),"type") == "idle" &&
+        member(thread,"parentThreadId").is_null() && member(thread,"attachedToThreadId").is_null() &&
+        field(info,"modelProvider") == "openai" && field(thread,"modelProvider") == "openai" &&
+        field(info,"model") == "gpt-6.3-astra" && field(info,"serviceTier") == "default" &&
+        field(info,"reasoningEffort") == "medium" && field(info,"approvalPolicy") == "on-request" &&
+        field(info,"approvalsReviewer") == "user" && field(sandbox,"type") == "workspaceWrite" &&
+        member(sandbox,"networkAccess").as_bool() == .Some(false) &&
+        member(sandbox,"excludeSlashTmp").as_bool() == .Some(true) &&
+        member(sandbox,"excludeTmpdirEnvVar").as_bool() == .Some(true)
+}
+
+priv fn start(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str, text: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let _ = rpc(mut child,mut w,"initialize",r#"{"clientInfo":{"name":"relay_live","version":"1"}}"#)?
+    send(mut child,r#"{"method":"initialized"}"#)?
+    let params = "{\"cwd\":${std.json.encode(cwd)},"
+    let method = "thread/start"
+    if s.thread.is_empty() {
+        params.push("\"ephemeral\":false,")
+    } else {
+        if !codex_id(s.thread) { fail Failure {} }
+        method = "thread/resume"
+        params.push("\"threadId\":\"${s.thread}\",\"excludeTurns\":true,")
+    }
+    params.push(r#""modelProvider":"openai","model":"gpt-6.3-astra","serviceTier":"default","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user","config":{"model_reasoning_effort":"medium","sandbox_workspace_write":{"writable_roots":[],"network_access":false,"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true}}}"#)
+    let info = rpc(mut child,mut w,method,params)?
+    if !authorized(info,cwd,s.thread) { fail Failure {} }
+    let fresh = s.thread.is_empty()
+    s.thread = field(member(info,"thread"),"id")
+    publish(mut s)?
+    if control(s) == "stop" {
+        // An empty thread has no saved rollout to resume.
+        if fresh { s.thread = "" }
+        record(mut s,"notice","Stopped before sending.")
+        fail Failure {}
+    }
+    let input = "{\"threadId\":\"${s.thread}\",\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}],\"effort\":\"medium\",\"serviceTierForTurn\":\"default\"}"
+    let response = rpc(mut child,mut w,"turn/start",input)?
+    let id = field(member(response,"turn"),"id")
+    if !codex_id(id) { fail Failure {} }
+    id
+}
+
+priv fn offered(p: std.json.Value, decision: str) -> bool {
+    let choices = member(p,"availableDecisions")
+    if choices.is_null() { return true }
+    let .List { items } = choices else { return false }
+    for i in 0..items.len() {
+        if items.get(i).as_str() == .Some(decision.clone()) { return true }
+    }
+    false
+}
+
+// Display exactly the executable command, never a summary or a shortened
+// prefix. Approval applies once. Reject prompts that could conceal text.
+priv fn prompt(p: std.json.Value, cwd: str) -> str {
+    let cmd = field(p,"command")
+    let kind = field(p,"kind")
+    if (kind != "command" && kind != "humanCommand") ||
+        (!member(p,"environmentId").is_null() && field(p,"environmentId") != "local") ||
+        cmd.trim().is_empty() || field(p,"cwd") != cwd || field(p,"itemId").is_empty() ||
+        !member(p,"networkApprovalContext").is_null() || !offered(p,"accept") { return "" }
+    let reason = field(p,"reason")
+    let display = "$cwd\n$cmd"
+    if !reason.is_empty() { display.push("\n\nReason\n$reason") }
+    if display.len() > 8192 { return "" }
+    for c in display.chars() {
+        if c < 32 && c != 10 || c >= 127 && c <= 159 || c >= 8232 && c <= 8238 ||
+            c >= 8294 && c <= 8297 { return "" }
+    }
+    display
+}
+
+priv fn approval(mut s: Session, mut child: std.sys.IoChild, msg: std.json.Value, cwd: str, deadline: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let id = member(msg,"id")
+    if !id.is_str() && id.as_i64() is .None { fail Failure {} }
+    let p = member(msg,"params")
+    let name = field(msg,"method")
+    if name != "item/commandExecution/requestApproval" && name != "item/fileChange/requestApproval" {
+        send(mut child,"{\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"Unsupported request\"}}")?
+        return false
+    }
+    let decision = if offered(p,"decline") { "decline" } else { "cancel" }
+    let stop = false
+    // Workspace edits already run in the sandbox. Do not grant a new
+    // filesystem root, write to another terminal or amend persistent policy.
+    let display = if name == "item/commandExecution/requestApproval" { prompt(p,cwd) } else { "" }
+    if !display.is_empty() {
+        s.status = "approval"
+        s.approval = display
+        publish(mut s)?
+        let until = std.num.min<u64>(deadline,std.sys.Clock.now()+600_000_000_000)
+        while std.sys.Clock.now() < until {
+            let action = control(s)
+            if action == "allow" { decision = "accept"; break }
+            if action == "stop" { stop = true; break }
+            if action == "deny" { break }
+            std.sys.Clock.sleep(std.time.millis(150))
+        }
+        s.status = "running"
+        s.approval = ""
+    }
+    if !offered(p,decision) { fail Failure {} }
+    let note = if decision == "accept" { "Allowed one command." } else { "Declined the permission request." }
+    record(mut s,"notice",note)
+    publish(mut s)?
+    send(mut child,"{\"id\":${id.encode()},\"result\":{\"decision\":\"$decision\"}}")?
+    stop
+}
+
+// Coalesce message deltas into one stable timeline row. Final item text
+// replaces the streamed draft, including after a provider retry.
+priv struct Stream {
+    item: str = ""
+    row: u64 = 0
+    last: u64 = 0
+    dirty: bool = false
+}
+
+priv fn bounded(text: str) -> str {
+    if text.len() <= 24576 { return text.clone() }
+    let end = text.floor_char_boundary(24573)
+    "${text[0..end]}…"
+}
+
+priv fn agent(mut s: Session, mut stream: Stream, id: str, text: str, final: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if id.is_empty() || text.is_empty() { return }
+    let idx = s.items.len()
+    if stream.item == id {
+        for i in 0..s.items.len() { if s.items[i].id == stream.row { idx = i; break } }
+    }
+    if idx == s.items.len() {
+        record(mut s,"assistant",bounded(text))
+        stream.item = id.clone()
+        stream.row = s.serial
+    } else if final {
+        s.items[idx].text = bounded(text)
+    } else {
+        let n = s.items[idx].text.len()
+        if n >= 24576 { return }
+        s.items[idx].text.push(text[0..text.floor_char_boundary(std.num.min<u64>(text.len(),24576-n))])
+    }
+    stream.dirty = true
+    let now = std.sys.Clock.now()
+    if final || now >= stream.last+200_000_000 {
+        publish(mut s)?
+        stream.last = now
+        stream.dirty = false
+    }
+}
+
+priv fn progress(mut s: Session, mut stream: Stream, name: str, p: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if name == "item/agentMessage/delta" {
+        agent(mut s,mut stream,field(p,"itemId"),field(p,"delta"),false)?
+        return
+    }
+    if name != "item/started" && name != "item/completed" { return }
+    let item = member(p,"item")
+    let kind = field(item,"type")
+    let done = name == "item/completed"
+    if kind == "agentMessage" && done {
+        agent(mut s,mut stream,field(item,"id"),field(item,"text"),true)?
+        return
+    }
+    if kind == "commandExecution" {
+        let status = if done { field(item,"status") } else { "Running" }
+        let command = field(item,"command")
+        record(mut s,"tool",bounded("$status · $command"))
+    } else if kind == "fileChange" && done {
+        let .List { items } = member(item,"changes") else { return }
+        let summary = field(item,"status")
+        for i in 0..items.len() {
+            if summary.len() >= 4096 { break }
+            summary.push("\n")
+            summary.push(field(items.get(i),"path"))
+        }
+        record(mut s,"tool",bounded(summary))
+    } else if kind == "mcpToolCall" {
+        let status = if done { field(item,"status") } else { "Running" }
+        let tool = field(item,"tool")
+        record(mut s,"tool",bounded("$status · $tool"))
+    } else if kind == "contextCompaction" && done {
+        record(mut s,"notice","Codex compacted the session context.")
+    } else { return }
+    publish(mut s)?
+}
+
+priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let stream = Stream {}
+    let check = 0u64
+    let stopping = false
+    let stop = false
+    loop {
+        let now = std.sys.Clock.now()
+        if !stopping && (stop || now >= check) {
+            check = now+150_000_000
+            if stop || control(s) == "stop" {
+                stopping = true
+                w.deadline = now+5_000_000_000
+                record(mut s,"notice","Stop requested.")
+                request(mut child,mut w,"turn/interrupt","{\"threadId\":\"${s.thread}\",\"turnId\":\"$id\"}")?
+            }
+        }
+        if stream.dirty && now >= stream.last+200_000_000 {
+            publish(mut s)?
+            stream.last = now
+            stream.dirty = false
+        }
+        let event = receive(mut child,mut w)?
+        if event.is_null() { continue }
+        let name = field(event,"method")
+        let p = member(event,"params")
+        if event.get_view("id") is .Some(_) {
+            if stopping { continue }
+            if name.is_empty() || field(p,"threadId") != s.thread || field(p,"turnId") != id { fail Failure {} }
+            stop = approval(mut s,mut child,event,cwd,w.deadline)?
+            continue
+        }
+        if name == "error" && member(p,"willRetry").as_bool() == .Some(true) { continue }
+        if name == "error" || name == "model/rerouted" { fail Failure {} }
+        if name == "turn/completed" {
+            let t = member(p,"turn")
+            if field(p,"threadId") != s.thread || field(t,"id") != id { fail Failure {} }
+            return !stopping && field(t,"status") == "completed"
+        }
+        if !stopping && field(p,"threadId") == s.thread && field(p,"turnId") == id {
+            progress(mut s,mut stream,name,p)?
+        }
+    }
+}
+
+fn turn(mut s: Session, exe: str, cwd: str, text: str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Failure } {
+    let now = std.sys.Clock.now()
+    let child = launch(exe,cwd)?
+    let w = Wire { deadline: now+30_000_000_000, input: std.bytes.Bytes.new() }
+    let id = start(mut s,mut child,mut w,cwd,text) catch { e => { child.abort(); fail e } }
+    w.deadline = now+3_600_000_000_000
+    let completed = stream_turn(mut s,mut child,mut w,cwd,id) catch { e => { child.abort(); fail e } }
+    // Give Codex a bounded window to persist clean and interrupted turns.
+    child.close_stdin()
+    let exit = child.wait_within(5_000_000_000) catch { _ => .None }
+    if exit is .None { child.abort(); fail Failure {} }
+    let status = child.close_exit() catch { _ => fail Failure {} }
+    if !completed || status != (.Code { code: 0 }) { fail Failure {} }
+}
+
+test "only the exact command and checkout support one-time approval" {
+    let cwd = "/work"
+    let cmd = std.json.Value.parse(r#"{"kind":"command","command":"echo test","cwd":"/work","itemId":"first","availableDecisions":["accept","cancel"]}"#)?
+    assert prompt(cmd,cwd).contains("echo test")
+    assert prompt(cmd,"/another").is_empty()
+    assert !offered(cmd,"decline") && offered(cmd,"cancel")
+    for raw in [
+        r#"{"kind":"writeStdin","command":"echo test","cwd":"/work","itemId":"first"}"#,
+        r#"{"kind":"command","command":"echo test","cwd":"/work","itemId":"first","networkApprovalContext":{}}"#,
+        r#"{"kind":"command","command":"echo test","cwd":"/work","itemId":"first","availableDecisions":["acceptForSession"]}"#,
+        r#"{"kind":"command","command":"echo test\u001b","cwd":"/work","itemId":"first"}"#,
+        r#"{"kind":"command","command":"echo test","cwd":"/work","itemId":"first","environmentId":"remote"}"#,
+    ] { assert prompt(std.json.Value.parse(raw)?,cwd).is_empty() }
+}

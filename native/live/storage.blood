@@ -1,0 +1,89 @@
+namespace live
+
+fn saved(name: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(name,524288) catch { _ => fail Failure {} }
+    buf.to_str() catch { _ => fail Failure {} }
+}
+
+fn store(name: str, raw: str) needs { std.sys.Fs } fails { Failure } {
+    if raw.len() >= 524288 { fail Failure {} }
+    std.sys.Fs.write_durable(name,raw,.Stable) catch { _ => fail Failure {} }
+}
+
+fn load(id: str) -> Session needs { std.sys.Fs } fails { Failure } {
+    let data = saved("$id.session")?
+    let s = std.json.decode<Session>(data) catch { _ => fail Failure {} }
+    if s.id != id { fail Failure {} }
+    s
+}
+
+fn active(s: Session) -> bool { s.status == "running" || s.status == "approval" }
+
+// Every visible item has a stable number within its session. Freeze the
+// prefix before exposing the next page. The last item can still be streaming.
+fn publish(mut s: Session) needs { std.sys.Fs } fails { Failure } {
+    s.rev += 1
+    while s.items.len() > 128 || std.json.encode(s.items).len() > 262144 {
+        let end = s.items.len()/2
+        if end == 0 { fail Failure {} }
+        let cursor = s.items[end].id
+        store("${s.id}-$cursor.page",std.json.encode(s.items.slice(0,end)))?
+        s.items = s.items.slice(end,s.items.len())
+    }
+    store("${s.id}.session",std.json.encode(s))?
+}
+
+fn interrupt(mut s: Session) needs { std.sys.Fs } fails { Failure } {
+    s.status = "interrupted"
+    s.approval = ""
+    record(mut s,"notice","Turn interrupted. Check the checkout before continuing. No automatic retry.")
+    publish(mut s)?
+}
+
+// The one-turn process owns this lock, independent of any browser connection.
+// If it vanished, reread under the lock before recovering an orphaned state.
+fn observe(id: str) -> Session needs { std.sys.Fs } fails { Failure } {
+    let s = load(id)?
+    if !active(s) { return s }
+    let guard = std.sys.Fs.try_lock_path("$id.writer") catch { _ => fail Failure {} }
+    let .Some(lock) = move guard else { return s }
+    defer std.sys.Fs.Lock.release(move lock)
+    let latest = load(id)?
+    if active(latest) { interrupt(mut latest)? }
+    latest
+}
+
+fn render(move s: Session, before: u64) -> str needs { std.sys.Fs } fails { Failure } {
+    if before > 0 {
+        let data = saved("${s.id}-$before.page")?
+        s.items = std.json.decode<Vec<Item>>(data) catch { _ => fail Failure {} }
+    }
+    std.json.encode(Page { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),
+        rev:s.rev,status:s.status.clone(),approval:s.approval.clone(),items:s.items.clone() })
+}
+
+// A cancel belongs to the whole turn. A grant is single-use and applies only
+// while the exact reviewed command is pending on that turn.
+fn control(s: Session) -> str needs { std.sys.Fs } {
+    let value = saved("${s.id}.signal") catch { _ => return "" }
+    if value == "stop ${s.epoch}" { return "stop" }
+    if s.status == "approval" {
+        if value == "allow ${s.rev}" { return "allow" }
+        if value == "deny ${s.rev}" { return "deny" }
+    }
+    ""
+}
+
+fn signal(id: str, rev: u64, op: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let lock = std.sys.Fs.lock_path("$id.decide") catch { _ => fail Failure {} }
+    defer std.sys.Fs.Lock.release(move lock)
+    let s = observe(id)?
+    if !active(s) || rev < s.epoch || rev > s.rev { return stale() }
+    if op == "stop" {
+        store("$id.signal","stop ${s.epoch}")?
+    } else {
+        if s.status != "approval" || rev != s.rev || !control(s).is_empty() { return stale() }
+        store("$id.signal","$op $rev")?
+    }
+    accepted()
+}

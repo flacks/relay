@@ -392,7 +392,7 @@ fn codex_event(mut d: CodexPicker,enabled: bool,e: Signal,data:[u8],mut out: Vec
     if action == "codex" {
         if !enabled || e.modal || !d.view.is_empty() { return true }
         emit(mut out,"append","body",r#"<dialog id="codex" aria-labelledby="codex-title">
-          <div class="codex-bar"><h2 id="codex-title">Codex sessions</h2>
+          <div class="codex-bar"><h2 id="codex-title">History &amp; terminal</h2>
             <button data-do="codex-close" aria-label="Close" title="Close"></button></div>
           <div class="codex-nav"><button data-do="codex-back" hidden>Sessions</button>
             <button data-do="codex-refresh">Refresh</button></div>

@@ -15,6 +15,7 @@ struct Config {
     source: Option<str> = .None
     peek: bool = false
     codex: bool = false
+    sessions: bool = false
     integrationProjects: Vec<str> = []
     refreshProjects: Vec<str> = []
     library: std.json.Value = .Null
@@ -95,6 +96,7 @@ struct Model {
     hint: BranchHint = BranchHint {}
     codex: CodexPicker = CodexPicker {}
     terminal: TerminalPane = TerminalPane {}
+    workspace: Sessions = Sessions {}
 }
 
 fn request(mut out: Vec<Command>, tag: str, path: str, body: str = "") {

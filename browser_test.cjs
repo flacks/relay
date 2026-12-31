@@ -2383,6 +2383,7 @@ const assert = require("node:assert/strict");
     console.log(
       "Related corrections, manual wording and separate decisions passed",
     );
+    await checkSessions(p);
 
     console.log(
       "Desktop, mobile, Git diff, bookmark, review, fork, skill, memory, cloud fixture, approval, search and paging passed",
@@ -2396,3 +2397,164 @@ const assert = require("node:assert/strict");
   console.error(e.message);
   process.exit(1);
 });
+
+// A disposable transport exercises the real Wasm page without a Codex login.
+async function checkSessions(p) {
+  const project = "Demo",
+    id = "1".repeat(32),
+    other = "2".repeat(32);
+  const current = {
+    id,
+    project,
+    title: "Refine the list",
+    rev: 1,
+    status: "idle",
+  };
+  const waiting = {
+    id: other,
+    project,
+    title: "Check links",
+    rev: 12,
+    status: "approval",
+  };
+  const long = "x".repeat(220),
+    changes = [];
+  const items = Array.from({ length: 30 }, (_, i) => ({
+    id: i + 2,
+    kind: i % 2 ? "assistant" : "user",
+    text: "Step " + i + " · " + long,
+  }));
+  items.splice(
+    26,
+    4,
+    {
+      id: 28,
+      kind: "user",
+      text: "Keep the filter visible when the list gets long.",
+    },
+    {
+      id: 29,
+      kind: "assistant",
+      text: "I’ll check how the panel handles keyboard focus and a narrow screen.",
+    },
+    { id: 30, kind: "tool", text: "Completed · npm test -- list" },
+    {
+      id: 31,
+      kind: "assistant",
+      text: "The results now scroll independently. All ten list tests passed, including keyboard navigation at 320px.",
+    },
+  );
+  await p.route("**/api/settings", (call) =>
+    call.fulfill({ json: { sessions: true, codex: true } }),
+  );
+  await p.route("**/api/board", (call) => call.fulfill({ json: [] }));
+  await p.route("**/api/sessions", (call) => {
+    const req = call.request().postDataJSON(),
+      session = req.id === id ? current : waiting;
+    if (req.op === "list")
+      return call.fulfill({
+        json: { projects: [project], sessions: [waiting, current] },
+      });
+    if (req.op === "read") {
+      const result = req.before
+        ? [{ id: 1, kind: "user", text: "First message" }]
+        : req.id === id
+          ? items
+          : [{ id: 1, kind: "tool", text: "<strong>Checking…</strong>" }];
+      return call.fulfill({
+        json: {
+          ...session,
+          items: result,
+          approval: session.status === "approval" ? "echo <example>" : "",
+        },
+      });
+    }
+    changes.push(req);
+    if (req.op === "new") return call.fulfill({ json: { id } });
+    session.rev++;
+    session.status = req.op === "send" ? "running" : "idle";
+    return call.fulfill({ json: { ok: true } });
+  });
+  await p.setViewportSize({ width: 1280, height: 800 });
+  await p.goto("http://127.0.0.1:" + process.argv[2] + "/");
+  const open = p.locator('#nav [data-do="sessions"]');
+  await open.click();
+  const work = p.locator("#sessions"),
+    log = work.locator("#session-log"),
+    draft = work.locator("textarea");
+  const click = (name) =>
+    work.locator('[data-do="sessions-' + name + '"]').click();
+  await work.locator("#session-create input").fill(current.title);
+  await work.locator("#session-create button").click();
+  await log.locator(".session-entry").first().waitFor();
+  assert.deepEqual(changes, [{ op: "new", project, title: current.title }]);
+  const bottom = () =>
+    log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2);
+  assert.ok(await bottom());
+  await draft.fill("first draft");
+  await work.locator('[data-id="' + other + '"]').click();
+  await work.locator("#session-access pre").waitFor();
+  assert.equal(
+    await work.locator("#session-access pre").textContent(),
+    "echo <example>",
+  );
+  assert.equal(await log.locator("strong").count(), 1);
+  assert.equal(await draft.inputValue(), "");
+  await draft.fill("other draft");
+  await click("deny");
+  await work.locator("#session-access").waitFor({ state: "hidden" });
+  assert.deepEqual(changes.at(-1), { op: "deny", id: other, rev: 12 });
+  await p.setViewportSize({ width: 320, height: 700 });
+  await work.locator("#session-select").selectOption(id);
+  await work.locator("#session-status").getByText("Ready").waitFor();
+  assert.equal(await draft.inputValue(), "first draft");
+  assert.ok(
+    await log.evaluate(
+      (el) =>
+        el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight,
+    ),
+  );
+  await work.locator("#session-send .primary").click();
+  await work.locator("#session-status").getByText("Working").waitFor();
+  assert.deepEqual(changes.at(-1), {
+    op: "send",
+    id,
+    rev: 1,
+    text: "first draft",
+  });
+  assert.equal(await draft.inputValue(), "");
+  await click("close");
+  await work.waitFor({ state: "hidden" });
+  assert.equal(current.status, "running");
+  await p.locator('button[data-do="menu"].mobile').click();
+  await open.click();
+  await work.locator("#session-status").getByText("Working").waitFor();
+  await log.evaluate((el) => {
+    el.scrollTop = 100;
+  });
+  items.push({ kind: "assistant", id: 32, text: "Live update" });
+  current.rev++;
+  await log.getByText("Live update").waitFor();
+  assert.ok(await log.evaluate((el) => Math.abs(el.scrollTop - 100) < 2));
+  await click("earlier");
+  await log.getByText("First message").waitFor();
+  assert.equal(await draft.isVisible(), false);
+  await work.locator("#session-pages [data-do=sessions-latest]").click();
+  await log.getByText("Live update").waitFor();
+  assert.ok(await bottom());
+  items.push({ kind: "tool", id: 33, text: "Completed · " + long + long });
+  current.rev++;
+  await log.locator("details").waitFor();
+  assert.ok(await bottom());
+  await click("stop");
+  await work.locator("#session-status").getByText("Ready").waitFor();
+  assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 4 });
+  await work.locator("#session-select").selectOption(other);
+  assert.equal(await draft.inputValue(), "other draft");
+  await p.keyboard.press("Escape");
+  await work.waitFor({ state: "hidden" });
+  assert.equal(changes.length, 4);
+  console.log(
+    "Sessions, approvals, drafts, mobile scrolling and paging passed",
+  );
+}

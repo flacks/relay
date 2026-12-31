@@ -1,0 +1,193 @@
+namespace live
+
+fn accepted() -> str { r#"{"ok":true}"# }
+fn stale() -> str { r#"{"error":"stale"}"# }
+fn route_hex(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for i in 0..length {
+        let b = value.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+enum SessionIntent {
+    List {},
+    New { project: str, title: str },
+    Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
+    Send { id: str, rev: u64, text: str },
+    Stop { id: str, rev: u64 },
+    Allow { id: str, rev: u64 },
+    Deny { id: str, rev: u64 },
+}
+
+priv fn session_label(text: str, limit: u64) -> bool {
+    if text.len() > limit || text.trim().is_empty() { return false }
+    for c in text.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn session_target(id: str, rev: u64) -> bool {
+    route_hex(id,32) && rev > 0 && rev <= 9_007_199_254_740_991
+}
+
+priv fn parse(body: str) -> SessionIntent fails { Failure } {
+    let bad = Failure {}
+    let req = std.json.decode<SessionIntent>(body) catch { _ => fail bad }
+    let valid = match req {
+        .List {} => true,
+        .New { project, title } => session_label(project,80) && session_label(title,100),
+        .Read { id, before } => session_target(id,before ?? 1),
+        .Send { id, rev, text } => session_target(id,rev) && text.len() <= 16384 &&
+            !text.trim().is_empty() && !text.contains("\u{0}"),
+        .Stop { id, rev } => session_target(id,rev),
+        .Allow { id, rev } => session_target(id,rev),
+        .Deny { id, rev } => session_target(id,rev),
+    }
+    if !valid { fail bad }
+    req
+}
+
+priv fn read_frame() -> SessionIntent needs { std.sys.Stdio } fails { Failure } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 102400 {
+        let n = std.sys.Stdio.read_in_max(mut buf,102400-buf.len()) catch { _ => fail Failure {} }
+        if n == 0 { fail Failure {} }
+        let end = std.bytes.find_byte(buf,buf.len()-n,buf.len(),10)
+        if end == buf.len() { continue }
+        if end+1 != buf.len() { fail Failure {} }
+        let raw = buf.to_str_range(0,end) catch { _ => fail Failure {} }
+        return parse(raw)?
+    }
+    fail Failure {}
+}
+
+// Projects are operator-supplied triples. Two labels can intentionally
+// share one working directory, which also means one writer lease.
+struct Project { label: str, cwd: str, exe: str, slot: u64 }
+
+priv fn catalog(args: Vec<str>) -> Vec<Project> fails { Failure } {
+    if args.len() < 3 || args.len() > 96 || args.len()%3 != 0 { fail Failure {} }
+    let projects: Vec<Project> = []
+    let i = 0u64
+    while i < args.len() {
+        let label = args[i]
+        let cwd = args[i+1]
+        let exe = args[i+2]
+        if !session_label(label,80) || !cwd.starts_with("/") || cwd == "/" ||
+           cwd != std.path.normalize(cwd) || !exe.starts_with("/") { fail Failure {} }
+        let slot = i
+        for other in projects {
+            if other.label == label { fail Failure {} }
+            if other.cwd == cwd { slot = other.slot }
+        }
+        projects.push(Project { label:label.clone(),cwd:cwd.clone(),exe:exe.clone(),slot })
+        i += 3
+    }
+    projects
+}
+
+priv fn project(projects: Vec<Project>, name: str) -> Project fails { Failure } {
+    for p in projects {
+        if p.label == name { return Project { label:name.clone(),cwd:p.cwd.clone(),exe:p.exe.clone(),slot:p.slot } }
+    }
+    fail Failure {}
+}
+
+priv fn index(projects: Vec<Project>) -> Listing needs { std.sys.Fs } fails { Failure } {
+    let data = Listing { projects:[],sessions:[] }
+    for p in projects { data.projects.push(p.label.clone()) }
+    let entries = std.sys.Fs.list(".") catch { _ => fail Failure {} }
+    for entry in entries {
+        if !entry.name.ends_with(".session") { continue }
+        let parts = entry.name.split(".")
+        if parts.len() != 2 || !route_hex(parts[0],32) { continue }
+        let s = observe(parts[0])?
+        if data.projects.contains(s.project) { data.sessions.push(summary(s)) }
+    }
+    data
+}
+
+priv fn create(projects: Vec<Project>, label: str, title: str)
+    -> str needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let _ = project(projects,label)?
+    let lock = std.sys.Fs.lock_path("catalog") catch { _ => fail Failure {} }
+    defer std.sys.Fs.Lock.release(move lock)
+    if index(projects)?.sessions.len() >= 128 { return r#"{"error":"full"}"# }
+    let entropy = std.sys.Random.bytes(16) catch { _ => fail Failure {} }
+    let id = std.enc.hex_str(entropy.view_of())
+    if !route_hex(id,32) || (std.sys.Fs.exists("$id.session") catch { _ => fail Failure {} }) { fail Failure {} }
+    let s = Session { id:id.clone(),project:label.clone(),title:title.trim() }
+    publish(mut s)?
+    "{\"id\":\"$id\"}"
+}
+
+priv fn answer(raw: str) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out("$raw\n") catch { _ => fail Failure {} }
+}
+
+// The worker owns the durable session. A disconnected HTTP client is not a
+// cancellation and a repeated Send against the old revision cannot run twice.
+priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str)
+    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let guard = std.sys.Fs.try_lock_path("$id.writer") catch { _ => fail Failure {} }
+    let .Some(lock) = move guard else { return stale() }
+    defer std.sys.Fs.Lock.release(move lock)
+    let s = load(id)?
+    if s.rev != rev || active(s) { return stale() }
+    let p = project(projects,s.project)?
+    let lease = std.sys.Fs.try_lock_path("checkout-${p.slot}") catch { _ => fail Failure {} }
+    let .Some(checkout) = move lease else { return r#"{"error":"busy"}"# }
+    defer std.sys.Fs.Lock.release(move checkout)
+    s.status = "running"
+    s.epoch = s.rev+1
+    record(mut s,"user",text)
+    publish(mut s)?
+    let _ = try answer(accepted())
+    if (try turn(mut s,p.exe,p.cwd,text)).is_ok() {
+        s.status = "idle"
+        s.approval = ""
+        let _ = try publish(mut s)
+    } else {
+        let _ = try interrupt(mut s)
+    }
+    ""
+}
+
+priv fn run(args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let projects = catalog(args)?
+    let req = read_frame()?
+    match req {
+        .List {} => std.json.encode(index(projects)?),
+        .New { project, title } => create(projects,project,title)?,
+        .Read { id, before } => {
+            let s = observe(id)?
+            let _ = project(projects,s.project)?
+            render(move s,before ?? 0)?
+        },
+        .Send { id, rev, text } => submit(projects,id,rev,text)?,
+        .Stop { id, rev } => signal(id,rev,"stop")?,
+        .Allow { id, rev } => signal(id,rev,"allow")?,
+        .Deny { id, rev } => signal(id,rev,"deny")?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.SystemProcess,std.sys.SystemStdio,
+        std.sys.Clock.Live,std.sys.Random.Live } {
+        let reply = run(std.os.args()) catch { _ => r#"{"error":"unavailable"}"# }
+        if !reply.is_empty() { answer(reply) catch { _ => return 1 } }
+        0
+    }
+}
+
+test "only a registered project selects paths and duplicate roots share one slot" {
+    let projects = catalog(["First","/app","/exe","Second","/app","/exe2","Third","/site","/exe3"])?
+    assert projects[0].slot == projects[1].slot && projects[1].slot != projects[2].slot
+    assert (try project(projects,"/other")).is_err()
+    assert (try parse(r#"{"op":"new","project":"First","title":"a","cwd":"/"}"#)).is_err()
+    assert (try parse(r#"{"op":"allow","id":"../","rev":1}"#)).is_err()
+    assert (try parse(r#"{"op":"list","op":"list"}"#)).is_err()
+}

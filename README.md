@@ -29,7 +29,9 @@ If your operator enabled a local checkout, use **Check integration** to see the 
 
 When a registered branch advances, select the project and choose **Check for updates**. Review the committed changes and choose **Refresh snapshot** for future tasks. Existing tasks and forks keep their files. To carry an older task forward, open **Rebase task…** and review the snapshot changes and any remaining edits. Confirmation creates a linked Ready task. See “Rebase an existing task” in `PROJECTS.md` for details.
 
-With [personal Codex handoff](native/README.md#personal-codex-handoff) enabled, open **Codex sessions** to find a saved thread, fork a completed turn or copy a resume command. The fork shares the checkout. Sending a question to the new child requires separate confirmation.
+Open [**Sessions**](native/README.md#native-conversations) to work directly in a registered checkout with personal Codex. Create a conversation, send a message and pick it up from another browser. The server keeps working when you close the tab. Use the board's isolated tasks instead when you want a proposed patch to review before it touches your files.
+
+With [personal Codex handoff](native/README.md#personal-codex-handoff) enabled, open **History & terminal** to find a saved thread, fork a completed turn or copy a resume command. The fork shares the checkout. Sending a question to the new child requires separate confirmation.
 
 Run `relay mcp "Example"` from a [project-scoped MCP client](native/README.md#read-only-mcp-tools) to read open tasks and the latest handoff. With [task sync](native/README.md#terminal-task-sync) enabled, a CLI session can claim work, post progress, ask for help and submit a report. [Live terminal sharing](native/README.md#shared-terminal) is a separate, optional integration.
 

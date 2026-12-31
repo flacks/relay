@@ -163,3 +163,90 @@ fn codex_session(c: Settings, intent: std.json.Value) -> std.json.Value
     }
     obj([("id",js(child.id)),("parent",js(id)),("canSend",flag(enabled))])
 }
+
+// A separate local socket owns the long-running turns. Only project labels
+// and opaque session IDs cross this boundary. Keep provider thread IDs,
+// paths and diagnostics out of the public response, including on failure.
+@derive(std.Json)
+priv struct LiveSummary { id: str, title: str, project: str, status: str, rev: u64 }
+@derive(std.Json)
+priv struct LiveIndex { projects: Vec<str>, sessions: Vec<LiveSummary> }
+@derive(std.Json)
+priv struct LiveItem { kind: str, text: str, id: u64 }
+@derive(std.Json)
+priv struct LivePage {
+    id: str, title: str, project: str, status: str, rev: u64
+    items: Vec<LiveItem>, approval: str
+}
+@derive(std.Json)
+priv struct LiveError { error: str }
+@derive(std.Json)
+priv struct LiveCreated { id: str }
+@derive(std.Json)
+priv struct LiveAck { ok: bool }
+
+priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem } {
+    if (try std.json.decode<LiveError>(raw)) is .Ok(problem) {
+        match problem.error {
+            "stale" => fail invalid("This session changed. Refresh before trying again."),
+            "busy" => fail invalid("Another Relay turn is using this checkout. Wait for it to finish."),
+            "full" => fail invalid("The session limit of 128 has been reached."),
+            _ => fail unavailable(),
+        }
+    }
+    match intent {
+        .List {} => {
+            let index = std.json.decode<LiveIndex>(raw) catch { _ => fail unavailable() }
+            for row in index.sessions {
+                if !route_hex(row.id,32) || row.rev == 0 { fail unavailable() }
+            }
+            std.json.encode(index)
+        },
+        .New { .. } => {
+            let created = std.json.decode<LiveCreated>(raw) catch { _ => fail unavailable() }
+            if !route_hex(created.id,32) { fail unavailable() }
+            std.json.encode(created)
+        },
+        .Read { id, before } => {
+            let page = std.json.decode<LivePage>(raw) catch { _ => fail unavailable() }
+            if page.id != id || page.rev == 0 { fail unavailable() }
+            let previous = 0u64
+            for item in page.items {
+                if item.id <= previous || (before is .Some(end) && item.id >= end) { fail unavailable() }
+                previous = item.id
+            }
+            std.json.encode(page)
+        },
+        _ => {
+            let ack = std.json.decode<LiveAck>(raw) catch { _ => fail unavailable() }
+            if !ack.ok { fail unavailable() }
+            std.json.encode(ack)
+        }
+    }
+}
+
+fn live_session(c: Settings, body: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let socket = setting(c,"RELAY_SESSIONS_SOCKET")
+    if !socket.starts_with("/") { fail invalid("Sessions are disabled.") }
+    let request = std.json.decode<SessionIntent>(body) catch { _ => fail unavailable() }
+    let .Some(raw) = bridge.checkout_request(socket,body,524288) else {
+        fail Problem { status: 503, message: "No session reply. Refresh before repeating an action." }
+    }
+    session_response(request,raw)?
+}
+
+test "session responses preserve ordered page IDs and hide server-only fields" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let request = SessionIntent.Read { id:id.clone(), before:.Some(5) }
+    let item = r#"{"kind":"assistant","text":"Done","id":4,"extra":true}"#
+    let raw = "{\"id\":\"$id\",\"title\":\"A\",\"project\":\"Demo\",\"status\":\"idle\",\"rev\":5,\"items\":[$item],\"approval\":\"\",\"thread\":\"hidden\"}"
+    let page = session_response(request,raw)?
+    assert !page.contains("hidden") && !page.contains("extra") && page.contains("Done")
+    assert (try session_response(request,raw.replace(id,"other"))).is_err()
+    assert (try session_response(request,raw.replace(item,"$item,$item"))).is_err()
+    assert (try session_response(request,raw.replace("\"id\":4","\"id\":5"))).is_err()
+    let result = session_response(.List {},r#"{"error":"internal trace"}"#) catch {
+        Problem { message, .. } => message.clone()
+    }
+    assert !result.contains("internal")
+}

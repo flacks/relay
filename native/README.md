@@ -445,15 +445,30 @@ Codex route with an unavailable client stays unavailable. Offline simulation
 does not require the client. The wire tests use disposable sockets and
 scripted responses, with no sign-in or model requests.
 
+### Native conversations
+
+Choose **Sessions → New session**, pick a project and give the conversation a title. Creating the session stays local. **Send** starts a new Codex thread on the first message and resumes that thread on later turns. The host uses personal Codex with GPT-6.3 Astra, Medium effort and Standard service. Submitted messages and relevant project context may go to OpenAI. Drafts stay in the tab.
+
+- The conversation can edit the selected **working checkout** immediately. Other editors and terminals can also change its files. Relay allows one active native turn per configured checkout, including shared project aliases. Use separate checkouts for parallel edits.
+- Scroll up to read without following new output. Choose **Earlier messages** for the previous page or return to the latest messages. Each browser wraps the conversation independently. Closing a tab or terminal leaves a submitted turn running. A stopped or interrupted turn may have already written files.
+- An extra command permission shows the exact command and directory. **Allow once** applies to that request only. Decline, stop or let the request expire after ten minutes. Unsupported permission types are refused. A turn can run for up to one hour.
+- This view shows submitted text, assistant responses and activity summaries. Messages are capped at 24 KiB. The original thread stays in Codex. Avoid resuming the same thread from the CLI while working in Relay. For live keystrokes, use [Shared terminal](#shared-terminal).
+
+To enable this optional feature, set `RELAY_SESSIONS_SOCKET` on the private board to an absolute path. Serve it with an accepting Unix socket and one `relay-live` process per connection. Provide the service with a persistent private working directory, umask 0077 and argument triples of project label, absolute checkout path and absolute Codex launcher path. Use the same canonical path for every alias. Keep the order of checkout groups stable across deployments while turns are running. Leave room for additional connections during a turn so clients can read progress, stop or answer a permission request. The first line of stdout acknowledges the durable submission. Keep the service alive when its client disconnects.
+
+Keep the board private to the account that can authorize edits. The worker launcher should expose only the selected checkout and Codex profile, disable inherited configuration, and isolate the service state and board control channel from executed commands. For project tools, expose a dedicated stdio connection to `relay mcp "Example" --tasks` tied to that project. Its task updates run without a separate prompt. The board never needs to open the login directory.
+
+The private service directory holds up to 128 session records, their recent messages and older pages. Treat them as sensitive project data. Each send uses the displayed revision. Relay never automatically repeats a send on disconnect or daemon failure. It marks an unfinished turn interrupted if its owner has exited.
+
 ### Personal Codex handoff
 
-Open **Codex sessions**. Filter the latest 50 sessions by title or project. Select one to see short excerpts from its latest 12 turns. For terminal use, select the resume command and run it on the same host in the same user account and directory. Keep only one client writing to a thread at a time.
+Open **History & terminal**. Filter the latest 50 sessions by title or project. Select one to see short excerpts from its latest 12 turns. For terminal use, select the resume command and run it on the same host in the same user account and directory. Keep only one client writing to a thread at a time.
 
 Choose a completed turn and review the cutoff. **Create private fork** asks Codex to save a child with the history through that turn, including earlier tool output. The parent stays intact. Both sessions point at the same checkout. Use a separate Git worktree for parallel edits.
 
 When sending is enabled, a new fork offers one read-only question. Take as long as you need to write it. **Preview message** checks the saved tip and opens a ten-minute window to **Send to OpenAI** using your personal account. If confirmation expires, preview again. Drafts stay in this browser tab while the picker is open. Closing the picker or reloading the page discards them.
 
-To return later, look for **First message** on the child in **Codex sessions**. Relay rechecks the latest turn when you open it. After sending, choose **Refresh** to check the result. If the reply is lost, check the child in Codex before doing anything else. This flow leaves tasks, project workers and shared memory alone.
+To return later, look for **First message** on the child in **History & terminal**. Relay rechecks the latest turn when you open it. After sending, choose **Refresh** to check the result. If the reply is lost, check the child in Codex before doing anything else. This flow leaves tasks, project workers and shared memory alone.
 
 This optional integration requires a private, single-user board. Anyone with board access can read the selected projects' titles and message excerpts and create forks. Enabling the second socket also lets that person spend the Codex user's model allowance. Leave both unset on a shared board.
 
@@ -514,11 +529,11 @@ Run the separately installed `relay-share` launcher in your terminal. To continu
 
 If your launcher offers a project picker, choose which board project this Codex session should use. This choice sets the eight Relay tools for that process, with automatic task updates. It stays in effect when Codex restores a different working directory. Press Enter to use the usual checkout settings. The choice doesn't change the repository where Codex edits files.
 
-In **Codex sessions**, refresh and choose **Open shared terminal**. Close any older terminal tab first. Only one browser can use the share at a time.
+In **History & terminal**, refresh and choose **Open shared terminal**. Close any older terminal tab first. Only one browser can use the share at a time.
 
 - **Board** or selecting a task keeps your terminal attached. Choose **Return to terminal** to resume typing.
 - **Full width** hides the task list on wider screens. Narrow screens use the entire workspace.
-- **Reconnect** retries the same share. If the launcher has restarted, select the new share in **Codex sessions**.
+- **Reconnect** retries the same share. If the launcher has restarted, select the new share in **History & terminal**.
 - **Disconnect** releases this browser's connection. Exit the CLI in the original terminal to stop sharing.
 
 Both views control the same terminal and display unsent input. Coordinate typing. Anyone with access to this private view can act with the CLI user's permissions, including approving prompts. Keep secrets and unrelated projects out of the shared terminal. Relay does not capture the terminal stream in task history.

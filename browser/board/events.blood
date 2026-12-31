@@ -73,6 +73,7 @@ priv fn action_reply(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
 }
 
 fn update(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) {
+    if session_event(mut s,e,data,mut out) { return }
     if terminal_event(mut s,e,mut out) { return }
     if e.op == "init" {
         s.light = field(e.meta,"theme") == "light"

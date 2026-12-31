@@ -1,0 +1,103 @@
+namespace live
+
+struct Wire {
+    deadline: u64
+    input: std.bytes.Bytes
+    serial: u64 = 0
+    consumed: u64 = 0
+    scan: u64 = 0
+    total: u64 = 0
+}
+
+fn launch(exe: str, cwd: str) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(exe)
+    cmd.cwd = cwd.clone()
+    cmd.args = ["app-server","--listen","stdio://","--disable","plugins","--disable","hooks",
+        "--disable","goals","--disable","multi_agent","--disable","apps","--disable","memories",
+        "-c","web_search=\"disabled\"","-c","analytics.enabled=false"]
+    cmd.timeout_ns = 3_615_000_000_000
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    std.sys.spawn_io(cmd,pipes) catch { _ => fail Failure {} }
+}
+
+// One tick returns Null so an idle provider cannot prevent Stop. Retain both
+// partial lines and unread notifications after a reply in the same pipe read.
+fn receive(mut child: std.sys.IoChild, mut w: Wire) -> std.json.Value
+    needs { std.sys.Clock } fails { Failure } {
+    if w.consumed == w.input.len() || w.consumed >= 65536 {
+        w.input.consume(w.consumed)
+        w.scan -= w.consumed
+        w.consumed = 0
+    }
+    let started = std.sys.Clock.now()
+    let until = std.num.min<u64>(w.deadline,started+200_000_000)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= w.deadline { fail Failure {} }
+        if now >= until { return .Null }
+        let end = std.bytes.find_byte(w.input,w.scan,w.input.len(),10)
+        if end-w.consumed > 4_194_304 { fail Failure {} }
+        if end < w.input.len() {
+            let line = w.input.to_str_range(w.consumed,end) catch { _ => fail Failure {} }
+            w.consumed = end+1
+            w.scan = end+1
+            let msg = std.json.Value.parse(line) catch { _ => fail Failure {} }
+            if !msg.is_object() { fail Failure {} }
+            return msg
+        }
+        w.scan = end
+        let count = child.read_stdout_within(mut w.input,until-now) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Null,
+            _ => fail Failure {}
+        }
+        w.total += count
+        if count == 0 || w.total > 67_108_864 { fail Failure {} }
+    }
+}
+
+// Bound writes too, including a long initial prompt on a full pipe.
+fn send(mut child: std.sys.IoChild, raw: str) needs { std.sys.Clock } fails { Failure } {
+    let deadline = std.sys.Clock.now()+5_000_000_000
+    let line = "$raw\n"
+    let at = 0u64
+    while at < line.len() {
+        if std.sys.Clock.now() >= deadline { fail Failure {} }
+        let bytes: [u8] = line
+        let n = child.write_some(bytes[at..bytes.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+            _ => fail Failure {}
+        }
+        if n == 0 { fail Failure {} }
+        at += n
+    }
+}
+
+fn request(mut child: std.sys.IoChild, mut w: Wire, name: str, params: str)
+    needs { std.sys.Clock } fails { Failure } {
+    w.serial += 1
+    send(mut child,"{\"id\":${w.serial},\"method\":\"$name\",\"params\":$params}")?
+}
+
+// Only for startup. Once the turn starts the duplex loop handles server
+// requests independently, even if their numeric ids match ours.
+fn rpc(mut child: std.sys.IoChild, mut w: Wire, name: str, params: str) -> std.json.Value
+    needs { std.sys.Clock } fails { Failure } {
+    request(mut child,mut w,name,params)?
+    for _ in 0..512 {
+        let msg = receive(mut child,mut w)?
+        if msg.is_null() { continue }
+        let method = field(msg,"method")
+        if msg.get_view("id") is .Some(_) {
+            if msg.get_view("method") is .Some(_) || member(msg,"id").as_u64() != .Some(w.serial) ||
+                msg.get_view("error") is .Some(_) || !member(msg,"result").is_object() { fail Failure {} }
+            return member(msg,"result")
+        }
+        if method.is_empty() || method == "error" || method == "model/rerouted" ||
+            method == "turn/started" || method == "item/started" { fail Failure {} }
+    }
+    fail Failure {}
+}

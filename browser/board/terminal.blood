@@ -88,7 +88,7 @@ fn terminal_event(mut s: Model, e: Signal, mut out: Vec<Command>) -> bool {
     }
     if action == "terminal-reconnect" {
         // Retry this one share only. A new launcher is a different session
-        // and always requires a fresh, explicit choice in Codex sessions.
+        // and always requires a fresh, explicit choice in History & terminal.
         connect_terminal(s.terminal.share,mut out)
         return true
     }

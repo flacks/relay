@@ -1,0 +1,447 @@
+namespace page
+
+// One document can switch between several conversations. Only the server
+// owns turns. A tab keeps drafts locally and never retries a mutation.
+struct Sessions {
+    mounted: bool = false
+    visible: bool = false
+    id: str = ""
+    status: str = ""
+    rev: u64 = 0
+    earlier: Vec<u64> = []
+    first: u64 = 0
+    serial: u64 = 0
+    listing: str = ""
+    reading: str = ""
+    pending: str = ""
+    drafts: std.Map<str,str> = std.Map.new<str,str>()
+}
+
+priv fn workspace_shell() -> str {
+    let content = r#"<dialog id="sessions" aria-label="Sessions">
+      <div class="session-rail">
+        <div class="session-tools"><button data-do="sessions-close" title="Return to board">"#
+    content.push(ico("back"))
+    content.push(r#"Board</button>
+          <button data-do="sessions-new" title="New session">"#)
+    content.push(ico("plus"))
+    content.push(r#"New session</button></div>
+        <select id="session-select" aria-label="Switch session"></select>
+        <h3>Sessions</h3><div id="session-list"></div>
+      </div>
+      <div class="session-pane">
+        <div id="session-error" role="alert" hidden></div>
+        <div class="session-welcome">
+          <form id="session-create" autocomplete="off">
+            <h2>New session</h2>
+            <p>Conversations run on the server. Close the tab and pick up submitted messages on another device.</p>
+            <label>Registered checkout<select name="project" required></select></label>
+            <label>Session title<input name="title" required maxlength="100" placeholder="What are you working on?"></label>
+            <p>When you send, personal Codex can edit this checkout and update this project’s tasks through Relay MCP. Other sessions may be editing the same files.</p>
+            <small>GPT-6.3 Astra sends context to OpenAI. Commands outside the sandbox need your approval.</small>
+            <button class="primary" disabled>Create session</button>
+          </form>
+        </div>
+        <div class="session-view" hidden>
+          <div class="session-heading">
+            <div><small id="session-project"></small><h2 id="session-title"></h2></div>
+            <span role="status" id="session-status"></span>
+            <button data-do="sessions-latest" aria-label="Jump to latest" title="Jump to latest">"#)
+    content.push(ico("jump"))
+    content.push(r#"</button>
+          </div>
+          <div id="session-log" role="region" aria-label="Recent messages" tabindex="0"></div>
+          <div id="session-pages" hidden>
+            <button data-do="sessions-newer">Newer</button>
+            <button data-do="sessions-latest">Return to latest</button>
+          </div>
+          <div class="session-actions">
+            <div id="session-access" hidden>
+              <strong>Allow this command outside the sandbox?</strong>
+              <pre dir="ltr"></pre>
+              <button data-do="sessions-deny">Deny</button>
+              <button data-do="sessions-allow">Allow once</button>
+            </div>
+            <form id="session-send" autocomplete="off">
+              <small>OpenAI · GPT-6.3 Astra · Checkout edits &amp; project tasks</small>
+              <textarea name="text" aria-label="Message" rows="2" maxlength="16384" placeholder="Message Codex…" spellcheck="false"></textarea>
+              <button data-do="sessions-stop" type="button" hidden>Stop</button>
+              <button class="primary" disabled>Send"#)
+    content.push(ico("send"))
+    content.push(r#"</button></form>
+          </div>
+        </div>
+      </div>
+    </dialog>"#)
+    content
+}
+
+priv fn session_error(mut out: Vec<Command>, message: str) {
+    text(mut out,"#session-error",message)
+    flag(mut out,"#session-error","hidden",message.is_empty())
+}
+
+priv fn session_tag(mut w: Sessions, op: str) -> str {
+    w.serial += 1
+    "sessions:$op:${w.serial}"
+}
+
+priv fn session_poll(mut w: Sessions,mut out: Vec<Command>,list_now: bool) {
+    if !w.visible || !w.pending.is_empty() { return }
+    if list_now && w.listing.is_empty() {
+        let tag = session_tag(mut w,"list")
+        w.listing = tag
+        request(mut out,w.listing,"sessions",r#"{"op":"list"}"#)
+    }
+    // An unchanged idle conversation can be large. The index provides
+    // enough information to notice a new turn from another device.
+    if list_now && (session_writable(w) || w.status == "approval") { return }
+    if !w.id.is_empty() && w.reading.is_empty() && w.earlier.is_empty() {
+        let tag = session_tag(mut w,"read")
+        w.reading = tag
+        request(mut out,w.reading,"sessions","{\"op\":\"read\",\"id\":\"${w.id}\"}")
+    }
+}
+
+priv fn session_status(value: str) -> str {
+    match value {
+        "approval" => "Needs approval",
+        "interrupted" => "Interrupted",
+        "running" => "Working",
+        "idle" => "Ready",
+        _ => "Connecting…",
+    }
+}
+
+priv fn session_writable(w: Sessions) -> bool { w.status == "idle" || w.status == "interrupted" }
+
+priv fn session_controls(w: Sessions,mut out: Vec<Command>) {
+    let moving = !w.pending.is_empty()
+    flag(mut out,"#session-select,#session-list button,[data-do=sessions-new],#session-create :is(select,input,button),#session-access button,[data-do=sessions-stop]","disabled",moving)
+    flag(mut out,"#session-send textarea","readonly",moving)
+    flag(mut out,"#session-send .primary","disabled",moving || !session_writable(w))
+    flag(mut out,"#session-send .primary","hidden",w.status == "running" || w.status == "approval")
+    flag(mut out,"[data-do=sessions-stop]","hidden",w.status != "running" && w.status != "approval")
+}
+
+priv fn session_select(mut w: Sessions,id: str,mut out: Vec<Command>) {
+    if !id.is_empty() && !hex_id(id,32) { return }
+    if id != w.id {
+        w.id = id.clone()
+        attr(mut out,"#session-status","class","")
+        w.reading = ""
+        w.status = ""
+        w.rev = 0
+        w.earlier.clear()
+        w.first = 0
+        flag(mut out,"#session-pages","hidden",true)
+        flag(mut out,".session-actions","hidden",false)
+        text(mut out,"#session-title,#session-project,#session-access pre,#session-log","")
+        text(mut out,"#session-status",session_status(""))
+        flag(mut out,"#session-access","hidden",true)
+        emit(mut out,"value","#session-send textarea",field(w.drafts,id))
+    }
+    session_error(mut out,"")
+    attr(mut out,"#session-list button","aria-pressed","false")
+    if !id.is_empty() { attr(mut out,"#session-list [data-id=\"$id\"]","aria-pressed","true") }
+    emit(mut out,"value","#session-select",id)
+    flag(mut out,".session-welcome","hidden",!id.is_empty())
+    flag(mut out,".session-view","hidden",id.is_empty())
+    session_controls(w,mut out)
+    session_poll(mut w,mut out,true)
+}
+
+priv fn session_index(mut w: Sessions,data: std.json.Value,mut out: Vec<Command>) {
+    let projects = ""
+    for p in rows(data,"projects") {
+        let name = esc(plain(p))
+        projects.push("<option value=\"$name\">$name</option>")
+    }
+    emit(mut out,"memo","#session-create select",projects)
+    flag(mut out,"#session-create button","disabled",projects.is_empty())
+    let choices = "<option value=\"\">New session</option>"
+    let list = ""
+    for row in rows(data,"sessions") {
+        let id = string(row,"id")
+        if !hex_id(id,32) { continue }
+        if id == w.id && num(row,"rev") > w.rev { session_poll(mut w,mut out,false) }
+        let status = string(row,"status")
+        let title = html(row,"title")
+        let project = html(row,"project")
+        let label = session_status(status)
+        let detail = "<strong>$title</strong><small>$project · <span>$label</span></small>"
+        list.push(btn("sessions-pick",detail,"session-row ${esc(status)}",id))
+        choices.push("<option value=\"$id\">$title · $project · $label</option>")
+    }
+    if list.is_empty() { list = "<p>Your conversations will appear here.</p>" }
+    emit(mut out,"memo","#session-list",list)
+    emit(mut out,"memo","#session-select",choices)
+    emit(mut out,"value","#session-select",w.id)
+    if !w.id.is_empty() { attr(mut out,"#session-list [data-id=\"${w.id}\"]","aria-pressed","true") }
+}
+
+priv fn session_messages(mut w: Sessions,data: std.json.Value) -> str {
+    let log = ""
+    let items = rows(data,"items")
+    w.first = if items.is_empty() { 0u64 } else { num(items[0],"id") }
+    if w.first > 1 { log.push(btn("sessions-earlier","Earlier messages")) }
+    for item in items {
+        let kind = string(item,"kind")
+        let id = num(item,"id")
+        let who = match kind {
+            "user" => "You",
+            "assistant" => "Codex",
+            "tool" => "Tool",
+            _ => "Relay",
+        }
+        let raw = string(item,"text")
+        let message = if kind == "tool" && raw.len() > 240 {
+            "<details data-seq=\"$id\"><summary>${esc(shorten(raw,110))}…</summary>${esc(raw)}</details>"
+        } else { esc(raw) }
+        log.push("<div class=\"session-entry ${esc(kind)}\" data-anchor=\"$id\"><strong>$who</strong><div>$message</div></div>")
+    }
+    if log.is_empty() { "<p>Send the first message when you’re ready.</p>" } else { log }
+}
+
+priv fn session_snapshot(mut w: Sessions,data: std.json.Value,mut out: Vec<Command>) {
+    if string(data,"id") != w.id { return }
+    let rev = num(data,"rev")
+    if !w.status.is_empty() && rev <= w.rev { return }
+    let fresh = w.status.is_empty()
+    w.rev = rev
+    w.status = string(data,"status")
+    if !fresh { emit(mut out,"remember","#session-log","48","session") }
+    text(mut out,"#session-project",string(data,"project"))
+    text(mut out,"#session-title",string(data,"title"))
+    text(mut out,"#session-status",session_status(w.status))
+    attr(mut out,"#session-status","class",w.status)
+    markup(mut out,"#session-log",session_messages(mut w,data))
+    let approval = string(data,"approval")
+    flag(mut out,"#session-access","hidden",w.status != "approval" || approval.is_empty())
+    text(mut out,"#session-access pre",approval)
+    session_controls(w,mut out)
+    if fresh { emit(mut out,"scroll","#session-log","1000000000") }
+    else { emit(mut out,"restore","#session-log","","session") }
+}
+
+// Older pages freeze the conversation, never the worker. Resume from a
+// fresh current revision before exposing any turn or approval controls.
+priv fn session_page(mut w: Sessions,op:str,mut out:Vec<Command>) {
+    if w.id.is_empty() || w.reading.starts_with("sessions:page") { return }
+    if op == "earlier" && w.first > 1 {
+        w.earlier.push(w.first)
+    } else if op == "newer" {
+        let _ = w.earlier.pop() catch { _ => return }
+    } else if op == "latest" {
+        if w.earlier.is_empty() { emit(mut out,"scroll","#session-log","1000000000"); return }
+        w.earlier.clear()
+    } else { return }
+    w.reading = ""
+    w.status = ""
+    session_error(mut out,"")
+    text(mut out,"#session-status","Loading…")
+    flag(mut out,".session-actions","hidden",true)
+    flag(mut out,"#session-pages","hidden",false)
+    if w.earlier.is_empty() { session_poll(mut w,mut out,true); return }
+    let cursor = w.earlier[w.earlier.len()-1]
+    let tag = session_tag(mut w,"page-$op")
+    w.reading = tag
+    request(mut out,w.reading,"sessions","{\"op\":\"read\",\"id\":\"${w.id}\",\"before\":$cursor}")
+}
+
+priv fn session_draft(mut w: Sessions,value: str,mut out: Vec<Command>) {
+    let was_empty = w.drafts.is_empty()
+    if value.is_empty() { let _ = w.drafts.remove(w.id) }
+    else { w.drafts.insert(w.id.clone(),value.clone()) }
+    if was_empty != w.drafts.is_empty() {
+        emit(mut out,"dirty","",if was_empty { "true" } else { "false" })
+    }
+}
+
+priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) {
+    if e.id != w.listing && e.id != w.reading && e.id != w.pending { return }
+    let result = reply(data)
+    let error = string(result,"error")
+    let success = ok(e) && error.is_empty() && result.is_object()
+    if e.id == w.listing {
+        w.listing = ""
+        if success { session_index(mut w,result,mut out); return }
+    } else if e.id == w.reading {
+        w.reading = ""
+        if success && string(result,"id") == w.id {
+            if !w.earlier.is_empty() {
+                text(mut out,"#session-status","Earlier")
+                markup(mut out,"#session-log",session_messages(mut w,result))
+                emit(mut out,"scroll","#session-log",if e.id.ends_with("page-newer") { "0" } else { "1000000000" })
+            } else if !e.selecting || w.status.is_empty() {
+                flag(mut out,"#session-pages","hidden",true)
+                flag(mut out,".session-actions","hidden",false)
+                session_snapshot(mut w,result,mut out)
+            }
+            return
+        }
+    } else {
+        w.pending = ""
+        session_controls(w,mut out)
+        if e.id.starts_with("sessions:new:") {
+            let id = string(result,"id")
+            if success && hex_id(id,32) {
+                emit(mut out,"value","#session-create input","")
+                session_select(mut w,id,mut out)
+                return
+            }
+        } else if success && enabled(result,"ok") {
+            if e.id.starts_with("sessions:send:") {
+                session_draft(mut w,"",mut out)
+                emit(mut out,"value","#session-send textarea","")
+                emit(mut out,"scroll","#session-log","1000000000")
+            }
+            // Require a fresh snapshot before another click can reuse the
+            // same approval, or send a second message with the old revision.
+            w.status = "pending"
+            text(mut out,"#session-status","Updating…")
+            session_controls(w,mut out)
+            flag(mut out,"#session-access","hidden",true)
+            session_poll(mut w,mut out,true)
+            return
+        }
+        session_poll(mut w,mut out,true)
+        if error.is_empty() {
+            session_error(mut out,"Action unconfirmed. Check the conversation before trying again.")
+            return
+        }
+    }
+    session_error(mut out,if error.is_empty() { "Couldn’t refresh sessions. Reopen to retry." } else { error })
+}
+
+priv fn session_mutation(mut w: Sessions,op: str,e: Signal,mut out:Vec<Command>) {
+    let body = std.Map.new<str,std.json.Value>()
+    body.insert("op",encode_text(op))
+    if op == "new" {
+        if !w.id.is_empty() { return }
+        let title = field(e.fields,"title").trim()
+        if title.is_empty() || title.len() > 100 {
+            session_error(mut out,"Choose a title of 1 to 100 UTF-8 bytes.")
+            return
+        }
+        body.insert("project",encode_text(field(e.fields,"project")))
+        body.insert("title",encode_text(title))
+    } else {
+        if w.id.is_empty() || !w.earlier.is_empty() { return }
+        if op == "send" {
+            if !session_writable(w) { return }
+            let message = field(e.fields,"text")
+            if message.trim().is_empty() || message.len() > 16384 {
+                session_error(mut out,"Enter a message of up to 16 KiB.")
+                return
+            }
+            body.insert("text",encode_text(message))
+        } else if w.status != "approval" && !(op == "stop" && w.status == "running") { return }
+        body.insert("id",encode_text(w.id))
+        body.insert("rev",encode_num(w.rev))
+    }
+    w.reading = ""
+    w.listing = ""
+    let tag = session_tag(mut w,op)
+    w.pending = tag
+    session_controls(w,mut out)
+    session_error(mut out,"")
+    request(mut out,w.pending,"sessions",std.json.encode(body))
+}
+
+fn session_event(mut s: Model,e: Signal,data:[u8],mut out:Vec<Command>) -> bool {
+    let action = if e.op == "click" { field(e.meta,"do") } else { "" }
+    if action == "sessions" {
+        if e.modal || !s.cfg.sessions { return true }
+        s.menu = false
+        toggle(mut out,"body","menu",false)
+        if !s.workspace.mounted {
+            emit(mut out,"append","body",workspace_shell())
+            s.workspace.mounted = true
+        }
+        emit(mut out,"open","#sessions")
+        s.workspace.visible = true
+        session_poll(mut s.workspace,mut out,true)
+        emit(mut out,"interval","","5000","sessions")
+        emit(mut out,"interval","","1200","sessions-active")
+        return true
+    }
+    session_input(mut s.workspace,e,action,data,mut out)
+}
+
+priv fn session_input(mut w: Sessions,e: Signal,action: str,data:[u8],mut out:Vec<Command>) -> bool {
+    if e.op == "response" && e.id.starts_with("sessions:") {
+        session_reply(mut w,e,data,mut out)
+        return true
+    }
+    if !w.visible { return false }
+    if e.op == "close" && e.id == "sessions" {
+        w.visible = false
+        if w.status.is_empty() { w.earlier.clear() }
+        w.reading = ""
+        w.listing = ""
+        emit(mut out,"timer","","0","sessions")
+        emit(mut out,"timer","","0","sessions-active")
+    } else if action == "sessions-close" {
+        emit(mut out,"close","#sessions")
+    } else if e.op == "visibility" || (e.op == "timer" && (e.id == "sessions" || e.id == "sessions-active")) {
+        let full = e.id != "sessions-active"
+        if !e.hidden && e.modal && !e.selecting && (full || w.status == "running" || w.status == "pending") {
+            session_poll(mut w,mut out,full)
+        }
+    } else if !e.modal || !w.pending.is_empty() { return false }
+    else if action == "sessions-new" { session_select(mut w,"",mut out) }
+    else if action == "sessions-pick" { session_select(mut w,field(e.meta,"id"),mut out) }
+    else if e.op == "change" && e.id == "session-select" { session_select(mut w,e.value,mut out) }
+    else if e.op == "input" && e.form == "session-send" { session_draft(mut w,e.value,mut out) }
+    else if e.op == "submit" && e.id == "session-create" { session_mutation(mut w,"new",e,mut out) }
+    else if e.op == "submit" && e.id == "session-send" { session_mutation(mut w,"send",e,mut out) }
+    else if action == "sessions-allow" { session_mutation(mut w,"allow",e,mut out) }
+    else if action == "sessions-deny" { session_mutation(mut w,"deny",e,mut out) }
+    else if action == "sessions-stop" { session_mutation(mut w,"stop",e,mut out) }
+    else if action == "sessions-latest" { session_page(mut w,"latest",mut out) }
+    else if action == "sessions-earlier" { session_page(mut w,"earlier",mut out) }
+    else if action == "sessions-newer" { session_page(mut w,"newer",mut out) }
+    else { return false }
+    true
+}
+
+test "session navigation rejects stale reads, replays only newer revisions and preserves drafts" {
+    let w = Sessions { visible:true }
+    let out = Vec.new<Command>()
+    let a = "0123456789abcdef0123456789abcdef"
+    let b = "fedcba9876543210fedcba9876543210"
+    session_select(mut w,a,mut out)
+    let old = Signal { op:"response", id:w.reading.clone(), status:200 }
+    session_draft(mut w,"local",mut out)
+    session_select(mut w,b,mut out)
+    out.clear()
+    session_reply(mut w,old,std.bytes.of_str("{\"id\":\"$a\",\"status\":\"approval\",\"rev\":1}"),mut out)
+    assert out.is_empty() && w.id == b && w.status.is_empty()
+    session_snapshot(mut w,std.json.Value.parse("{\"id\":\"$b\",\"status\":\"idle\",\"rev\":3}")?,mut out)
+    out.clear()
+    session_snapshot(mut w,std.json.Value.parse("{\"id\":\"$b\",\"status\":\"approval\",\"rev\":2}")?,mut out)
+    assert out.is_empty() && w.rev == 3 && w.status == "idle"
+    session_select(mut w,a,mut out)
+    assert field(w.drafts,a) == "local" && field(w.drafts,b).is_empty()
+}
+
+test "session polling pauses in hidden tabs and a closed view cannot repeat a pending decision" {
+    let w = Sessions { visible:true, id:"0123456789abcdef0123456789abcdef", rev:4, status:"approval" }
+    let out = Vec.new<Command>()
+    let tick = Signal { op:"timer", id:"sessions", modal:true, hidden:true }
+    assert session_input(mut w,tick,"",[],mut out)
+    assert out.is_empty()
+    let click = Signal { op:"click", modal:true }
+    assert session_input(mut w,click,"sessions-deny",[],mut out)
+    let tag = w.pending.clone()
+    assert tag.starts_with("sessions:deny:")
+    out.clear()
+    let _ = session_input(mut w,click,"sessions-allow",[],mut out)
+    assert out.is_empty() && w.pending == tag
+    assert session_input(mut w,Signal{op:"close",id:"sessions"},"",[],mut out)
+    out.clear()
+    session_reply(mut w,Signal{op:"response",id:tag,status:200},std.bytes.of_str(r#"{"ok":true}"#),mut out)
+    assert !w.visible && w.pending.is_empty()
+    for cmd in out { assert cmd.op != "fetch" }
+}

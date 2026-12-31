@@ -81,7 +81,7 @@ export async function mount(url, { surface, timeout } = {}) {
     hour: "2-digit",
     minute: "2-digit",
   });
-  function remember(el, key) {
+  function remember(el, key, margin) {
     const { top, bottom } = el.getBoundingClientRect();
     const row =
       el.scrollTop &&
@@ -99,6 +99,8 @@ export async function mount(url, { surface, timeout } = {}) {
       });
     }
     positions.set(key, {
+      bottom:
+        margin && el.scrollHeight - el.scrollTop - el.clientHeight <= +margin,
       folds,
       top: el.scrollTop,
       anchor: row?.dataset?.anchor,
@@ -119,8 +121,13 @@ export async function mount(url, { surface, timeout } = {}) {
     const row =
       state.anchor &&
       el.querySelector('[data-anchor="' + CSS.escape(state.anchor) + '"]');
+    if (state.bottom) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
     el.scrollTop = row
-      ? row.getBoundingClientRect().top -
+      ? el.scrollTop +
+        row.getBoundingClientRect().top -
         el.getBoundingClientRect().top -
         state.offset
       : state.top;
@@ -212,7 +219,7 @@ export async function mount(url, { surface, timeout } = {}) {
               }
               break;
             case "remember":
-              remember(node, key);
+              remember(node, key, value);
               break;
             case "restore":
               restore(node, key);

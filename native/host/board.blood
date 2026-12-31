@@ -152,6 +152,7 @@ fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Rando
         ("live",flag(live(c,"strata"))),("memoryProjects",path_array(file_keys(memory_projects(c)))),
         ("refreshProjects",path_array(refresh_projects(c))),
         ("codex",flag(setting(c,"RELAY_PERSONAL_SOCKET").starts_with("/"))),
+        ("sessions",flag(setting(c,"RELAY_SESSIONS_SOCKET").starts_with("/"))),
         ("integrationProjects",path_array(file_keys(integration_sockets(c)))),
         ("library",library_status(c)?)
     ]),lessons)
@@ -177,6 +178,7 @@ fn read_api(c: Settings, path: str) -> std.json.Value needs { Dispatch, std.sys.
 }
 
 fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    if call.op == "sessions" { return live_session(c,call.body)? }
     let tid = call.task_id
     let query = obj([("op",js(call.op)),("id",num(tid)),("query",js(call.body))])
     let result = match call.op {

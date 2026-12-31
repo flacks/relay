@@ -1,0 +1,6 @@
+Package {
+    name: "live"
+    src: "."
+    entry: "live.main"
+    ffi: Ffi {}
+}

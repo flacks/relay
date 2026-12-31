@@ -29,7 +29,7 @@ authenticate a user.
 ## Read-only board and Peek
 
 `relay-peek PATH` opens an existing Relay SQLite database through Blood’s
-read-only [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/bsqlite)
+read-only [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/bsqlite)
 API. It takes one snapshot of task IDs and metadata, closes the database and
 writes the JSON for `/api/peek` to stdout. Only open tasks appear, pinned first
 and then ordered by ID within each group. Each card contains its ID, priority,
@@ -310,7 +310,7 @@ output so a retry cannot expose extra source files to a model.
 
 ## Build and verify
 
-Run the [root build](../README.md) first. Use Blood 0.0.26 and its matching
+Run the [root build](../README.md) first. Use Blood 0.0.28 and its matching
 source tree. Tests use disposable databases.
 
 ```sh

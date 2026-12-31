@@ -6,7 +6,7 @@ Relay is a single-user coding workspace. Guide a worker, review diffs and tests,
 
 ## Run locally
 
-Build with [Blood 0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26), its matching source tree, Clang and LLVM’s `wasm-ld`. The [native host](native/README.md) uses Git and curl. The browser runs Blood compiled to WebAssembly. A small JavaScript bridge connects the modules to browser events, storage and network APIs.
+Build with [Blood 0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28), its matching source tree, Clang and LLVM’s `wasm-ld`. The [native host](native/README.md) uses Git and curl. The browser runs Blood compiled to WebAssembly. A small JavaScript bridge connects the modules to browser events, storage and network APIs.
 
 ```sh
 export BLOOD_SOURCE=/path/to/blood

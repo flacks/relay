@@ -3,7 +3,7 @@ Package {
     src: "."
     entry: "relay.main"
     deps: [
-        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "review", caps: [.Process] }
     ]
 }

@@ -3016,7 +3016,11 @@ async function checkAgentMap(p, current, agents, items, task) {
   assert.ok(await original.evaluate((el) => el.isConnected));
   task.rev = 2;
   task.stage = "Working";
-  await p.locator("#list h3").filter({ hasText: "Working" }).waitFor();
+  // Board refresh runs every four seconds, longer than the suite default.
+  await p
+    .locator("#list h3")
+    .filter({ hasText: "Working" })
+    .waitFor({ timeout: 9000 });
   assert.ok(await fold.evaluate((el) => el.open));
   await pin.click();
   await p.setViewportSize({ width: 390, height: 700 });

@@ -471,6 +471,8 @@ To enable this optional feature, set `RELAY_SESSIONS_SOCKET` on the private boar
 
 Keep the board private to the account that can authorize edits. The worker launcher should expose only the selected checkout and Codex profile, disable inherited configuration, and isolate the service state and board control channel from executed commands. For project tools, expose a dedicated stdio connection to `relay mcp "Example" --tasks` tied to that project. Its task updates run without a separate prompt. The board never needs to open the login directory.
 
+Codex may start a subagent while the parent is working. Relay waits for the parent turn to finish. Child messages stay out of the parent timeline, and requests to approve commands on another thread are refused. On interruption, the notice describes the failure category without copying private provider errors. Check the checkout and the task status before continuing.
+
 The private service directory holds up to 128 session records, their recent messages and older pages. Treat them as sensitive project data. Each send uses the displayed revision. Relay never automatically repeats a send on disconnect or daemon failure. It marks an unfinished turn interrupted if its owner has exited.
 
 ### Personal Codex handoff

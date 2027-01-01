@@ -304,20 +304,40 @@ priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd
         if event.is_null() { continue }
         let name = field(event,"method")
         let p = member(event,"params")
+        // An app-server can multiplex subagent threads on the same stream.
+        // Their completions and errors never resolve the parent turn. Do not
+        // surface their prompts here or borrow the parent's approval policy.
+        let thread = field(p,"threadId")
+        if thread != s.thread && codex_id(thread) {
+            if event.get_view("id") is .Some(_) {
+                let key = member(event,"id")
+                if name.is_empty() || (!key.is_str() && key.as_i64() is .None) {
+                    fail Failure { kind: .Unexpected }
+                }
+                send(mut child,"{\"id\":${key.encode()},\"error\":{\"code\":-32601,\"message\":\"Request outside the active thread\"}}")?
+            }
+            continue
+        }
         if event.get_view("id") is .Some(_) {
             if stopping { continue }
-            if name.is_empty() || field(p,"threadId") != s.thread || field(p,"turnId") != id { fail Failure {} }
+            if name.is_empty() || thread != s.thread || field(p,"turnId") != id { fail Failure { kind: .Unexpected } }
             stop = approval(mut s,mut child,event,cwd,w.deadline)?
             continue
         }
         if name == "error" && member(p,"willRetry").as_bool() == .Some(true) { continue }
-        if name == "error" || name == "model/rerouted" { fail Failure {} }
+        if name == "error" { fail Failure { kind: .Provider } }
+        if name == "model/rerouted" { fail Failure { kind: .Rerouted } }
         if name == "turn/completed" {
             let t = member(p,"turn")
-            if field(p,"threadId") != s.thread || field(t,"id") != id { fail Failure {} }
-            return !stopping && field(t,"status") == "completed"
+            if thread != s.thread || field(t,"id") != id ||
+                (p.get_view("turnId") is .Some(_) && field(p,"turnId") != id) {
+                fail Failure { kind: .Unexpected }
+            }
+            if !member(t,"error").is_null() { fail Failure { kind: .Provider } }
+            // Stop may have arrived while waiting for this final frame.
+            return !stopping && control(s) != "stop" && field(t,"status") == "completed"
         }
-        if !stopping && field(p,"threadId") == s.thread && field(p,"turnId") == id {
+        if !stopping && thread == s.thread && field(p,"turnId") == id {
             progress(mut s,mut stream,name,p)?
         }
     }
@@ -332,9 +352,10 @@ fn turn(mut s: Session, move child: std.sys.IoChild, mut w: Wire, cwd: str, text
     // Give Codex a bounded window to persist clean and interrupted turns.
     child.close_stdin()
     let exit = child.wait_within(5_000_000_000) catch { _ => .None }
-    if exit is .None { child.abort(); fail Failure {} }
+    if exit is .None { child.abort(); fail Failure { kind: .Shutdown } }
     let status = child.close_exit() catch { _ => fail Failure {} }
-    if !completed || status != (.Code { code: 0 }) { fail Failure {} }
+    if !completed { fail Failure { kind: .Incomplete } }
+    if status != (.Code { code: 0 }) { fail Failure { kind: .Shutdown } }
 }
 
 test "model speed values are service tiers and a malformed offer is rejected" {

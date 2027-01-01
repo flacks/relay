@@ -172,14 +172,14 @@ priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str, choice: Opt
     publish(mut s) catch { e => { child.abort(); fail e } }
     let ack = if choice is .Some(_) { "{\"ok\":true,\"project\":${std.json.encode(s.project)}}" } else { accepted() }
     let _ = try answer(ack)
-    if (try turn(mut s,move child,mut w,p.cwd,text,fresh)).is_ok() {
-        s.status = "idle"
-        s.yolo = false
-        s.approval = ""
-        let _ = try publish(mut s)
-    } else {
-        let _ = try interrupt(mut s)
-    }
+    turn(mut s,move child,mut w,p.cwd,text,fresh) catch { e => {
+        let _ = try interrupt(mut s,e.kind)
+        return ""
+    } }
+    s.status = "idle"
+    s.yolo = false
+    s.approval = ""
+    let _ = try publish(mut s)
     ""
 }
 

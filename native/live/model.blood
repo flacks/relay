@@ -1,7 +1,10 @@
 namespace live
 
 @derive(Copy)
-struct Failure {}
+enum FailureKind { Connection, Unexpected, Provider, Rerouted, Incomplete, Shutdown, LostOwner, Limit, Timeout }
+
+@derive(Copy)
+struct Failure { kind: FailureKind = .Connection }
 
 // A missing choice on an older record has the original fixed route.
 // Partial choices are invalid, including on disk.

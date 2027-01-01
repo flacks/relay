@@ -53,10 +53,10 @@ fn receive(mut child: std.sys.IoChild, mut w: Wire) -> std.json.Value
     let until = std.num.min<u64>(w.deadline,started+200_000_000)
     loop {
         let now = std.sys.Clock.now()
-        if now >= w.deadline { fail Failure {} }
+        if now >= w.deadline { fail Failure { kind: .Timeout } }
         if now >= until { return .Null }
         let end = std.bytes.find_byte(w.input,w.scan,w.input.len(),10)
-        if end-w.consumed > 4_194_304 { fail Failure {} }
+        if end-w.consumed > 4_194_304 { fail Failure { kind: .Limit } }
         if end < w.input.len() {
             let line = w.input.to_str_range(w.consumed,end) catch { _ => fail Failure {} }
             w.consumed = end+1
@@ -71,7 +71,8 @@ fn receive(mut child: std.sys.IoChild, mut w: Wire) -> std.json.Value
             _ => fail Failure {}
         }
         w.total += count
-        if count == 0 || w.total > 67_108_864 { fail Failure {} }
+        if count == 0 { fail Failure {} }
+        if w.total > 67_108_864 { fail Failure { kind: .Limit } }
     }
 }
 

@@ -43,11 +43,23 @@ fn publish(mut s: Session) needs { std.sys.Fs } fails { Failure } {
     store("${s.id}.session",std.json.encode(s))?
 }
 
-fn interrupt(mut s: Session) needs { std.sys.Fs } fails { Failure } {
+fn interrupt(mut s: Session, kind: FailureKind) needs { std.sys.Fs } fails { Failure } {
     s.status = "interrupted"
     s.yolo = false
     s.approval = ""
-    record(mut s,"notice","Turn interrupted. Check the checkout before continuing. No automatic retry.")
+    // Persist a fixed category only. Server errors can include private text.
+    let reason = match kind {
+        .Connection => "Relay lost contact with Codex.",
+        .Unexpected => "Codex sent an unexpected thread or turn ID.",
+        .Provider => "Codex reported a non-retryable error.",
+        .Rerouted => "Codex switched away from the selected model.",
+        .Incomplete => "Codex stopped before completing the turn.",
+        .Shutdown => "Codex did not shut down cleanly.",
+        .LostOwner => "The session process exited without saving a final status.",
+        .Limit => "Codex output exceeded the session limit.",
+        .Timeout => "The Codex response timed out.",
+    }
+    record(mut s,"notice","Turn interrupted. $reason Check the checkout before continuing. No automatic retry.")
     publish(mut s)?
 }
 
@@ -60,7 +72,7 @@ fn observe(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fail
     let .Some(lock) = move guard else { return s }
     defer std.sys.Fs.Lock.release(move lock)
     let latest = load(id,projects)?
-    if active(latest) { interrupt(mut latest)? }
+    if active(latest) { interrupt(mut latest,.LostOwner)? }
     latest
 }
 

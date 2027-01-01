@@ -34,6 +34,11 @@ for line in sys.stdin:
     r = json.loads(line)
     method = r.get("method")
     if not method:
+        if r["id"] == "child-request":
+            assert "error" in r and "result" not in r
+            Path("refused").touch()
+            end("completed")
+            continue
         assert r["id"] == 0
         Path("decision").write_text(r["result"]["decision"])
         end("completed")
@@ -85,13 +90,46 @@ for line in sys.stdin:
         assert r["params"]["effort"] == params["config"]["model_reasoning_effort"]
         assert r["params"]["serviceTierForTurn"] == params["serviceTier"]
         Path("sent").write_text(r["params"]["input"][0]["text"])
+        if "thread/resume" in Path("starts").read_text():
+            turn = "00000000-0000-7000-8000-000000000003"
+            ids["turnId"] = turn
         result = {"turn":{"id":turn}}
     emit(id=r["id"],result=result)
     if method == "turn/interrupt":
+        assert r["params"] == ids
+        Path("parent-stopped").touch()
         end("interrupted")
     if method != "turn/start":
         continue
     text = r["params"]["input"][0]["text"]
+    child = "00000000-0000-7000-8000-000000000004"
+    nested = "00000000-0000-7000-8000-000000000005"
+    if text.startswith("child "):
+        emit(method="item/completed", params=dict(threadId=child, turnId=nested,
+             item=dict(type="agentMessage", id="private", text="child message")))
+        if text == "child approval":
+            emit(id="child-request",method="item/commandExecution/requestApproval",
+                 params=dict(threadId=child, turnId=nested, itemId="a", kind="command",
+                             cwd=cwd, command="echo child"))
+            continue
+        if text == "child failed":
+            emit(method="error",params=dict(threadId=child,turnId=nested,willRetry=False))
+            emit(method="model/rerouted",params=dict(threadId=child,turnId=nested))
+        emit(method="turn/completed",params=dict(threadId=child,
+             turn=dict(id=nested,status="failed" if text == "child failed" else "completed")))
+        if text == "child only":
+            Path("child-sent").touch()
+            continue
+    if text == "wrong turn":
+        emit(method="turn/completed",params=dict(threadId=thread,turn=dict(id=nested,status="completed")))
+    if text == "contradiction":
+        emit(method="turn/completed",params=dict(threadId=thread,turnId=nested,
+             turn=dict(id=turn,status="completed")))
+    if text == "embedded error":
+        emit(method="turn/completed",params=dict(threadId=thread,
+             turn=dict(id=turn,status="completed",error=dict(message="private detail"))))
+    if text == "parent error":
+        emit(method="error",params=dict(ids,willRetry=False,error=dict(message="private detail")))
     if text == "approve":
         emit(id=0,method="item/commandExecution/requestApproval",
              params=dict(ids, itemId="a",kind="command",cwd=cwd,command="echo fixture"))
@@ -253,6 +291,58 @@ class Live(unittest.TestCase):
         self.assertNotIn("starter", page)
         self.assertNotIn("starter", json.loads((self.state / (key + ".session")).read_text()))
 
+    def wait_marker(self, name):
+        for _ in range(200):
+            if (self.work / name).exists():
+                return
+            time.sleep(.01)
+        self.fail(f"Mock provider did not write {name}")
+
+    def test_resumed_parent_survives_child_completion(self):
+        job = self.launch("wait")
+        self.wait_marker("sent")
+        self.call("stop", id=self.key, rev=self.wait_for("running")["rev"])
+        self.assertEqual(job.wait(timeout=6), 0)
+        self.assertTrue((self.work / "parent-stopped").exists())
+        page = self.wait_for("interrupted")
+        for text in ("child completed", "child failed"):
+            self.call("send", id=self.key, rev=page["rev"], text=text, choice=FAST)
+            page = self.call("read", id=self.key)
+            self.assertEqual(page["status"], "idle")
+            self.assertEqual(page["items"][-1]["text"], "saved")
+            self.assertNotIn("child message", json.dumps(page))
+        self.assertEqual((self.work / "starts").read_text().splitlines(),
+                         ["thread/start", "thread/resume", "thread/resume"])
+
+    def test_child_approval_does_not_inherit_parent_permission(self):
+        self.call("send", id=self.key, rev=1, text="child approval")
+        page = self.call("read", id=self.key)
+        self.assertEqual(page["status"], "idle")
+        self.assertTrue((self.work / "refused").exists())
+        self.assertFalse((self.work / "decision").exists())
+        self.assertNotIn("echo child", json.dumps(page))
+
+    def test_parent_failure_and_mismatched_turn_stay_interrupted(self):
+        for text, reason in (("wrong turn", "unexpected thread or turn ID"),
+                             ("parent error", "non-retryable error"),
+                             ("contradiction", "unexpected thread or turn ID"),
+                             ("embedded error", "non-retryable error")):
+            rev = self.call("read", id=self.key)["rev"]
+            self.call("send", id=self.key, rev=rev, text=text)
+            page = self.call("read", id=self.key)
+            self.assertEqual(page["status"], "interrupted")
+            self.assertNotIn("private detail", json.dumps(page))
+            self.assertIn(reason, page["items"][-1]["text"])
+
+    def test_child_cannot_complete_parent_or_prevent_stop(self):
+        job = self.launch("child only")
+        self.wait_marker("child-sent")
+        page = self.wait_for("running")
+        self.assertEqual(self.call("stop", id=self.key, rev=page["rev"]), {"ok": True})
+        self.assertEqual(job.wait(timeout=6), 0)
+        self.assertTrue((self.work / "parent-stopped").exists())
+        self.assertEqual(self.call("read", id=self.key)["status"], "interrupted")
+
     def test_disconnect_review_and_resume(self):
         job = self.launch("approve")
         page = self.wait_for("approval")
@@ -285,7 +375,9 @@ class Live(unittest.TestCase):
         orphan = json.loads(path.read_text())
         orphan.update(status="running", yolo=True)
         path.write_text(json.dumps(orphan))
-        self.assertFalse(self.wait_for("interrupted")["yolo"])
+        recovered = self.wait_for("interrupted")
+        self.assertFalse(recovered["yolo"])
+        self.assertIn("process exited", recovered["items"][-1]["text"])
         orphan.update(status="approval", yolo=False, approval="should expire")
         path.write_text(json.dumps(orphan))
         self.assertIn("error", self.call("allow", id=self.key, rev=page["rev"]))

@@ -98,11 +98,26 @@ priv fn option(mut html: str, value: str, label: str, selected: bool) {
     html.push("<option value=\"${esc(value)}\"$checked>${esc(label)}</option>")
 }
 
-priv fn modes(mut html: str, label: str, name: str, choices: Vec<str>, selected: str) {
-    let hide = if choices.len() < 2 { " hidden" } else { "" }
+priv fn modes(mut html: str, label: str, name: str, choices: Vec<str>, selected: str, fixed_model: bool = false) {
+    let hide = if !fixed_model && choices.len() < 2 { " hidden" } else { "" }
     html.push("<label$hide>$label<select name=\"$name\">")
+    if fixed_model && !choices.contains(selected) { option(mut html,"","Choose…",true) }
     for value in choices { option(mut html,value,mode_label(value),selected == value) }
     html.push("</select></label>")
+}
+
+// A paused worker owns its model. Require a new choice if a saved mode
+// disappeared, even when there is now only one remaining option.
+fn resume_picker(c: Catalog, t: Selection) -> str {
+    let .Some(i) = provider_index(c,t) else {
+        return "<div class=\"provider-info\">${esc(t.model)} is unavailable. Return to Ready to change the assignment.</div>"
+    }
+    let row = c.models[i]
+    let html = "<strong class=\"provider-info\">${esc(row.label)}</strong>"
+    modes(mut html,"Effort","effort",row.efforts,t.effort,true)
+    modes(mut html,"Speed","speed",row.speeds,t.speed,true)
+    html.push("<div class=\"provider-info\" aria-live=\"polite\">${provider_info(c,t)}</div>")
+    html
 }
 
 fn provider_info(c: Catalog, t: Selection, asking: bool = false) -> str {
@@ -132,6 +147,16 @@ fn provider_picker(c: Catalog, t: Selection, asking: bool = false) -> str {
     }
     html.push("<div class=\"provider-info\" aria-live=\"polite\">${provider_info(c,t,asking)}</div>")
     html
+}
+
+test "a paused worker cannot silently upgrade after its previous mode disappears" {
+    let catalog = Catalog { models:[Provider {worker:"openai",model:"x",label:"Example",efforts:["max"],speeds:["standard"],live:true}] }
+    let t = Selection { worker:"openai",model:"x",effort:"medium" }
+    let html = resume_picker(catalog,t)
+    assert !provider_valid(catalog,t) && html.contains("value=\"\" selected") && !html.contains("value=\"max\" selected")
+    assert !html.contains("<label hidden>") && !html.contains("name=\"model\"")
+    change_provider(catalog,mut t,"effort","max")
+    assert provider_valid(catalog,t) && resume_picker(catalog,t).contains("allowance")
 }
 
 test "changing providers resets paid modes and never substitutes a removed model" {

@@ -37,7 +37,8 @@ struct Input {
     action: str = ""
     model: str = ""
     effort: str = ""
-    speed: str = "standard"
+    // Omitted on resume means keep the current speed, including Fast.
+    speed: str = ""
     oid: str = ""
     confirm: bool = false
     edit: bool = false
@@ -570,7 +571,7 @@ fn act(input: Input) -> Decision {
         job.worker = input.worker.clone()
         job.model = input.model.clone()
         job.effort = input.effort.clone()
-        job.speed = input.speed.clone()
+        job.speed = if input.speed.is_empty() { "standard" } else { input.speed.clone() }
         return Decision { kind: "assigned", text: route(job), task: job }
     }
     if (op == "start" && job.stage == "Ready") || resuming {
@@ -583,6 +584,22 @@ fn act(input: Input) -> Decision {
         }
         if resuming && input.edit != job.edit {
             return invalid("Resume with the same edit permission.")
+        }
+        if !input.worker.is_empty() || !input.model.is_empty() {
+            return invalid("Keep the assigned worker and model when launching.")
+        }
+        if !input.effort.is_empty() || !input.speed.is_empty() {
+            if !resuming || job.worker != "openai" { return invalid("Only a Codex resume can change modes.") }
+            if !input.effort.is_empty() {
+                let efforts: Vec<str> = ["low","medium","high","xhigh","max","ultra"]
+                if !efforts.contains(input.effort) { return invalid("Choose an available effort.") }
+                job.effort = input.effort.clone()
+            }
+            if !input.speed.is_empty() {
+                let speeds: Vec<str> = ["standard","fast","ultrafast"]
+                if !speeds.contains(input.speed) { return invalid("Choose an available speed.") }
+                job.speed = input.speed.clone()
+            }
         }
         job.stage = "Working"
         job.commit = ""

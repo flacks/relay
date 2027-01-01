@@ -60,6 +60,7 @@ fn start_run(path: str, launch: Launch) -> LaunchResult
     if !d.error.is_empty() { return LaunchResult { error: d.error.clone() } }
     if d.kind != "started" || d.effect != "generate" || d.task.stage != "Working" ||
         d.task.id != job.id || d.task.rev != job.rev + 1 ||
+        d.task.worker != job.worker || d.task.model != job.model ||
         (d.launch != "save" && d.launch != "temporary" && d.launch != "once" && d.launch != "continue") {
         fail bsqlite.Error.Mismatch
     }
@@ -87,4 +88,32 @@ fn start_run(path: str, launch: Launch) -> LaunchResult
     if recorded != 1 { fail bsqlite.Error.Mismatch }
     let _ = db.exec("COMMIT")?
     LaunchResult { task: d.task, runId }
+}
+
+test "a resumed mode and its audit event commit atomically without moving the saved turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = initialize("/board")?
+        let task = Task { id:1,rev:5,stage:"Blocked",paused:true,progress:"Next file",worker:"openai",
+            model:"gpt-6.3-astra",effort:"medium",edit:true }
+        {
+            let db = bsqlite.Database.open_rw("/board")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params("INSERT INTO tasks VALUES(1,?,'{}')",[bsqlite.OwnedVal.text(std.json.encode(task))])?
+            let _ = db.exec("INSERT INTO codex_sessions VALUES(1,'gpt-6.3-astra','thread','turn',3,'saved')")?
+        }
+        let request = Input { op:"resume",task:task.clone(),rev:5,live:true,session:"continue",
+            confirm:true,edit:true,effort:"high",speed:"fast" }
+        let launch = Launch { request:request.clone(),notify:false,receipt:"0123456789abcdef0123456789abcdef" }
+        let changed = Input { task:Task {effort:"low",..task.clone()},..request.clone() }
+        assert !start_run("/board",Launch {request:changed,..launch.clone()})?.error.is_empty()
+        let result = start_run("/board",launch)?
+        assert result.error.is_empty() && result.task.model == task.model && result.task.edit
+        assert result.task.effort == "high" && result.task.speed == "fast" && result.task.progress == "Next file"
+        assert !start_run("/board",launch)?.error.is_empty()
+        let db = bsqlite.Database.open("/board")?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT 1 FROM events WHERE kind='started' AND text LIKE '%high · fast%Continue Codex session'")?.len() == 1
+        assert db.query("SELECT 1 FROM codex_sessions WHERE mode='saved' AND thread='thread' AND turn='turn' AND turns=3")?.len() == 1
+        assert db.query("SELECT 1 FROM tasks WHERE json_extract(data,'$.rev')=6 AND json_extract(data,'$.speed')='fast'")?.len() == 1
+    }
 }

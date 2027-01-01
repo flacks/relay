@@ -3,6 +3,23 @@ namespace live
 @derive(Copy)
 struct Failure {}
 
+// A missing choice on an older record has the original fixed route.
+// Partial choices are invalid, including on disk.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Choice { model: str, effort: str, speed: str }
+
+fn original_choice() -> Choice {
+    Choice { model:"gpt-6.3-astra", effort:"medium", speed:"standard" }
+}
+
+fn valid_choice(c: Choice) -> bool {
+    let efforts: Vec<str> = ["low","medium","high","xhigh","max","ultra"]
+    let speeds: Vec<str> = ["standard","fast","ultrafast"]
+    (c.model == "gpt-6.3-astra" || c.model == "gpt-6.2-astra") &&
+        efforts.contains(c.effort) && speeds.contains(c.speed)
+}
+
 @derive(std.Json)
 struct Item { kind: str, text: str, id: u64 = 0 }
 
@@ -14,6 +31,8 @@ struct Session {
     items: Vec<Item> = []
     approval: str = ""
     thread: str = ""
+    choice: Choice = original_choice()
+    yolo: bool = false
     @std.Json(omit_empty) starter: str = ""
     serial: u64 = 0
     epoch: u64 = 0
@@ -32,6 +51,7 @@ struct Listing { projects: Vec<str>, sessions: Vec<Row> }
 struct Page {
     id: str, project: str, title: str, status: str, rev: u64
     items: Vec<Item>, approval: str
+    choice: Choice, yolo: bool
     @std.Json(omit_empty) starter: str = ""
 }
 

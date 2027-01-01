@@ -11,29 +11,89 @@ priv fn codex_id(id: str) -> bool {
     true
 }
 
-priv fn authorized(info: std.json.Value, cwd: str, existing: str) -> bool {
+priv fn tier(choice: Choice) -> str {
+    match choice.speed {
+        "standard" => "default",
+        "fast" => "priority",
+        "ultrafast" => "ultrafast",
+        _ => "",
+    }
+}
+
+priv fn offered_value(row: std.json.Value, key: str, attr: str, value: str) -> bool fails { Failure } {
+    if key == "serviceTiers" && row.get_view(key) is .None { return false }
+    let .List { items } = member(row,key) else { fail Failure {} }
+    let available = false
+    for i in 0..items.len() {
+        let name = field(items.get(i),attr)
+        if name.is_empty() { fail Failure {} }
+        if name == value { available = true }
+    }
+    available
+}
+
+// The board worker has a different account. Recheck this exact choice
+// against the client about to open the personal conversation.
+fn supports(mut child: std.sys.IoChild, mut w: Wire, choice: Choice) -> bool
+    needs { std.sys.Clock } fails { Failure } {
+    let _ = rpc(mut child,mut w,"initialize",r#"{"clientInfo":{"name":"relay_live","version":"1"}}"#)?
+    send(mut child,r#"{"method":"initialized"}"#)?
+    let found = false
+    let cursor = ""
+    for _ in 0..5 {
+        let query = std.json.object()
+        query.push("modelProvider",.Str { value:"openai" })
+        query.push("limit",std.json.Value.from_u64(100))
+        if !cursor.is_empty() { query.push("cursor",.Str { value:cursor.clone() }) }
+        let page = rpc(mut child,mut w,"model/list",query.finish().encode())?
+        let .List { items } = member(page,"data") else { fail Failure {} }
+        for i in 0..items.len() {
+            let row = items.get(i)
+            if field(row,"model") != choice.model { continue }
+            if row.get_view("hidden") is .Some(value) {
+                let .Some(hidden) = value.as_bool() else { fail Failure {} }
+                if hidden { continue }
+            }
+            let effort = offered_value(row,"supportedReasoningEfforts","reasoningEffort",choice.effort)?
+            let speed = offered_value(row,"serviceTiers","id",tier(choice))?
+            found = effort && (choice.speed == "standard" || speed)
+        }
+        let next = member(page,"nextCursor")
+        if next.is_null() { return found }
+        let .Some(key) = next.as_str() else { fail Failure {} }
+        if key.is_empty() { return found }
+        if key == cursor || key.len() > 4096 { fail Failure {} }
+        cursor = key.clone()
+    }
+    fail Failure {}
+}
+
+priv fn authorized(info: std.json.Value, cwd: str, s: Session) -> bool {
     let thread = member(info,"thread")
     let sandbox = member(info,"sandbox")
     let id = field(thread,"id")
-    let .List { items } = member(sandbox,"writableRoots") else { return false }
-    items.len() == 0 && codex_id(id) && (existing.is_empty() || existing == id) &&
+    let access = if s.yolo {
+        field(info,"approvalPolicy") == "never" && field(sandbox,"type") == "dangerFullAccess"
+    } else {
+        let .List { items } = member(sandbox,"writableRoots") else { return false }
+        items.len() == 0 && field(info,"approvalPolicy") == "on-request" &&
+            field(sandbox,"type") == "workspaceWrite" &&
+            member(sandbox,"networkAccess").as_bool() == .Some(false) &&
+            member(sandbox,"excludeSlashTmp").as_bool() == .Some(true) &&
+            member(sandbox,"excludeTmpdirEnvVar").as_bool() == .Some(true)
+    }
+    access && codex_id(id) && (s.thread.is_empty() || s.thread == id) &&
         field(info,"cwd") == cwd && field(thread,"cwd") == cwd &&
         member(thread,"ephemeral").as_bool() == .Some(false) &&
         field(member(thread,"status"),"type") == "idle" &&
         member(thread,"parentThreadId").is_null() && member(thread,"attachedToThreadId").is_null() &&
         field(info,"modelProvider") == "openai" && field(thread,"modelProvider") == "openai" &&
-        field(info,"model") == "gpt-6.3-astra" && field(info,"serviceTier") == "default" &&
-        field(info,"reasoningEffort") == "medium" && field(info,"approvalPolicy") == "on-request" &&
-        field(info,"approvalsReviewer") == "user" && field(sandbox,"type") == "workspaceWrite" &&
-        member(sandbox,"networkAccess").as_bool() == .Some(false) &&
-        member(sandbox,"excludeSlashTmp").as_bool() == .Some(true) &&
-        member(sandbox,"excludeTmpdirEnvVar").as_bool() == .Some(true)
+        field(info,"model") == s.choice.model && field(info,"serviceTier") == tier(s.choice) &&
+        field(info,"reasoningEffort") == s.choice.effort && field(info,"approvalsReviewer") == "user"
 }
 
-priv fn start(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str, text: str) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
-    let _ = rpc(mut child,mut w,"initialize",r#"{"clientInfo":{"name":"relay_live","version":"1"}}"#)?
-    send(mut child,r#"{"method":"initialized"}"#)?
+fn open_thread(s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str) -> str
+    needs { std.sys.Clock } fails { Failure } {
     let params = "{\"cwd\":${std.json.encode(cwd)},"
     let method = "thread/start"
     if s.thread.is_empty() {
@@ -43,19 +103,28 @@ priv fn start(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str,
         method = "thread/resume"
         params.push("\"threadId\":\"${s.thread}\",\"excludeTurns\":true,")
     }
-    params.push(r#""modelProvider":"openai","model":"gpt-6.3-astra","serviceTier":"default","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user","config":{"model_reasoning_effort":"medium","sandbox_workspace_write":{"writable_roots":[],"network_access":false,"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true}}}"#)
+    params.push("\"modelProvider\":\"openai\",\"model\":${std.json.encode(s.choice.model)},\"serviceTier\":\"${tier(s.choice)}\",\"approvalsReviewer\":\"user\",")
+    if s.yolo {
+        params.push(r#""sandbox":"danger-full-access","approvalPolicy":"never","#)
+    } else {
+        params.push(r#""sandbox":"workspace-write","approvalPolicy":"on-request","#)
+    }
+    params.push("\"config\":{\"model_reasoning_effort\":${std.json.encode(s.choice.effort)},")
+    params.push(r#""sandbox_workspace_write":{"writable_roots":[],"network_access":false,"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true}}}"#)
     let info = rpc(mut child,mut w,method,params)?
-    if !authorized(info,cwd,s.thread) { fail Failure {} }
-    let fresh = s.thread.is_empty()
-    s.thread = field(member(info,"thread"),"id")
-    publish(mut s)?
+    if !authorized(info,cwd,s) { fail Failure {} }
+    field(member(info,"thread"),"id")
+}
+
+priv fn start(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, text: str, fresh: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
     if control(s) == "stop" {
         // An empty thread has no saved rollout to resume.
         if fresh { s.thread = "" }
         record(mut s,"notice","Stopped before sending.")
         fail Failure {}
     }
-    let input = "{\"threadId\":\"${s.thread}\",\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}],\"effort\":\"medium\",\"serviceTierForTurn\":\"default\"}"
+    let input = "{\"threadId\":\"${s.thread}\",\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}],\"effort\":${std.json.encode(s.choice.effort)},\"serviceTierForTurn\":\"${tier(s.choice)}\"}"
     let response = rpc(mut child,mut w,"turn/start",input)?
     let id = field(member(response,"turn"),"id")
     if !codex_id(id) { fail Failure {} }
@@ -106,7 +175,7 @@ priv fn approval(mut s: Session, mut child: std.sys.IoChild, msg: std.json.Value
     let stop = false
     // Workspace edits already run in the sandbox. Do not grant a new
     // filesystem root, write to another terminal or amend persistent policy.
-    let display = if name == "item/commandExecution/requestApproval" { prompt(p,cwd) } else { "" }
+    let display = if !s.yolo && name == "item/commandExecution/requestApproval" { prompt(p,cwd) } else { "" }
     if !display.is_empty() {
         s.status = "approval"
         s.approval = display
@@ -254,13 +323,11 @@ priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd
     }
 }
 
-fn turn(mut s: Session, exe: str, cwd: str, text: str)
+fn turn(mut s: Session, move child: std.sys.IoChild, mut w: Wire, cwd: str, text: str, fresh: bool)
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Failure } {
-    let now = std.sys.Clock.now()
-    let child = launch(exe,cwd)?
-    let w = Wire { deadline: now+30_000_000_000, input: std.bytes.Bytes.new() }
-    let id = start(mut s,mut child,mut w,cwd,text) catch { e => { child.abort(); fail e } }
-    w.deadline = now+3_600_000_000_000
+    setup_window(mut w)
+    let id = start(mut s,mut child,mut w,text,fresh) catch { e => { child.abort(); fail e } }
+    w.deadline = std.sys.Clock.now()+3_600_000_000_000
     let completed = stream_turn(mut s,mut child,mut w,cwd,id) catch { e => { child.abort(); fail e } }
     // Give Codex a bounded window to persist clean and interrupted turns.
     child.close_stdin()
@@ -268,6 +335,17 @@ fn turn(mut s: Session, exe: str, cwd: str, text: str)
     if exit is .None { child.abort(); fail Failure {} }
     let status = child.close_exit() catch { _ => fail Failure {} }
     if !completed || status != (.Code { code: 0 }) { fail Failure {} }
+}
+
+test "model speed values are service tiers and a malformed offer is rejected" {
+    let choice = original_choice()
+    assert tier(choice) == "default"
+    choice.speed = "fast"
+    assert tier(choice) == "priority"
+    choice.speed = "ultrafast"
+    assert tier(choice) == "ultrafast"
+    let row = std.json.Value.parse(r#"{"serviceTiers":[{"id":"priority"},{}]}"#)?
+    assert (try offered_value(row,"serviceTiers","id","priority")).is_err()
 }
 
 test "only the exact command and checkout support one-time approval" {

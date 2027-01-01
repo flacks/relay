@@ -10,6 +10,7 @@ struct Dialog {
     rebase: Rebase = Rebase {}
     planRev: std.json.Value = .Null
     selected: Selection = Selection {}
+    custom: bool = false
     title: str = ""
     brief: str = ""
     phrase: str = ""
@@ -45,7 +46,7 @@ priv fn title_form(s: Model) -> str {
         body.push("<option$chosen>${esc(p)}</option>")
     }
     let summary = esc(provider_summary(s.cfg.providers,s.cfg.providers.default))
-    body.push("</select></label><div id=\"project-source\" aria-live=\"polite\"></div><p class=\"assignment\">Ready · $summary. You can change the model before starting.</p>")
+    body.push("</select></label><div id=\"project-source\" aria-live=\"polite\"></div><details id=\"new-assignment\"><summary>Model · <span>$summary</span></summary><div class=\"provider-picker\">${provider_picker(s.cfg.providers,s.cfg.providers.default)}</div></details>")
     body
 }
 
@@ -77,6 +78,8 @@ priv fn choose_project(mut s: Model, project: str, mut out: Vec<Command>) {
         note.push(plan_snapshot(plan,true))
     }
     markup(mut out,"#project-source",move note)
+    let scopes = rows(source,"scopes")
+    flag(mut out,"#new-assignment","hidden",!scopes.is_empty() && string(scopes[0],"id") == "session")
 }
 
 priv fn start_note(item: Item) -> str {
@@ -126,7 +129,11 @@ priv fn run_session(s: Model) -> str {
 priv fn run_form(s: Model,resume: bool) -> str {
     let t = s.item.task
     let selected = selection(t)
-    let body = "<div class=\"assignment\">${esc(provider_summary(s.cfg.providers,selected))}</div><div class=\"provider-info\">${provider_info(s.cfg.providers,selected)}</div>"
+    let body = if resume && t.worker == "openai" {
+        "<div class=\"provider-picker\">${resume_picker(s.cfg.providers,selected)}</div>"
+    } else {
+        "<div class=\"assignment\">${esc(provider_summary(s.cfg.providers,selected))}</div><div class=\"provider-info\">${provider_info(s.cfg.providers,selected)}</div>"
+    }
     body.push(run_session(s))
     if resume && !t.progress.is_empty() { body.push(saved_progress(t)) }
     body.push(project_memory(s,true))
@@ -165,6 +172,7 @@ priv fn open_dialog(mut s: Model,op: str,mut out: Vec<Command>) -> bool {
             let body = title_form(s)
             let project = if !s.filter.is_empty() { s.filter.clone() } else if s.cfg.projects.is_empty() { "" } else { s.cfg.projects[0].clone() }
             dialog(mut s,op,"New task","Create task",body,mut out,"Task title")
+            s.dialog.selected = s.cfg.providers.default.clone()
             choose_project(mut s,project,mut out)
         },
         "fork" => {
@@ -206,6 +214,7 @@ priv fn open_dialog(mut s: Model,op: str,mut out: Vec<Command>) -> bool {
             let resume = op == "resume"
             let body = run_form(s,resume)
             dialog(mut s,op,if resume { "Resume worker" } else { "Start worker" },if resume { "Resume" } else { "Start" },body,mut out)
+            if resume { s.dialog.selected = selection(t) }
             flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,selection(t)))
         },
         _ => return false
@@ -234,7 +243,9 @@ priv fn task_payload(s: Model,fields: std.Map<str,str>) -> str {
             if fields.contains("plan") { payload.insert("planRev",s.dialog.planRev.clone()) }
         }
     }
-    if op == "assign" {
+    let scopes = rows(s.dialog.offer,"scopes")
+    let scope = if scopes.len() == 1 { string(scopes[0],"id") } else { field(fields,"scope") }
+    if op == "assign" || (op == "add" && s.dialog.custom && scope != "session") {
         let selected = s.dialog.selected
         payload.insert("model",encode_text(selected.model))
         payload.insert("worker",encode_text(selected.worker))
@@ -242,6 +253,10 @@ priv fn task_payload(s: Model,fields: std.Map<str,str>) -> str {
         payload.insert("speed",encode_text(selected.speed))
     }
     if launch {
+        if op == "resume" && t.worker == "openai" {
+            payload.insert("effort",encode_text(s.dialog.selected.effort))
+            payload.insert("speed",encode_text(s.dialog.selected.speed))
+        }
         payload.insert("budget",encode_num(integer(field(fields,"budget"))))
         payload.insert("expectedLive",encode_flag(provider_live(s.cfg.providers,selection(t))))
         if !s.item.projectMemory.is_null() { payload.insert("withMemory",encode_flag(true)) }
@@ -332,8 +347,18 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
         return true
     }
     if e.op == "change" && e.form == "form" {
-        if op == "assign" && (e.name == "model" || e.name == "speed" || e.name == "effort") {
+        if op == "resume" && s.item.task.worker == "openai" && (e.name == "speed" || e.name == "effort") {
             change_provider(s.cfg.providers,mut s.dialog.selected,e.name,e.value)
+            markup(mut out,"#fields .provider-picker",resume_picker(s.cfg.providers,s.dialog.selected))
+            flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected) || s.dialog.busy)
+            emit(mut out,"focus","#fields [name=${e.name}]")
+        }
+        if (op == "assign" || op == "add") && (e.name == "model" || e.name == "speed" || e.name == "effort") {
+            change_provider(s.cfg.providers,mut s.dialog.selected,e.name,e.value)
+            if op == "add" {
+                s.dialog.custom = true
+                text(mut out,"#new-assignment summary span",provider_summary(s.cfg.providers,s.dialog.selected))
+            }
             markup(mut out,"#fields .provider-picker",provider_picker(s.cfg.providers,s.dialog.selected))
             flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected) || s.dialog.busy)
             emit(mut out,"focus","#fields [name=${e.name}]")
@@ -343,6 +368,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
             text(mut out,"#dialog-error","")
         }
         if e.name == "scope" {
+            flag(mut out,"#new-assignment","hidden",e.value == "session")
             for scope in rows(s.dialog.offer,"scopes") {
                 if string(scope,"id") == e.value { markup(mut out,"#scope-preview",scope_info(scope,true)) }
             }
@@ -354,6 +380,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
         return true
     }
     if e.op == "submit" && e.id == "form" {
+        if op == "resume" && !provider_valid(s.cfg.providers,s.dialog.selected) { return true }
         if s.dialog.busy || (op == "add" && field(e.fields,"project") != s.dialog.project) { return true }
         s.dialog.busy = true
         text(mut out,"#dialog-error","")
@@ -411,6 +438,32 @@ test "launch consent carries the displayed scope, repository, memory and route o
     let out = Vec.new<Command>()
     update(mut s,Signal { op:"hashchange",modal:true,hash:"#task/8/activity" },[],mut out)
     assert !s.loading && s.item.task.id == 7
+}
+
+test "resume tunes only the managed mode and keeps session and edit confirmation explicit" {
+    let s = Model {}
+    s.item = std.json.decode<Item>(r#"{"task":{"id":2,"rev":4,"stage":"Blocked","paused":true,"edit":true,"worker":"openai","model":"fixed","speed":"fast","effort":"high"},"session":{"mode":"saved","model":"fixed","turns":2}}"#)?
+    s.cfg.providers = std.json.decode<Catalog>(r#"{"models":[{"worker":"openai","model":"fixed","label":"Example","efforts":["medium","high"],"speeds":["standard","fast"],"live":true}]}"#)?
+    let form = run_form(s,true)
+    assert form.contains("name=\"effort\"") && form.contains("name=\"speed\"") && !form.contains("name=\"model\"")
+    assert form.contains("value=\"high\" selected") && form.contains("value=\"fast\" selected") && form.contains("allowance")
+    assert !run_form(s,false).contains("name=\"speed\"")
+    let out = Vec.new<Command>()
+    assert open_dialog(mut s,"resume",mut out)
+    for (key,value) in [("speed","standard"),("effort","medium"),("model","other")] {
+        assert dialog_event(mut s,Signal { op:"change",form:"form",modal:true,name:key.clone(),value:value.clone() },[],mut out)
+    }
+    assert s.dialog.selected.model == "fixed" && s.item.task.speed == "fast"
+    let fields = std.Map.new<str,str>()
+    fields.insert("edit","on")
+    fields.insert("budget","6")
+    fields.insert("session","continue")
+    let data = std.json.Value.parse(task_payload(s,fields))?
+    assert string(data,"speed") == "standard" && string(data,"effort") == "medium"
+    assert enabled(data,"edit") && enabled(data,"expectedLive") && string(data,"session") == "continue"
+    assert get(data,"model").is_null() && get(data,"worker").is_null()
+    s.item.task.worker = "strata"
+    assert !run_form(s,true).contains("name=\"effort\"")
 }
 
 test "search highlighting uses Unicode scalars and never treats result text as markup" {

@@ -125,7 +125,7 @@ In **Start worker**, choose 6, 12 or 24 model calls. Six is the default every ti
 
 **Stop worker** pauses the run. Late replies are ignored. After a service restart, any interrupted task waits for confirmation. Check **Activity** for the last completed step. Task files, progress and evidence are saved together. After a resume, the previous progress line stays visible until the next observation. The line counts up to 24 completed tools in the current run and shows the last tool and recent edit targets. Queries and results stay in **Activity**. Your own checkpoint stays separate. Add a **Guide** to steer the next run.
 
-Choose **Resume worker** to confirm a new allowance for the same model, task copy and edit mode. Targeted edits need fresh reads. A resume does not replay an unfinished request or grant approval. For a different model or edit mode, choose **Return to Ready** and review the next start. A validation error or a question from the worker also requires your direction before restarting.
+Choose **Resume worker** to confirm a new allowance for the same model, task copy and edit mode. For a paused OpenAI worker, change effort or speed in that dialog or pass, for example, `--effort high --speed standard`. Omitting an option keeps the previous setting. Targeted edits need fresh reads. A resume does not replay an unfinished request or grant approval. For a different model or edit mode, choose **Return to Ready** and review the next start. A validation error or a question from the worker also requires your direction before restarting.
 
 ```sh
 ./relay show ID

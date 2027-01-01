@@ -1367,6 +1367,14 @@ const assert = require("node:assert/strict");
       await project.selectOption("Cadence");
       assert.ok(await note.isHidden());
       await chooseDocs();
+      const newMode = p.locator("#new-assignment summary");
+      await newMode.click();
+      await model.selectOption(primary);
+      await effort.selectOption("ultra");
+      await speed.selectOption("fast");
+      assert.match(await newMode.innerText(), /Ultra · Fast/);
+      await viewport(320);
+      await newMode.click();
       await p.locator("#fields textarea").fill("Clarify links in both guides");
       const add = p.waitForRequest("**/api/action");
       await button("Create task").click();
@@ -1374,6 +1382,9 @@ const assert = require("node:assert/strict");
       assert.equal(docsRequest.sourceRev, snap.revision);
       assert.equal(docsRequest.project, "Relay");
       assert.equal(docsRequest.scope, docs.id);
+      assert.equal(docsRequest.effort, "ultra");
+      assert.equal(docsRequest.speed, "fast");
+      assert.equal(docsRequest.model, "gpt-6.3-astra");
       assert.equal(docsRequest.repository, undefined);
       await button("Start worker").click();
       const wording = await p.locator("#fields").innerText();
@@ -2415,10 +2426,34 @@ async function checkSessions(p) {
   const project = "Demo",
     id = "1".repeat(32),
     other = "2".repeat(32);
+  const standard = {
+    model: "gpt-6.3-astra",
+    effort: "medium",
+    speed: "standard",
+  };
+  const fast = { ...standard, effort: "high", speed: "fast" };
+  const ultra = { model: "gpt-6.2-astra", effort: "max", speed: "ultrafast" };
+  const models = [standard.model, ultra.model].map((model, i) => ({
+    worker: "openai",
+    model,
+    label: i ? "GPT-6.2 Astra" : "GPT-6.3 Astra",
+    live: true,
+    efforts: ["medium", "high", "max"],
+    speeds: i ? ["standard", "fast", "ultrafast"] : ["standard", "fast"],
+  }));
+  let offers = {
+    allowYolo: true,
+    models,
+    weekly: { available: true, remaining: 72, resetsAt: 1800000000 },
+    defaults: [{ project: "Other", choice: ultra }],
+  };
+  let offline = false,
+    refreshes = 0;
   const current = {
     id,
     project,
     title: "Refine the list",
+    choice: standard,
     rev: 1,
     status: "idle",
   };
@@ -2434,6 +2469,7 @@ async function checkSessions(p) {
       id: other,
       project,
       title: "Check links",
+      choice: ultra,
       rev: 12,
       status: "approval",
     },
@@ -2472,9 +2508,15 @@ async function checkSessions(p) {
   await p.route("**/api/sessions", (call) => {
     const req = call.request().postDataJSON(),
       session = sessions.find((row) => row.id === req.id);
+    if (req.op === "options") {
+      refreshes++;
+      return offline
+        ? call.fulfill({ json: { error: "Not available" } })
+        : call.fulfill({ json: offers });
+    }
     if (req.op === "list")
       return call.fulfill({
-        json: { projects: [project], sessions },
+        json: { projects: [project, "Other"], sessions },
       });
     if (req.op === "read") {
       if (session === handoff)
@@ -2503,7 +2545,14 @@ async function checkSessions(p) {
       });
     }
     changes.push(req);
-    if (req.op === "new") return call.fulfill({ json: { id } });
+    if (req.op === "new") {
+      current.choice = req.choice;
+      return call.fulfill({ json: { id } });
+    }
+    if (req.op === "send") {
+      session.choice = req.choice;
+      session.yolo = req.yolo === true;
+    }
     session.rev++;
     session.status = req.op === "send" ? "running" : "idle";
     return call.fulfill({ json: { ok: true } });
@@ -2539,16 +2588,60 @@ async function checkSessions(p) {
     draft = work.locator("textarea");
   const click = (name) =>
     work.locator('[data-do="sessions-' + name + '"]').click();
+  const create = work.locator("#session-create");
+  const initial = create.locator("#session-initial");
+  const next = work.locator("#session-next");
+  const route = work.locator("#session-route");
+  const summary = route.locator(":scope > summary");
+  const send = work.locator("#session-send .primary");
+  const permission = work.locator("#session-yolo");
+  const risk = work.locator("#session-risk");
+  const modes = (area) =>
+    area
+      .locator("select")
+      .evaluateAll((elements) =>
+        Object.fromEntries(elements.map((el) => [el.name, el.value])),
+      );
+  const refresh = async () => {
+    const button = work.locator('[data-do="sessions-refresh"]:visible');
+    await button.click();
+    await button.and(p.locator(":enabled")).waitFor();
+  };
+  await initial.locator("select").first().waitFor();
+  assert.deepEqual(await modes(initial), standard);
+  assert.match(await create.locator(".session-weekly").innerText(), /72%/);
+  assert.match(await create.locator(".session-reset").innerText(), /UTC/);
+  await create.locator("[name=project]").selectOption("Other");
+  assert.deepEqual(await modes(initial), ultra);
+  await create.locator("[name=project]").selectOption(project);
+  assert.deepEqual(await modes(initial), standard);
+  assert.ok(
+    await initial.locator('[value="ultrafast"]').evaluate((el) => el.disabled),
+  );
+  await initial.locator("[name=effort]").selectOption("high");
+  await initial.locator("[name=speed]").selectOption("fast");
+  assert.deepEqual(await modes(initial), fast);
   await work.locator("#session-create input").fill(current.title);
-  await work.locator("#session-create button").click();
+  await create.locator("button.primary").click();
   await log.locator(".session-entry").first().waitFor();
-  assert.deepEqual(changes, [{ op: "new", project, title: current.title }]);
+  assert.deepEqual(changes, [
+    { op: "new", project, title: current.title, choice: fast },
+  ]);
   const bottom = () =>
     log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2);
   assert.ok(await bottom());
   await draft.fill("first draft");
+  await summary.click();
+  assert.deepEqual(await modes(next), fast);
+  await route.locator("#session-permission summary").click();
+  assert.ok(!(await permission.isChecked()));
+  await permission.check();
+  assert.ok(await risk.isVisible());
   await work.locator('[data-id="' + other + '"]').click();
   await work.locator("#session-access pre").waitFor();
+  assert.ok(!(await permission.isChecked()));
+  assert.ok(await risk.isHidden());
+  assert.deepEqual(await modes(next), ultra);
   assert.equal(
     await work.locator("#session-access pre").textContent(),
     "echo <example>",
@@ -2563,6 +2656,27 @@ async function checkSessions(p) {
   await work.locator("#session-select").selectOption(id);
   await work.locator("#session-status").getByText("Ready").waitFor();
   assert.equal(await draft.inputValue(), "first draft");
+  await summary.click();
+  assert.deepEqual(await modes(next), fast);
+  await next.locator("[name=model]").selectOption(ultra.model);
+  assert.deepEqual(await modes(next), { ...standard, model: ultra.model });
+  await next.locator("[name=effort]").selectOption("max");
+  await next.locator("[name=speed]").selectOption("ultrafast");
+  assert.deepEqual(await modes(next), ultra);
+  assert.ok(await route.evaluate((el) => el.scrollWidth <= el.clientWidth));
+  offers.models = [models[0]];
+  await refresh();
+  assert.ok(await send.isDisabled());
+  assert.match(
+    await route.locator(".session-mode-note").innerText(),
+    /Unavailable/,
+  );
+  offers.models = models;
+  await refresh();
+  assert.deepEqual(await modes(next), ultra);
+  assert.ok(!(await permission.isChecked()));
+  assert.equal(await draft.inputValue(), "first draft");
+  await summary.click();
   assert.ok(
     await log.evaluate(
       (el) =>
@@ -2576,14 +2690,29 @@ async function checkSessions(p) {
     id,
     rev: 1,
     text: "first draft",
+    choice: ultra,
   });
   assert.equal(await draft.inputValue(), "");
+  await summary.click();
+  assert.match(await work.locator("#session-current").innerText(), /Ultrafast/);
+  await next.locator("[name=model]").selectOption(standard.model);
+  assert.deepEqual(await modes(next), standard);
+  assert.ok(await send.isHidden());
+  const beforeOpen = refreshes;
   await click("close");
   await work.waitFor({ state: "hidden" });
   assert.equal(current.status, "running");
   await p.locator('button[data-do="menu"].mobile').click();
+  const refreshed = p.waitForResponse(
+    (r) =>
+      r.url().endsWith("/api/sessions") &&
+      r.request().postDataJSON().op === "options",
+  );
   await open.click();
+  await refreshed;
   await work.locator("#session-status").getByText("Working").waitFor();
+  assert.ok(refreshes > beforeOpen);
+  assert.deepEqual(await modes(next), standard);
   await log.evaluate((el) => {
     el.scrollTop = 100;
   });
@@ -2614,6 +2743,7 @@ async function checkSessions(p) {
   await click("stop");
   await work.locator("#session-status").getByText("Ready").waitFor();
   assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 5 });
+  assert.deepEqual(await modes(next), standard);
   await work.locator("#session-select").selectOption(other);
   assert.equal(await draft.inputValue(), "other draft");
 
@@ -2633,7 +2763,28 @@ async function checkSessions(p) {
   assert.equal(await draft.inputValue(), "");
   assert.equal(changes.length, 4);
   await draft.fill("Edited prompt");
-  await work.locator("#session-send .primary").click();
+  await summary.click();
+  offline = true;
+  await refresh();
+  assert.match(
+    await route.locator(".session-mode-note").innerText(),
+    /Catalog unavailable/,
+  );
+  assert.ok(await send.isEnabled());
+  assert.ok(await route.locator("#session-permission").isHidden());
+  offline = false;
+  offers.weekly.available = false;
+  await refresh();
+  assert.match(
+    await route.locator(".session-weekly").last().innerText(),
+    /unavailable/,
+  );
+  await route.locator("#session-permission summary").click();
+  await permission.check();
+  assert.match(await risk.innerText(), /Unrestricted/);
+  await summary.click();
+  assert.equal(await draft.inputValue(), "Edited prompt");
+  await send.click();
   await log.getByText("Edited prompt").waitFor();
   assert.ok(await starter.isHidden());
   assert.deepEqual(changes.at(-1), {
@@ -2641,11 +2792,74 @@ async function checkSessions(p) {
     id: handoff.id,
     rev: 1,
     text: "Edited prompt",
+    choice: standard,
+    yolo: true,
   });
+  assert.match(await risk.innerText(), /now/);
   await p.keyboard.press("Escape");
   await work.waitFor({ state: "hidden" });
+  await work
+    .locator("#session-yolo:not(:checked)")
+    .waitFor({ state: "attached" });
   assert.equal(changes.length, 5);
+  // A private fork has separate, read-only consent. The catalog request
+  // carries no draft, and no terminal permissions follow a mode selection.
+  const child = "55555555-5555-5555-5555-555555555555";
+  const token = "a".repeat(64);
+  const messages = [];
+  await p.route("**/api/codex", (call) => {
+    const req = call.request().postDataJSON();
+    const thread = { id: child, project, title: "My fork", canSend: true };
+    if (req.op === "list") return call.fulfill({ json: { threads: [thread] } });
+    if (req.op === "turns")
+      return call.fulfill({ json: { ...thread, turns: [] } });
+    messages.push(req);
+    return call.fulfill({
+      json:
+        req.op === "prepare"
+          ? { id: child, token }
+          : { id: child, turn: "44444444-4444-4444-4444-444444444444" },
+    });
+  });
+  const fork = p.locator("#codex");
+  const command = (action) =>
+    fork.locator('[data-do="codex-' + action + '"]').click();
+  await p.locator('button[data-do="menu"].mobile').click();
+  await p.locator('#nav [data-do="codex"]').click();
+  await command("thread");
+  await command("write");
+  const question = "Explain one earlier decision.";
+  await fork.locator("#codex-message").fill(question);
+  offers.models = [];
+  await command("options");
+  await fork.getByText(/No available models/).waitFor();
+  assert.ok(await fork.locator('[data-do="codex-preview"]').isDisabled());
+  assert.deepEqual(messages, []);
+  offers.models = models;
+  await command("options");
+  const picker = fork.locator("#codex-modes");
+  await picker.waitFor();
+  assert.deepEqual(await modes(picker), standard);
+  assert.equal(await fork.locator("input[type=checkbox]").count(), 0);
+  await picker.locator("[name=model]").selectOption(ultra.model);
+  await picker.locator("[name=speed]").selectOption("ultrafast");
+  await picker.locator("[name=effort]").selectOption("max");
+  assert.equal(await fork.locator("#codex-message").inputValue(), question);
+  assert.deepEqual(messages, []);
+  await command("preview");
+  await fork.getByText("GPT-6.2 Astra · Max · Ultrafast · read-only").waitFor();
+  assert.deepEqual(messages, [{ op: "prepare", id: child }]);
+  await command("send");
+  await fork.getByText("Turn started").waitFor();
+  assert.deepEqual(messages.at(-1), {
+    op: "send",
+    id: child,
+    token,
+    text: question,
+    choice: ultra,
+  });
+  await command("close");
   console.log(
-    "Sessions, approvals, starter drafts, sidebar alignment, mobile scrolling and paging passed",
+    "Sessions, model defaults, weekly usage, command permissions, drafts, mobile paging and read-only fork modes passed",
   );
 }

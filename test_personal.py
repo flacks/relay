@@ -36,10 +36,20 @@ with (base / "trace").open("a", buffering=1) as trace:
             continue
         if method == fixture.get("disconnect"):
             break
+        if method == fixture.get("crash"):
+            sys.exit(1)
+        if method == fixture.get("stall"):
+            import time
+            time.sleep(30)
         if method == "thread/read":
             result = {"thread": fixture[method][call["params"]["threadId"]]}
         elif method == "thread/turns/list" and call["params"]["threadId"] == fixture["child"]:
             result = {"data": [fixture["tips"].pop(0)], "nextCursor": None}
+        elif method == "model/list":
+            result = fixture[method].pop(0)
+        elif method == fixture.get("error"):
+            print(json.dumps({"id": call["id"], "error": {"code": -1, "message": "private"}}), flush=True)
+            continue
         else:
             result = fixture[method]
         reply = json.dumps({"id": call["id"], "result": result})
@@ -111,26 +121,21 @@ class Personal(unittest.TestCase):
             "thread/fork": {"thread": dict(self.parent, id=CHILD, forkedFromId=PARENT)},
         }
 
-    def ask(self, op, *, send=False, no_ack=False, **fields):
+    def ask(self, op, *, send=False, no_ack=False, options=False, **fields):
         (self.base / "fixture").write_text(json.dumps(self.fixture))
         trace = self.base / "trace"
         trace.write_text("")
+        args = [self.codex, "Alpha", self.cwd, "Beta", self.second]
+        if options:
+            args = ["options", self.codex]
         process = subprocess.run(
-            [
-                BROKER,
-                *(["send"] if send else []),
-                self.codex,
-                "Alpha",
-                self.cwd,
-                "Beta",
-                self.second,
-            ],
+            [BROKER, *(["send"] if send else []), *args],
             cwd=self.base,
             env={"HOME": str(self.base), "PATH": str(self.base), "LANG": "C.UTF-8"},
             input=json.dumps(dict(op=op, **fields)) + "\n",
             capture_output=True,
             text=True,
-            timeout=25,
+            timeout=8 if options else 25,
             check=False,
         )
         self.calls = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -141,6 +146,16 @@ class Personal(unittest.TestCase):
             allowed.add("thread/fork")
         if send:
             allowed.update(("thread/resume", "turn/start"))
+            if "choice" in fields:
+                allowed.add("model/list")
+        if options:
+            allowed = {
+                "launch",
+                "initialize",
+                "initialized",
+                "model/list",
+                "account/rateLimits/read",
+            }
         for call in self.calls:
             if call["method"] != "turn/start":
                 self.assertNotIn(PROMPT, json.dumps(call))
@@ -158,6 +173,128 @@ class Personal(unittest.TestCase):
 
     def sent(self, method):
         return [c.get("params", {}) for c in self.calls if c["method"] == method]
+
+    def model_pages(self):
+        def model(version, speed, hidden=False):
+            return {
+                "model": version,
+                "displayName": PRIVATE,
+                "hidden": hidden,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": effort}
+                    for effort in ("high", "medium", PRIVATE)
+                ],
+                "serviceTiers": [{"id": speed}, {"id": PRIVATE}],
+            }
+
+        self.fixture["model/list"] = [
+            {
+                "data": [
+                    model("gpt-6.2-astra", "ultrafast"),
+                    model(PRIVATE, "priority"),
+                    model("gpt-6.3-astra", "ultrafast", True),
+                ],
+                "nextCursor": "more",
+            },
+            {"data": [model("gpt-6.3-astra", "priority")], "nextCursor": None},
+        ]
+
+    def test_options_returns_only_supported_modes_and_codex_weekly_window(self):
+        self.model_pages()
+        window = {
+            "windowDurationMins": 10080,
+            "usedPercent": 29,
+            "resetsAt": 1800000000,
+        }
+        self.fixture["account/rateLimits/read"] = {
+            "accountId": PRIVATE,
+            "rateLimits": {"limitId": "other", "primary": dict(window, usedPercent=2)},
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "credits": {"balance": PRIVATE},
+                    "primary": dict(window, windowDurationMins=300, usedPercent=1),
+                    "secondary": window,
+                }
+            },
+        }
+        result = self.ask("options", options=True)
+        self.assertEqual(
+            result,
+            {
+                "models": [
+                    {
+                        "model": "gpt-6.3-astra",
+                        "label": "GPT-6.3 Astra",
+                        "efforts": ["medium", "high"],
+                        "speeds": ["standard", "fast"],
+                    },
+                    {
+                        "model": "gpt-6.2-astra",
+                        "label": "GPT-6.2 Astra",
+                        "efforts": ["medium", "high"],
+                        "speeds": ["standard", "ultrafast"],
+                    },
+                ],
+                "weekly": {"available": True, "remaining": 71, "resetsAt": 1800000000},
+            },
+        )
+        query = {"limit": 100, "modelProvider": "openai"}
+        self.assertEqual(self.sent("model/list"), [query, dict(query, cursor="more")])
+        self.assertEqual(
+            self.sent("account/rateLimits/read"), [{"excludeResetCreditDetails": True}]
+        )
+
+    def test_options_does_not_guess_a_weekly_window_or_require_quota_for_models(self):
+        weekly = {"windowDurationMins": 10080, "usedPercent": 88}
+        for snapshot in (
+            {"limitId": "other", "primary": weekly},
+            {"limitId": "codex", "secondary": {"usedPercent": 1}},
+            {"limitId": "codex", "primary": dict(weekly, windowDurationMins=300)},
+            {"limitId": "codex", "secondary": dict(weekly, usedPercent=101)},
+            {"limitId": "codex", "primary": dict(weekly, resetsAt=1800000000000)},
+            None,
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.model_pages()
+                if snapshot is None:
+                    self.fixture["error"] = "account/rateLimits/read"
+                self.fixture["account/rateLimits/read"] = {"rateLimits": snapshot}
+                result = self.ask("options", options=True)
+                self.assertEqual(len(result["models"]), 2)
+                self.assertEqual(
+                    result["weekly"],
+                    {"available": False, "remaining": 0, "resetsAt": 0},
+                )
+
+    def test_options_preserve_verified_models_when_usage_stalls_or_crashes(self):
+        for fault in ("crash", "stall"):
+            with self.subTest(fault=fault):
+                self.model_pages()
+                self.fixture[fault] = "account/rateLimits/read"
+                result = self.ask("options", options=True)
+                del self.fixture[fault]
+                self.assertEqual(len(self.sent("account/rateLimits/read")), 1)
+                self.assertEqual(len(result["models"]), 2)
+                self.assertFalse(result["weekly"]["available"])
+
+    def test_options_does_not_accept_a_partial_catalog_with_a_repeated_cursor(self):
+        self.model_pages()
+        self.fixture["model/list"][-1]["nextCursor"] = "more"
+        self.assertIn("error", self.ask("options", options=True))
+        self.assertEqual(len(self.sent("model/list")), 2)
+        self.assertFalse(self.sent("account/rateLimits/read"))
+
+    def test_options_channel_cannot_browse_history_and_accepts_no_arguments(self):
+        for op, fields in [
+            ("list", {}),
+            ("options", {"id": CHILD}),
+            ("options", {"threadId": CHILD}),
+        ]:
+            self.assertIn("error", self.ask(op, options=True, **fields))
+            self.assertFalse(self.calls)
+        self.assertIn("error", self.ask("options"))
+        self.assertFalse(self.calls)
 
     def test_list_labels_exact_directories_and_resolves_fork_origin(self):
         child = dict(self.parent, id=CHILD, name="Child")
@@ -367,6 +504,49 @@ class Personal(unittest.TestCase):
             self.fixture["tips"][0] = {"id": NEW, "status": "completed"} | fields
             self.assertIn("error", self.ask("tip", id=CHILD))
             self.assertEqual(len(self.sent("thread/turns/list")), 1)
+
+    def test_send_validates_explicit_choice_against_current_personal_models(self):
+        fields = self.child_session()
+        self.model_pages()
+        choice = {"model": "gpt-6.2-astra", "effort": "high", "speed": "ultrafast"}
+        self.fixture["thread/resume"].update(
+            model=choice["model"], reasoningEffort="high", serviceTier="ultrafast"
+        )
+        self.ask(
+            "send", send=True, no_ack=True, choice=dict(choice, speed="fast"), **fields
+        )
+        self.assertFalse(self.sent("thread/resume"))
+        self.assertFalse(self.sent("turn/start"))
+        self.assertEqual(
+            self.ask("send", send=True, choice=choice, **fields),
+            {"id": CHILD, "turn": NEW},
+        )
+        (resume,) = self.sent("thread/resume")
+        self.assertEqual(resume["model"], choice["model"])
+        self.assertEqual(resume["serviceTier"], "ultrafast")
+        self.assertEqual(resume["config"]["model_reasoning_effort"], "high")
+        self.assertEqual(resume["sandbox"], "read-only")
+        self.assertEqual(resume["approvalPolicy"], "never")
+        (turn,) = self.sent("turn/start")
+        self.assertEqual(turn["serviceTierForTurn"], "ultrafast")
+        self.assertEqual(turn["effort"], "high")
+
+    def test_send_choice_does_not_allow_other_options_or_a_downgrade(self):
+        fields = self.child_session()
+        self.model_pages()
+        choice = {"model": "gpt-6.3-astra", "effort": "medium", "speed": "fast"}
+        self.ask(
+            "send",
+            send=True,
+            no_ack=True,
+            choice=dict(choice, sandbox="other"),
+            **fields,
+        )
+        self.assertFalse(self.calls)
+        self.ask("send", send=True, no_ack=True, choice=choice, **fields)
+        (resume,) = self.sent("thread/resume")
+        self.assertEqual(resume["serviceTier"], "priority")
+        self.assertFalse(self.sent("turn/start"))
 
     def test_send_only_on_explicit_channel_after_verifying_child_and_tip_twice(self):
         fields = self.child_session()

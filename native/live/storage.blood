@@ -13,7 +13,7 @@ fn store(name: str, raw: str) needs { std.sys.Fs } fails { Failure } {
 fn load(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fails { Failure } {
     let data = saved("$id.session")?
     let s = std.json.decode<Session>(data) catch { _ => fail Failure {} }
-    if s.id != id { fail Failure {} }
+    if s.id != id || !valid_choice(s.choice) { fail Failure {} }
     // Only saved records can use a retired label. An explicit registration
     // always wins, and opening a conversation never rewrites its transcript.
     if s.project == "Relay docs" || s.project == "Relay code" {
@@ -45,6 +45,7 @@ fn publish(mut s: Session) needs { std.sys.Fs } fails { Failure } {
 
 fn interrupt(mut s: Session) needs { std.sys.Fs } fails { Failure } {
     s.status = "interrupted"
+    s.yolo = false
     s.approval = ""
     record(mut s,"notice","Turn interrupted. Check the checkout before continuing. No automatic retry.")
     publish(mut s)?
@@ -72,6 +73,7 @@ fn render(move s: Session, before: u64) -> str needs { std.sys.Fs } fails { Fail
         s.starter.clone()
     } else { "" }
     std.json.encode(Page { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),starter,
+        choice:s.choice.clone(),yolo:s.yolo && s.status == "running",
         rev:s.rev,status:s.status.clone(),approval:s.approval.clone(),items:s.items.clone() })
 }
 

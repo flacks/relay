@@ -119,8 +119,13 @@ priv fn first_message(c: Settings, id: str, intent: std.json.Value) -> std.json.
     let .Some(ticket) = Dispatch.take_codex(field(intent,"token")) else { fail expired }
     if ticket.thread != id || ticket.parent.is_empty() || ticket.turns.len() != 1 ||
         std.sys.Clock.now() >= ticket.expires { fail expired }
+    // Reject an unavailable mode before spending the single-use fork ticket.
+    if has(intent,"choice") {
+        let choice = std.json.decode<ModeChoice>(dump(member(intent,"choice"))) catch { _ => fail unavailable() }
+        if !offered(personal_catalog(c)?,choice) { fail invalid("Refresh the available modes before sending.") }
+    }
     consume(c,id,ticket)?
-    let packet = overlay(pick(intent,["op","id","text"]),obj([
+    let packet = overlay(pick(intent,["op","id","text","choice"]),obj([
         ("parent",js(ticket.parent)),("cutoff",js(ticket.turns[0]))]))
     let uncertain = Problem { status: 503, message: "Send not confirmed. Check the child in Codex before sending again." }
     let .Some(raw) = bridge.checkout_request(socket,dump(packet)) else { fail uncertain }
@@ -178,6 +183,8 @@ priv struct LivePage {
     id: str, title: str, project: str, status: str, rev: u64
     items: Vec<LiveItem>, approval: str
     @std.Json(omit_empty) starter: str = ""
+    @std.Json(omit_empty) choice: Option<ModeChoice> = .None
+    yolo: bool = false
 }
 @derive(std.Json)
 priv struct LiveError { error: str }
@@ -191,6 +198,10 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
         match problem.error {
             "stale" => fail invalid("This session changed. Refresh before trying again."),
             "busy" => fail invalid("Another Relay turn is using this checkout. Wait for it to finish."),
+            "choice" => fail invalid("This model or mode is unavailable. Refresh the catalog and choose again."),
+            "catalog" => fail invalid("Could not verify your personal Codex model options. Retry when connected."),
+            "policy" => fail invalid("Codex did not confirm the selected model or permissions. No message sent."),
+            "yolo" => fail invalid("This server does not allow YOLO. Turn it off to continue."),
             "full" => fail invalid("The session limit of 128 has been reached."),
             _ => fail unavailable(),
         }
@@ -210,7 +221,7 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
         },
         .Read { id, before } => {
             let page = std.json.decode<LivePage>(raw) catch { _ => fail unavailable() }
-            if page.id != id || page.rev == 0 { fail unavailable() }
+            if page.id != id || page.rev == 0 || !allowed_mode(page.choice) { fail unavailable() }
             if !page.starter.is_empty() && ((before ?? 0) != 0 || page.rev != 1 || page.status != "idle" ||
                 !page.items.is_empty() || page.starter.len() > 4096 || page.starter.contains("\u{0}")) { fail unavailable() }
             let previous = 0u64
@@ -228,14 +239,107 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
     }
 }
 
-fn live_session(c: Settings, body: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+// The history login and managed workers can have different entitlements.
+// Accept only public catalog fields from the dedicated personal reader.
+@derive(std.Json)
+priv struct PersonalMode {
+    model: str, label: str, efforts: Vec<str>, speeds: Vec<str>
+}
+@derive(std.Json)
+priv struct WeeklyWindow { available: bool, remaining: u64, resetsAt: u64 }
+@derive(std.Json)
+priv struct PersonalCatalog { models: Vec<PersonalMode>, weekly: WeeklyWindow }
+
+priv fn personal_catalog(c: Settings) -> PersonalCatalog needs { std.os.Libc, std.sys.Clock } fails { Problem } {
+    let path = setting(c,"RELAY_PERSONAL_OPTIONS_SOCKET")
+    if !path.starts_with("/") { fail unavailable() }
+    let .Some(raw) = bridge.checkout_request(path,r#"{"op":"options"}"#) else { fail unavailable() }
+    let catalog = std.json.decode<PersonalCatalog>(raw) catch { _ => fail unavailable() }
+    if catalog.models.len() > 2 || catalog.weekly.remaining > 100 || catalog.weekly.resetsAt > 9223372036 {
+        fail unavailable()
+    }
+    for row in catalog.models {
+        if row.efforts.is_empty() || row.speeds.is_empty() || row.label.len() > 64 { fail unavailable() }
+        for effort in row.efforts {
+            for speed in row.speeds {
+                if !allowed_mode(.Some(ModeChoice {model:row.model.clone(),effort:effort.clone(),speed:speed.clone()})) {
+                    fail unavailable()
+                }
+            }
+        }
+    }
+    catalog
+}
+
+priv fn offered(catalog: PersonalCatalog, choice: ModeChoice) -> bool {
+    for m in catalog.models {
+        if m.model == choice.model && m.efforts.contains(choice.effort) && m.speeds.contains(choice.speed) { return true }
+    }
+    false
+}
+
+// Save only the selected route. A send acknowledgement can never be
+// retried because saving its preference failed. Permissions never persist.
+priv fn preference_path(c: Settings, name: str) -> str {
+    let key = std.enc.hex_str(std.bytes.of_str(name))
+    "${c.state}/session-mode-$key.json"
+}
+
+priv fn preference(c: Settings, name: str) -> Option<ModeChoice> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(preference_path(c,name),256) catch { _ => return .None }
+    let raw = bytes.to_str() catch { _ => return .None }
+    let pref = std.json.decode<ModeChoice>(raw) catch { _ => return .None }
+    if !allowed_mode(.Some(pref.clone())) { return .None }
+    .Some(pref)
+}
+
+priv fn remember(c: Settings, name: str, choice: Option<ModeChoice>) needs { std.sys.Fs } {
+    let .Some(pref) = choice else { return }
+    if !terminal_enabled(c,name) || name.len() > 80 { return }
+    let _ = try std.sys.Fs.write_durable(preference_path(c,name),std.json.encode(pref),.Stable)
+}
+
+priv fn session_options(c: Settings) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let catalog = personal_catalog(c)?
+    let models = Vec.new<std.json.Value>()
+    for model in catalog.models {
+        models.push(overlay(parse(std.json.encode(model))?,obj([("worker",js("openai")),("live",flag(true))])))
+    }
+    let names = std.json.decode<Vec<str>>(setting(c,"RELAY_TERMINAL_PROJECTS")) catch { _ => { let fallback: Vec<str> = [setting(c,"RELAY_TERMINAL_PROJECT")]; fallback } }
+    let defaults = Vec.new<std.json.Value>()
+    for name in names {
+        if !terminal_enabled(c,name) || name.len() > 80 { continue }
+        if preference(c,name) is .Some(pref) {
+            defaults.push(obj([("project",js(name)),("choice",parse(std.json.encode(pref))?)]))
+        }
+    }
+    obj([("models",array(models)),("weekly",parse(std.json.encode(catalog.weekly))?),
+        ("defaults",array(defaults)),("allowYolo",flag(setting(c,"RELAY_ALLOW_YOLO") == "1"))])
+}
+
+fn live_session(c: Settings, body: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem } {
     let socket = setting(c,"RELAY_SESSIONS_SOCKET")
     if !socket.starts_with("/") { fail invalid("Sessions are disabled.") }
     let request = std.json.decode<SessionIntent>(body) catch { _ => fail unavailable() }
+    if request is .Options {} { return dump(session_options(c)?) }
+    if request is .Send { yolo, .. } {
+        if yolo && setting(c,"RELAY_ALLOW_YOLO") != "1" { fail invalid("YOLO is disabled on this server.") }
+    }
+    if request is .New { choice, .. } {
+        if choice is .Some(route) {
+            if !offered(personal_catalog(c)?,route) { fail invalid("Refresh personal model options and choose again.") }
+        }
+    }
     let .Some(raw) = bridge.checkout_request(socket,body,524288) else {
         fail Problem { status: 503, message: "No session reply. Refresh before repeating an action." }
     }
-    session_response(request,raw)?
+    let reply = session_response(request,raw)?
+    if request is .New { project, choice, .. } { remember(c,project,choice) }
+    if request is .Send { choice, .. } {
+        let ack = parse(raw) catch { _ => return reply }
+        remember(c,field(ack,"project"),choice)
+    }
+    reply
 }
 
 test "session starters are only included in the first empty page" {

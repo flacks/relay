@@ -455,6 +455,79 @@ class NativeHost(unittest.TestCase):
         self.assertFalse(self.api("settings")["codex"])
         self.api("codex", {"op": "list"}, 409)
 
+    def test_personal_options_remember_only_confirmed_project_modes(self):
+        self.env["RELAY_TERMINAL_PROJECTS"] = json.dumps(["Relay", "Other"])
+        listeners = []
+        for name in ("RELAY_PERSONAL_OPTIONS_SOCKET", "RELAY_SESSIONS_SOCKET"):
+            sock = self.enterContext(socket.socket(socket.AF_UNIX))
+            self.env[name] = str(self.base / name)
+            sock.bind(self.env[name])
+            sock.listen()
+            sock.settimeout(8)
+            listeners.append(sock)
+        key = "b" * 32
+        choice = dict(model="gpt-6.3-astra", effort="ultra", speed="fast")
+        catalog = dict(
+            models=[dict(model=choice["model"], label="Astra", efforts=["medium", "ultra"],
+                         speeds=["standard", "fast"], internal="hidden")],
+            weekly=dict(available=True, remaining=73, resetsAt=2_000_000_000),
+        )
+        calls = []
+
+        def reply():
+            for index, result in [
+                (0, catalog), (0, catalog), (0, catalog), (1, dict(id=key)),
+                (0, catalog), (1, dict(error="busy")), (0, catalog),
+                (1, dict(ok=True, project="Relay")), (0, catalog),
+            ]:
+                with listeners[index].accept()[0] as conn, conn.makefile("rb") as f:
+                    calls.append(json.loads(f.readline()))
+                    conn.sendall(json.dumps(dict(result, private="hidden")).encode() + b"\n")
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        self.start()
+        options = dict(op="options")
+        info = self.api("sessions", options)
+        self.assertEqual(info["weekly"], catalog["weekly"])
+        self.assertFalse(info["allowYolo"])
+        self.assertEqual(info["defaults"], [])
+        self.assertNotIn("hidden", json.dumps(info))
+        new = dict(op="new", title="Task", project="Relay", choice=choice)
+        self.api("sessions", dict(new, choice=dict(choice, speed="ultrafast")), 409)
+        self.assertEqual(self.api("sessions", new), {"id": key})
+        pref = [dict(project="Relay", choice=choice)]
+        self.assertEqual(self.api("sessions", options)["defaults"], pref)
+        next_mode = dict(choice, effort="medium", speed="standard")
+        turn = dict(op="send", id=key, rev=1, text="sample", choice=next_mode)
+        self.api("sessions", dict(turn, yolo=True), 409)
+        self.api("sessions", turn, 409)
+        self.assertEqual(self.api("sessions", options)["defaults"], pref)
+        self.assertEqual(self.api("sessions", turn), {"ok": True})
+        self.assertEqual(self.api("sessions", options)["defaults"],
+                         [dict(project="Relay", choice=next_mode)])
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(calls[3], new)
+        self.assertEqual(calls[5], dict(turn, yolo=False))
+        self.assertEqual(calls[7], calls[5])
+        self.assertTrue(all(c == options for i, c in enumerate(calls) if i not in (3, 5, 7)))
+
+    def test_new_task_validates_assignment_before_creation(self):
+        self.start()
+        request = dict(op="add", text="Check the clock", project="Sundial",
+                       worker="openai", model="gpt-6.3-astra", speed="fast", effort="ultra")
+        before = self.api("board")
+        self.api("action", dict(request, speed="ultrafast"), 409)
+        self.assertEqual(before, self.api("board"))
+        added = self.api("action", request)
+        self.assertEqual(added["stage"], "Ready")
+        for k in ("worker", "model", "speed", "effort"):
+            self.assertEqual(added[k], request[k])
+        other = self.api("cli", ["add", "Canopy", "Layout", "--assign",
+                                 "strata", "qwen4-35b-a3b"])
+        self.assertEqual(other["worker"], "strata")
+
     def test_personal_sessions_require_distinct_single_use_confirmations(self):
         source, child, turn, newer = [
             f"01234567-89ab-7000-8000-{n:012d}" for n in range(4)

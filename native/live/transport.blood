@@ -9,13 +9,32 @@ struct Wire {
     total: u64 = 0
 }
 
+// Discovery and turn/start each have a bounded window. Preserve the
+// active wire, including notifications buffered during thread open.
+fn setup_window(mut w: Wire) needs { std.sys.Clock } {
+    w.deadline = std.sys.Clock.now()+30_000_000_000
+}
+
+test "a slow preflight leaves a full turn start window on the same wire" {
+    provide { std.sys.Clock.Test } {
+        let w = Wire { deadline:0, input:std.bytes.Bytes.new() }
+        setup_window(mut w)
+        w.serial = 4
+        std.sys.Clock.sleep(std.time.millis(30_000))
+        assert std.sys.Clock.now() >= w.deadline
+        setup_window(mut w)
+        assert w.serial == 4 && w.deadline == std.sys.Clock.now()+30_000_000_000
+    }
+}
+
 fn launch(exe: str, cwd: str) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
     let cmd = std.sys.command(exe)
     cmd.cwd = cwd.clone()
     cmd.args = ["app-server","--listen","stdio://","--disable","plugins","--disable","hooks",
         "--disable","goals","--disable","multi_agent","--disable","apps","--disable","memories",
         "-c","web_search=\"disabled\"","-c","analytics.enabled=false"]
-    cmd.timeout_ns = 3_615_000_000_000
+    // Allow for both setup windows, a one-hour turn, and clean shutdown.
+    cmd.timeout_ns = 3_675_000_000_000
     let pipes = std.sys.SpawnOptions.piped()
     pipes.stderr = .Null
     std.sys.spawn_io(cmd,pipes) catch { _ => fail Failure {} }

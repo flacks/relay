@@ -50,6 +50,10 @@ struct CodexPicker {
     sent: str = ""
     cutoff: u64 = 0
     token: str = ""
+    options: str = ""
+    requestedModes: bool = false
+    catalog: Catalog = Catalog {}
+    choice: Selection = Selection {}
 }
 
 priv fn thread_uuid(id: str) -> bool {
@@ -59,7 +63,7 @@ priv fn thread_uuid(id: str) -> bool {
         hex_id(parts[2],4) && hex_id(parts[3],4) && hex_id(parts[4],12)
 }
 
-priv fn session_time(at: u64) -> str {
+fn session_time(at: u64) -> str {
     if at == 0 || at > 9223372036 { return "" }
     let stamp = std.time.Timestamp { ns:(at*1000000000).to_i64() }
     std.time.format_civil(std.time.utc(stamp),"%d %b %Y · %H:%M UTC")
@@ -105,6 +109,10 @@ priv fn leave_thread(mut d: CodexPicker) {
     }
     d.sent = ""
     d.draft = ""
+    d.options = ""
+    d.requestedModes = false
+    d.catalog = Catalog {}
+    d.choice = Selection {}
 }
 
 priv fn codex_list(mut d: CodexPicker,mut out: Vec<Command>) {
@@ -214,8 +222,25 @@ priv fn codex_confirmation(d: CodexPicker) -> str {
     body
 }
 
+// A private fork is read-only. The optional mode affects this one message,
+// never the project's saved defaults or command permissions.
+priv fn fork_choice(d: CodexPicker) -> Selection {
+    if d.choice.model.is_empty() { personal() } else { d.choice.clone() }
+}
+
+priv fn fork_summary(d: CodexPicker) -> str {
+    if d.catalog.models.is_empty() && d.choice.model.is_empty() { "GPT-6.3 Astra · Medium · Standard" }
+    else { provider_summary(d.catalog,fork_choice(d)) }
+}
+
+priv fn fork_available(d: CodexPicker) -> bool {
+    if d.catalog.models.is_empty() { return !d.requestedModes && d.choice.model.is_empty() }
+    provider_valid(d.catalog,fork_choice(d))
+}
+
 priv fn message_valid(d: CodexPicker) -> bool {
-    !d.draft.trim().is_empty() && d.draft.len() <= 4096 && !d.draft.contains("\u{0}") && d.thread.canSend && d.sent.is_empty()
+    !d.draft.trim().is_empty() && d.draft.len() <= 4096 && !d.draft.contains("\u{0}") &&
+        d.thread.canSend && d.sent.is_empty() && d.options.is_empty() && fork_available(d)
 }
 
 priv fn message_limit(d: CodexPicker,mut out: Vec<Command>) {
@@ -225,6 +250,24 @@ priv fn message_limit(d: CodexPicker,mut out: Vec<Command>) {
     flag(mut out,"#codex [data-do=codex-preview]","disabled",!message_valid(d))
 }
 
+priv fn fork_modes(d: CodexPicker, mut out: Vec<Command>, failed: bool = false) {
+    let loading = !d.options.is_empty()
+    let offered = !d.catalog.models.is_empty()
+    text(mut out,"#codex-mode",fork_summary(d))
+    text(mut out,"[data-do=codex-options]",if loading { "Loading…" } else if offered { "Refresh models" } else { "Choose model" })
+    flag(mut out,"[data-do=codex-options]","disabled",loading)
+    flag(mut out,"#codex-modes","hidden",!offered)
+    if offered { markup(mut out,"#codex-modes",session_picker(d.catalog,fork_choice(d))) }
+    flag(mut out,"#codex-modes select","disabled",loading)
+    let warning = if loading { "" } else if failed { "No available models. Refresh to try again." }
+        else if !fork_available(d) { "Choose an available model, effort and speed." }
+        else if d.choice.speed != "standard" || d.choice.effort == "max" || d.choice.effort == "ultra" {
+            "This mode may use more of your allowance."
+        } else { "" }
+    text(mut out,"#codex-mode-note",warning)
+    message_limit(d,mut out)
+}
+
 priv fn child_page(mut d: CodexPicker,mut out: Vec<Command>,created: bool = false,error: str = "") {
     d.view = "done"
     d.token = ""
@@ -232,7 +275,9 @@ priv fn child_page(mut d: CodexPicker,mut out: Vec<Command>,created: bool = fals
     let body = "<h3>$heading</h3>${session_heading(d.thread)}<p>The original is unchanged. This fork uses the same checkout.</p>"
     if !error.is_empty() { body.push("<p id=\"codex-error\" role=\"alert\">${esc(error)}</p>") }
     if d.thread.canSend {
-        body.push(r#"<label for="codex-message">One message to this fork</label>
+        body.push(r#"<div class="codex-compose"><span id="codex-mode"></span><button data-do="codex-options">Choose model</button></div>
+          <div id="codex-modes" class="session-modes" hidden></div><small class="provider-usage" id="codex-mode-note" role="status"></small>
+          <label for="codex-message">One read-only message to this fork</label>
           <textarea id="codex-message" rows="3" autocomplete="off" placeholder="Ask a read-only question…"></textarea>
           <div class="codex-compose"><small id="codex-size"></small><button data-do="codex-preview">Preview message</button></div>"#)
     }
@@ -240,13 +285,13 @@ priv fn child_page(mut d: CodexPicker,mut out: Vec<Command>,created: bool = fals
     markup(mut out,"#codex-page",move body)
     if d.thread.canSend {
         emit(mut out,"value","#codex-message",d.draft)
-        message_limit(d,mut out)
+        fork_modes(d,mut out)
     }
 }
 
 priv fn preview_message(d: CodexPicker) -> str {
     let body = session_heading(d.thread)
-    body.push("<h3>Send one message to this fork?</h3><p><strong>GPT‑6.3 Astra · read-only</strong></p>")
+    body.push("<h3>Send one message to this fork?</h3><p><strong>${esc(fork_summary(d))} · read-only</strong></p>")
     body.push("<div class=\"codex-cutoff\">${esc(d.draft)}</div>")
     body.push("<p>OpenAI receives the inherited context and your message. This uses your personal Codex allowance. Keep this thread closed in other clients.</p>")
     body.push("<p>Confirm within 10 minutes of preview. If it expires, preview again.</p>")
@@ -281,6 +326,7 @@ priv fn codex_request(mut d: CodexPicker,op: str,mut out: Vec<Command>) {
     if op == "send" {
         payload.push("text",encode_text(d.draft))
         payload.push("token",encode_text(d.token))
+        if !d.choice.model.is_empty() { payload.push("choice",choice_payload(d.choice)) }
     }
     d.token = ""
     d.turns.clear()
@@ -431,6 +477,25 @@ fn codex_event(mut d: CodexPicker,enabled: bool,e: Signal,data:[u8],mut out: Vec
         emit(mut out,"focus","#codex-recovery")
         emit(mut out,"select","#codex-recovery","0","${d.draft.len()}")
         return true
+    } else if d.view == "done" && d.thread.canSend && action == "codex-options" && d.options.is_empty() {
+        d.sequence += 1
+        d.requestedModes = true
+        d.options = "codex:options:${d.sequence}"
+        fork_modes(d,mut out)
+        request(mut out,d.options,"sessions",r#"{"op":"options"}"#)
+        return true
+    } else if d.view == "done" && e.op == "response" && !d.options.is_empty() && e.id == d.options {
+        d.options = ""
+        d.catalog = if ok(e) { std.json.decode_bytes<Catalog>(data) catch { _ => Catalog {} } } else { Catalog {} }
+        fork_modes(d,mut out,d.catalog.models.is_empty())
+        return true
+    } else if d.view == "done" && d.options.is_empty() && !d.catalog.models.is_empty() && e.op == "change" &&
+            (e.name == "model" || e.name == "speed" || e.name == "effort") {
+        d.choice = fork_choice(d)
+        personal_mode(mut d.choice,e)
+        fork_modes(d,mut out)
+        emit(mut out,"focus","#codex-modes [name=${e.name}]")
+        return true
     } else if e.op == "input" && e.id == "codex-message" && d.view == "done" {
         d.draft = e.value.clone()
         message_limit(d,mut out)
@@ -524,6 +589,11 @@ test "personal Codex fork and message consume separate confirmations exactly onc
     let _ = codex_event(mut d,true,click,[],mut out)
     let _ = codex_event(mut d,true,click,[],mut out)
     assert d.pending == "codex:send:3" && d.token.is_empty() && !d.draft.is_empty()
+    for cmd in out {
+        if cmd.op == "fetch" && cmd.key == d.pending {
+            assert !cmd.value.contains("choice") && !cmd.value.contains("yolo")
+        }
+    }
     let _ = codex_event(mut d,true,Signal {op:"response",id:"codex:send:3",modal:true},[],mut out)
     let _ = codex_event(mut d,true,click,[],mut out)
     assert d.pending.is_empty() && d.sequence == 3 && d.sent == "unknown" && !d.draft.is_empty()

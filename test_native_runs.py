@@ -23,7 +23,14 @@ LIVE = {"confirm": True, "expectedLive": True}
 FINISH = {"action": "finish", "summary": "Checked the clock."}
 CATALOG = {
     "data": [
-        {"model": MODEL, "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}
+        {
+            "model": MODEL,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "medium"},
+                {"reasoningEffort": "high"},
+            ],
+            "serviceTiers": [{"id": "priority"}],
+        }
     ]
 }
 
@@ -113,8 +120,8 @@ class Codex:
                 result = {
                     "model": MODEL,
                     "modelProvider": "openai",
-                    "reasoningEffort": "medium",
-                    "serviceTier": "default",
+                    "reasoningEffort": p["config"]["model_reasoning_effort"],
+                    "serviceTier": p["serviceTier"],
                     "sandbox": {"type": "readOnly", "networkAccess": False},
                     "approvalPolicy": "never",
                     "thread": {
@@ -279,6 +286,63 @@ class NativeRuns(unittest.TestCase):
                 return view
             time.sleep(0.03)
         self.fail(f"Task still running after {[name for name, _ in self.codex.calls]}")
+
+    def test_resume_changes_only_offered_modes_on_the_same_thread(self):
+        self.codex.steps = [
+            {"action": "pause", "summary": "Check the labels."},
+            {"action": "pause", "summary": "Confirm the speed."},
+        ]
+        paused = self.wait(self.launch(self.add()), "Blocked")["task"]
+        request = dict(
+            op="resume", id=paused["id"], rev=paused["rev"], session="continue", **LIVE
+        )
+        for extra in (
+            {"model": "gpt-6.2-astra"},
+            {"worker": "strata"},
+            {"effort": "ultra"},
+            {"speed": "ultrafast"},
+            {"speed": "fast", "edit": True},
+        ):
+            with self.subTest(extra=extra):
+                status, _, _ = self.http("action", request | extra)
+                self.assertGreaterEqual(status, 400)
+                self.assertLess(status, 500)
+        self.assertFalse(self.codex.sent("thread/resume"))
+        self.assertEqual(self.view(paused)["task"]["rev"], paused["rev"])
+        resumed = self.api("action", dict(request, effort="high", speed="fast"))
+        second_pause = self.wait(resumed, "Blocked")
+        self.assertEqual(
+            second_pause["session"], {"model": MODEL, "mode": "saved", "turns": 2}
+        )
+        self.assertEqual(second_pause["task"]["effort"], "high")
+        self.assertEqual(second_pause["task"]["speed"], "fast")
+        first, second = self.codex.sent("turn/start")
+        self.assertEqual(first["threadId"], second["threadId"])
+        self.assertEqual(second["serviceTierForTurn"], "priority")
+        self.assertEqual(second["effort"], "high")
+        (resume,) = self.codex.sent("thread/resume")
+        self.assertEqual(resume["model"], MODEL)
+        self.assertEqual(resume["sandbox"], "read-only")
+        # The CLI can change speed independently without resetting effort.
+        card = second_pause["task"]
+        again = self.api(
+            "cli",
+            [
+                "resume",
+                str(card["id"]),
+                str(card["rev"]),
+                "--session",
+                "continue",
+                "--confirm-cloud",
+                "--speed",
+                "standard",
+            ],
+        )
+        self.assertEqual(self.wait(again)["session"]["turns"], 3)
+        last = self.codex.sent("turn/start")[-1]
+        self.assertEqual(last["threadId"], first["threadId"])
+        self.assertEqual(last["effort"], "high")
+        self.assertEqual(last["serviceTierForTurn"], "default")
 
     def test_saved_resume_and_fork_at_the_original_boundary(self):
         self.codex.steps = [{"action": "pause", "summary": "Check the labels."}]

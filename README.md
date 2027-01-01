@@ -50,9 +50,10 @@ In another terminal, check models and task revisions. The Sundial example uses d
 Replace the uppercase arguments below. Quote multi-word arguments such as titles or search text. The board rejects extra arguments and repeated flags on task commands. Writes reject stale revisions. Check the new revision after assigning. CLI starts are read-only. Use `--confirm-cloud` only after inspecting what will be sent to OpenAI or SubQ.
 
 ```text
+./relay add PROJECT TITLE [--assign WORKER MODEL [--effort MODE] [--speed TIER]] [--scope NAME] [--plan REV] [--repository]
 ./relay assign ID REV WORKER MODEL [EFFORT SPEED]
 ./relay start ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository]
-./relay resume ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository] [--edit]
+./relay resume ID REV [--budget 6|12|24] [--confirm-cloud] [--session save|continue|temporary] [--repository] [--edit] [--effort MODE] [--speed MODE]
 ./relay stop ID REV
 ./relay accept ID REV [COMMIT]
 ./relay fork ID REV TITLE [--inherit-session]
@@ -63,6 +64,10 @@ A Git edit requires the full reviewed commit ID from `./relay show ID` for accep
 ## Model connections
 
 New tasks default to **GPT-6.3 Astra · Medium · Standard**. Choose Fast, Max or Ultra when available. GPT-6.2 Astra has its own entry and can offer Ultrafast. Higher settings may consume more allowance. Strata and SubQ Savant 1.5 are explicit choices. Relay never switches providers on failure.
+
+Use **Model** when creating a managed task or **Assign** while it is Ready. A paused OpenAI worker can change effort or speed on resume. Creating or assigning the task leaves it Ready.
+
+[Native conversations](native/README.md#native-conversations) use your personal Codex account. Open the model label above the composer to change the next turn and check your weekly allowance. The board remembers the last confirmed model settings for each project. Permissions always start with approval prompts enabled.
 
 Configure the host process for each live connection. Check the destination shown before each **Ask** or **Start**. Cloud requests can include code, task history and approved project rules.
 

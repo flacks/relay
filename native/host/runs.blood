@@ -27,7 +27,7 @@ fn interrupt(c: Settings, tid: i64, extra: std.json.Value) -> std.json.Value
 fn schedule(c: Settings, data: std.json.Value, task: std.json.Value) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     same_revision(data,task)?
     let tid = int_field(task,"id")
-    let request = overlay(pick(data,["op","confirm","budget","edit","repair"]),obj([
+    let request = overlay(pick(data,["op","confirm","budget","edit","repair","effort","speed"]),obj([
         ("task",task.clone()),("rev",member(task,"rev")),("session",js(field(data,"session"))),
         ("live",flag(live(c,field(task,"worker"))))
     ]))

@@ -12,6 +12,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent
 LIVE = Path(os.getenv("RELAY_NATIVE_DIR", ROOT / "build")).resolve() / "relay-live"
+STANDARD = dict(model="gpt-6.3-astra", effort="medium", speed="standard")
+FAST = dict(model="gpt-6.3-astra", effort="ultra", speed="fast")
+ULTRAFAST = dict(model="gpt-6.2-astra", effort="max", speed="ultrafast")
 
 APP_SERVER = r'''
 import json, os, sys
@@ -38,18 +41,50 @@ for line in sys.stdin:
     if method == "initialized":
         continue
     result = {}
+    if method == "model/list":
+        params = r["params"]
+        assert params["modelProvider"] == "openai"
+        def model(name, efforts, tiers, hidden=False):
+            return dict(model=name, hidden=hidden,
+                        supportedReasoningEfforts=[dict(reasoningEffort=e) for e in efforts],
+                        serviceTiers=[dict(id=t) for t in tiers])
+        if Path("invalid-page").exists():
+            result = dict(data=[], nextCursor="loop")
+        elif "cursor" not in params:
+            result = dict(data=[
+                model("gpt-6.3-astra", ["medium", "ultra"], ["priority"]),
+                model("gpt-6.3-astra", ["max"], ["ultrafast"], hidden=True)
+            ], nextCursor="another/page")
+        else:
+            assert params["cursor"] == "another/page"
+            result = dict(data=[model("gpt-6.2-astra", ["max"], ["ultrafast"])], nextCursor=None)
     if method in ("thread/start", "thread/resume"):
+        params = r["params"]
         if method == "thread/resume":
-            assert r["params"]["threadId"] == thread
+            assert params["threadId"] == thread
+            assert params["excludeTurns"] is True
         with open("starts", "a") as f:
             print(method, file=f)
+        Path("policy").write_text(json.dumps(params))
+        if params["sandbox"] == "danger-full-access":
+            assert params["approvalPolicy"] == "never"
+            sandbox = dict(type="dangerFullAccess")
+        else:
+            assert params["sandbox"] == "workspace-write" and params["approvalPolicy"] == "on-request"
+            sandbox = dict(type="workspaceWrite",writableRoots=[],networkAccess=False,
+                           excludeSlashTmp=True,excludeTmpdirEnvVar=True)
         result = dict(thread=dict(id=thread,ephemeral=False,cwd=cwd,
             status={"type":"idle"},modelProvider="openai"),cwd=cwd,
-            model="gpt-6.3-astra",modelProvider="openai",reasoningEffort="medium",
-            serviceTier="default",approvalPolicy="on-request",approvalsReviewer="user",
-            sandbox=dict(type="workspaceWrite",writableRoots=[],networkAccess=False,
-                         excludeSlashTmp=True,excludeTmpdirEnvVar=True))
+            model=params["model"],modelProvider=params["modelProvider"],
+            reasoningEffort=params["config"]["model_reasoning_effort"],
+            serviceTier=params["serviceTier"],approvalPolicy=params["approvalPolicy"],
+            approvalsReviewer=params["approvalsReviewer"],sandbox=sandbox)
+        if Path("override").exists():
+            result.update(json.loads(Path("override").read_text()))
     if method == "turn/start":
+        assert r["params"]["effort"] == params["config"]["model_reasoning_effort"]
+        assert r["params"]["serviceTierForTurn"] == params["serviceTier"]
+        Path("sent").write_text(r["params"]["input"][0]["text"])
         result = {"turn":{"id":turn}}
     emit(id=r["id"],result=result)
     if method == "turn/interrupt":
@@ -78,20 +113,22 @@ class Live(unittest.TestCase):
         fake = self.state / "app"
         fake.write_text(f"#!{sys.executable}\n" + APP_SERVER)
         fake.chmod(0o700)
+        self.env = os.environ.copy()
+        self.env.pop("RELAY_ALLOW_YOLO", None)
         self.args = [LIVE, "Example", self.work, fake, "Docs", self.work, fake]
         self.key = self.call("new", project="Example", title="Check")["id"]
 
     def call(self, op, **params):
         raw = json.dumps(dict(op=op, **params)) + "\n"
-        result = subprocess.run(self.args, cwd=self.state, input=raw, text=True,
+        result = subprocess.run(self.args, cwd=self.state, input=raw, text=True, env=self.env,
                                 capture_output=True, check=True, timeout=8)
         return json.loads(result.stdout)
 
-    def launch(self, text):
-        job = subprocess.Popen(self.args, cwd=self.state, text=True, stdin=subprocess.PIPE,
+    def launch(self, text, **options):
+        job = subprocess.Popen(self.args, cwd=self.state, text=True, env=self.env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE)
         self.addCleanup(self.close, job)
-        job.stdin.write(json.dumps(dict(op="send", id=self.key, text=text, rev=1)) + "\n")
+        job.stdin.write(json.dumps(dict(op="send", id=self.key, text=text, rev=1, **options)) + "\n")
         job.stdin.close()
         self.assertEqual(json.loads(job.stdout.readline()), {"ok": True})
         job.stdout.close()
@@ -110,6 +147,92 @@ class Live(unittest.TestCase):
                 return page
             time.sleep(.04)
         self.fail(page)
+
+    def test_personal_choices_survive_resume_but_only_sends_consult_the_account(self):
+        key = self.call("new", project="Docs", title="Guide", choice=FAST)["id"]
+        self.assertEqual(self.call("read", id=key)["choice"], FAST)
+        self.assertFalse((self.work / "starts").exists())
+        self.assertNotIn("choice", json.dumps(self.call("list")))
+        self.assertEqual(self.call("send", id=key, rev=1, text="first"), {"ok": True})
+        policy = json.loads((self.work / "policy").read_text())
+        self.assertEqual((policy["serviceTier"], policy["config"]["model_reasoning_effort"]),
+                         ("priority", "ultra"))
+        page = self.call("read", id=key)
+        self.assertEqual(self.call("send", id=key, rev=page["rev"], text="second", choice=ULTRAFAST),
+                         {"ok": True, "project": "Docs"})
+        policy = json.loads((self.work / "policy").read_text())
+        self.assertEqual((policy["model"], policy["serviceTier"]), ("gpt-6.2-astra", "ultrafast"))
+        resumed = self.call("read", id=key)
+        self.assertEqual(resumed["choice"], ULTRAFAST)
+        self.assertEqual(self.call("send", id=key, rev=page["rev"], text="stale", choice=STANDARD),
+                         {"error": "stale"})
+        (self.work / "override").write_text(json.dumps({"thread": {"id": "other"}}))
+        self.assertEqual(self.call("send", id=key, rev=resumed["rev"], text="stale", choice=STANDARD),
+                         {"error": "policy"})
+        self.assertEqual(self.call("read", id=key), resumed)
+        self.assertEqual((self.work / "sent").read_text(), "second")
+
+    def test_legacy_choice_and_invalid_modes(self):
+        path = self.state / (self.key + ".session")
+        session = json.loads(path.read_text())
+        del session["choice"], session["yolo"]
+        path.write_text(json.dumps(session))
+        self.assertEqual(self.call("read", id=self.key)["choice"], STANDARD)
+        for bad in [dict(STANDARD, model="other"), dict(STANDARD, speed="priority"),
+                    dict(STANDARD, effort="extreme"), dict(model="gpt-6.3-astra"),
+                    dict(STANDARD, yolo=True)]:
+            self.assertIn("error", self.call("new", project="Docs", title="Bad", choice=bad))
+            self.assertIn("error", self.call("send", id=self.key, rev=1, text="ignored", choice=bad))
+        self.assertIn("error", self.call("new", project="Docs", title="Bad", yolo=True))
+        path.write_text(json.dumps(dict(session, choice=dict(STANDARD, model="bad"))))
+        self.assertIn("error", self.call("send", id=self.key, rev=1, text="ignored"))
+        self.assertFalse((self.work / "starts").exists())
+
+    def test_unavailable_routes_and_wrong_provider_policy_preserve_unsent_draft(self):
+        key = self.call("new", project="Example", title="Plan", starter="Original")["id"]
+        page = self.call("read", id=key)
+        request = dict(id=key, rev=1, text="Private")
+        for unavailable in [dict(STANDARD, speed="ultrafast"), dict(STANDARD, effort="max")]:
+            self.assertEqual(self.call("send", **request, choice=unavailable), {"error": "choice"})
+        (self.work / "invalid-page").touch()
+        self.assertEqual(self.call("send", **request), {"error": "catalog"})
+        (self.work / "invalid-page").unlink()
+        self.assertFalse((self.work / "starts").exists())
+        for override in [dict(model="other"), dict(serviceTier="priority"), dict(reasoningEffort="max"),
+                         dict(approvalPolicy="never"), dict(sandbox=dict(type="dangerFullAccess")),
+                         dict(cwd="/elsewhere"), dict(approvalsReviewer="auto_review")]:
+            (self.work / "override").write_text(json.dumps(override))
+            self.assertEqual(self.call("send", **request), {"error": "policy"})
+        self.assertEqual(self.call("read", id=key), page)
+        self.assertFalse((self.work / "sent").exists())
+
+    def test_yolo_requires_the_operator_and_an_explicit_turn_then_reverts(self):
+        self.assertEqual(self.call("send", id=self.key, rev=1, text="test", yolo=True), {"error": "yolo"})
+        self.assertFalse((self.work / "starts").exists())
+        self.env["RELAY_ALLOW_YOLO"] = "1"
+        (self.work / "override").write_text(json.dumps(dict(approvalPolicy="on-request")))
+        self.assertEqual(self.call("send", id=self.key, rev=1, text="test", yolo=True), {"error": "policy"})
+        self.assertFalse((self.work / "sent").exists())
+        (self.work / "override").unlink()
+        self.assertEqual(self.call("send", id=self.key, rev=1, text="approve", yolo=True), {"ok": True})
+        self.assertEqual((self.work / "decision").read_text(), "decline")
+        policy = json.loads((self.work / "policy").read_text())
+        self.assertEqual(policy["sandbox"], "danger-full-access")
+        page = self.wait_for("idle")
+        self.assertFalse(page["yolo"])
+        self.assertEqual(self.call("send", id=self.key, rev=page["rev"], text="again"), {"ok": True})
+        policy = json.loads((self.work / "policy").read_text())
+        self.assertEqual(policy["sandbox"], "workspace-write")
+        self.assertEqual(policy["approvalPolicy"], "on-request")
+
+    def test_yolo_indicator_is_active_only_until_interrupted(self):
+        self.env["RELAY_ALLOW_YOLO"] = "1"
+        job = self.launch("wait", yolo=True)
+        page = self.wait_for("running")
+        self.assertTrue(page["yolo"])
+        self.assertEqual(self.call("stop", id=self.key, rev=page["rev"]), {"ok": True})
+        self.assertEqual(job.wait(timeout=6), 0)
+        self.assertFalse(self.wait_for("interrupted")["yolo"])
 
     def test_starter_is_private_to_unsubmitted_session(self):
         self.assertNotIn("starter", self.call("read", id=self.key))
@@ -160,7 +283,10 @@ class Live(unittest.TestCase):
         self.assertEqual(page["items"][0]["text"], "wait")
         path = self.state / (self.key + ".session")
         orphan = json.loads(path.read_text())
-        orphan.update(status="approval", approval="should expire")
+        orphan.update(status="running", yolo=True)
+        path.write_text(json.dumps(orphan))
+        self.assertFalse(self.wait_for("interrupted")["yolo"])
+        orphan.update(status="approval", yolo=False, approval="should expire")
         path.write_text(json.dumps(orphan))
         self.assertIn("error", self.call("allow", id=self.key, rev=page["rev"]))
         self.assertEqual(self.wait_for("interrupted")["approval"], "")

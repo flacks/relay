@@ -4,7 +4,14 @@ namespace personal
 // to a provider. The caller has already consumed the new child's ticket.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct Message { op: str, id: str, parent: str, cutoff: str, text: str }
+priv struct Choice { model: str, effort: str, speed: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Message {
+    op: str, id: str, parent: str, cutoff: str, text: str
+    choice: Option<Choice> = .None
+}
 
 priv fn read_message() -> Message needs { std.sys.Stdio } fails { Failure } {
     let bytes = std.bytes.Bytes.new()
@@ -25,7 +32,7 @@ priv fn read_message() -> Message needs { std.sys.Stdio } fails { Failure } {
 }
 
 priv fn resume(mut child: std.sys.IoChild, mut w: Wire, p: Projects, m: Message)
-    needs { std.sys.Clock, std.sys.Process } fails { Failure } {
+    -> (str,str) needs { std.sys.Clock, std.sys.Process } fails { Failure } {
     let (rows,_) = sessions(mut child,mut w,p,m.id)?
     if rows.len() != 1 || rows[0].id != m.id || rows[0].parent != m.parent ||
         latest(mut child,mut w,m.id)? != m.cutoff { fail Failure {} }
@@ -34,18 +41,26 @@ priv fn resume(mut child: std.sys.IoChild, mut w: Wire, p: Projects, m: Message)
         if rows[0].project == p.labels[i] { cwd = p.paths[i].clone() }
     }
     if cwd.is_empty() { fail Failure {} }
+    // Preserve existing tickets without a picker. An explicit selection
+    // must still be available to this login at the time of the send.
+    let (model,effort,tier) = if m.choice is .Some(c) {
+        let tier = personal_tier(mut child,mut w,c.model,c.effort,c.speed)?
+        (c.model.clone(),c.effort.clone(),tier)
+    } else { ("gpt-6.3-astra","medium","default") }
     let params = "{\"threadId\":\"${m.id}\","
-    params.push(r#""sandbox":"read-only","approvalPolicy":"never","excludeTurns":true,"modelProvider":"openai","model":"gpt-6.3-astra","serviceTier":"default","config":{"model_reasoning_effort":"medium"},"useSearchMcp":false,"developerInstructions":"Answer the new message from the saved context. No tools, file access or external actions."}"#)
+    params.push("\"model\":${std.json.encode(model)},\"serviceTier\":${std.json.encode(tier)},\"config\":{\"model_reasoning_effort\":${std.json.encode(effort)}},")
+    params.push(r#""sandbox":"read-only","approvalPolicy":"never","excludeTurns":true,"modelProvider":"openai","useSearchMcp":false,"developerInstructions":"Answer the new message from the saved context. No tools, file access or external actions."}"#)
     let info = rpc(mut child,mut w,"thread/resume",params)?
     let thread = member(info,"thread")
     let sandbox = member(info,"sandbox")
     if field(thread,"id") != m.id || field(thread,"forkedFromId") != m.parent ||
         !saved(thread,cwd) ||
-        field(info,"modelProvider") != "openai" || field(info,"model") != "gpt-6.3-astra" ||
-        field(info,"serviceTier") != "default" || field(info,"reasoningEffort") != "medium" ||
+        field(info,"modelProvider") != "openai" || field(info,"model") != model ||
+        field(info,"serviceTier") != tier || field(info,"reasoningEffort") != effort ||
         field(info,"approvalPolicy") != "never" || field(sandbox,"type") != "readOnly" ||
         member(sandbox,"networkAccess").as_bool() != .Some(false) ||
         latest(mut child,mut w,m.id)? != m.cutoff { fail Failure {} }
+    (effort,tier)
 }
 
 priv fn finish(mut child: std.sys.IoChild, mut w: Wire, thread: str, turn: str)
@@ -76,9 +91,9 @@ priv fn run_message(mut child: std.sys.IoChild, allowed: Projects, m: Message)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
     let w = Wire { deadline: std.sys.Clock.now()+20_000_000_000, input: std.bytes.Bytes.new() }
     initialize(mut child,mut w)?
-    resume(mut child,mut w,allowed,m)?
+    let (effort,tier) = resume(mut child,mut w,allowed,m)?
     let payload = "{\"threadId\":\"${m.id}\",\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(m.text)},\"text_elements\":[]}],"
-    payload.push(r#""environments":[],"effort":"medium","serviceTierForTurn":"default"}"#)
+    payload.push("\"environments\":[],\"effort\":${std.json.encode(effort)},\"serviceTierForTurn\":${std.json.encode(tier)}}")
     let result = rpc(mut child,mut w,"turn/start",payload)?
     let turn = field(member(result,"turn"),"id")
     if !valid_id(turn) || turn == m.cutoff { fail Failure {} }

@@ -52,7 +52,7 @@ priv fn parse(raw: str) -> Request fails { Failure } {
     let id = field(data,"id")
     let turn = field(data,"turn")
     let ok = match op {
-        "list" => data.len() == 1,
+        "list" | "options" => data.len() == 1,
         "turns" | "tip" => data.len() == 2 && valid_id(id),
         "fork" => data.len() == 3 && valid_id(id) && valid_id(turn),
         _ => false,
@@ -76,16 +76,28 @@ priv fn request() -> Request needs { std.sys.Stdio } fails { Failure } {
 }
 
 priv fn run(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
-    let allowed = projects(args)?
+    // The network-enabled options socket has no checkout registrations.
+    // The history socket cannot contact account or catalog endpoints.
+    let options = args.len() == 2 && args[0] == "options" && absolute(args[1])
+    let allowed = if options { Projects { paths:[],labels:[] } } else { projects(args)? }
     let job = request()?
-    let process = launch(args[0],20)?
+    if options != (job.op == "options") { fail Failure {} }
+    let process = launch(if options { args[1] } else { args[0] },20)?
     let wire = Wire { deadline: std.sys.Clock.now()+20_000_000_000, input: std.bytes.Bytes.new() }
     initialize(mut process,mut wire) catch { e => { process.abort(); fail e } }
     let result = handle(mut process,mut wire,allowed,job) catch { e => { process.abort(); fail e } }
-    // Permit normal shutdown to persist the new thread. Never retry after
-    // an uncertain exit, including failure after the fork has been created.
-    let status = process.close_exit() catch { _ => fail Failure {} }
-    if status != (.Code { code: 0 }) { fail Failure {} }
+    if options {
+        // No thread to persist. Keep the validated catalog even if the
+        // optional usage request stalled or the reader exited abnormally.
+        process.close_stdin()
+        let exit = process.wait_within(500_000_000) catch { _ => .None }
+        if exit is .None { process.abort() } else { let _ = try process.close_exit() }
+    } else {
+        // Permit normal shutdown to persist the new thread. Never retry after
+        // an uncertain exit, including failure after the fork has been created.
+        let status = process.close_exit() catch { _ => fail Failure {} }
+        if status != (.Code { code: 0 }) { fail Failure {} }
+    }
     if result.len() >= 65536 { fail Failure {} }
     result
 }

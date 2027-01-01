@@ -152,6 +152,13 @@ priv fn fork_tip(mut child: std.sys.IoChild, mut w: Wire, id: str, parent: str, 
 
 fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) -> str
     needs { std.sys.Clock } fails { Failure } {
+    if job.op == "options" {
+        let models = personal_models(mut child,mut w)?
+        // A missing allowance must not hide independently available models.
+        w.deadline = std.num.min<u64>(w.deadline,std.sys.Clock.now()+3_000_000_000)
+        let usage = rpc(mut child,mut w,"account/rateLimits/read",r#"{"excludeResetCreditDetails":true}"#) catch { _ => .Null }
+        return std.json.encode(Options { models, weekly:codex_week(usage) })
+    }
     let (rows,has_more) = sessions(mut child,mut w,p,job.id)?
     if job.op == "list" {
         visible_parents(mut rows)
@@ -189,6 +196,127 @@ fn handle(mut child: std.sys.IoChild, mut w: Wire, p: Projects, job: Request) ->
     args.push(r#""sandbox":"read-only","approvalPolicy":"never","ephemeral":false,"excludeTurns":true,"deferGoalContinuation":true,"useSearchMcp":false}"#)
     let fork = fork_result(rpc(mut child,mut w,"thread/fork",args)?,id,cwd)?
     fork_tip(mut child,mut w,fork,id,job.turn)?
+}
+
+@derive(std.Json)
+priv struct PersonalModel {
+    model: str, label: str
+    efforts: Vec<str> = []
+    speeds: Vec<str> = ["standard"]
+}
+
+@derive(std.Json)
+priv struct Weekly { available: bool = false, remaining: u64 = 0, resetsAt: u64 = 0 }
+
+@derive(std.Json)
+priv struct Options { models: Vec<PersonalModel>, weekly: Weekly }
+
+// Neither a secondary window nor an unrelated model bucket implies a
+// weekly Codex allowance. Prefer the explicit bucket in multi-limit replies.
+priv fn codex_week(data: std.json.Value) -> Weekly {
+    let limits = member(member(data,"rateLimitsByLimitId"),"codex")
+    if limits.is_null() {
+        limits = member(data,"rateLimits")
+        if field(limits,"limitId") != "codex" { return Weekly {} }
+    } else if !member(limits,"limitId").is_null() && field(limits,"limitId") != "codex" {
+        return Weekly {}
+    }
+    let week = Weekly {}
+    for key in ["primary","secondary"] {
+        let window = member(limits,key)
+        if member(window,"windowDurationMins").as_u64() != .Some(10080) { continue }
+        let .Some(used) = member(window,"usedPercent").as_u64() else { return Weekly {} }
+        if week.available || used > 100 { return Weekly {} }
+        let reset = member(window,"resetsAt").as_u64() ?? 0
+        if reset > 9223372036 { return Weekly {} }
+        week = Weekly { available:true,remaining:100-used,resetsAt:reset }
+    }
+    week
+}
+
+priv fn modes(row: std.json.Value, list: str, key: str) -> Vec<str> fails { Failure } {
+    if list == "serviceTiers" && row.get_view(list) is .None { return [] }
+    let .List { items } = member(row,list) else { fail Failure {} }
+    let result = Vec.new<str>()
+    for i in 0..items.len() {
+        let value = field(items.get(i),key)
+        if value.is_empty() { fail Failure {} }
+        result.push(value)
+    }
+    result
+}
+
+// Mirror the board's supported modes without assuming the two logins
+// have the same catalog. Keep provider text and arbitrary options private.
+priv fn personal_models(mut child: std.sys.IoChild, mut w: Wire) -> Vec<PersonalModel>
+    needs { std.sys.Clock } fails { Failure } {
+    let found = std.Map.new<str,PersonalModel>()
+    let cursor = ""
+    for index in 0..5 {
+        let args = std.json.object()
+        args.push("modelProvider",.Str { value:"openai" })
+        args.push("limit",std.json.Value.from_u64(100))
+        if !cursor.is_empty() { args.push("cursor",.Str { value:cursor.clone() }) }
+        let page = rpc(mut child,mut w,"model/list",std.json.encode(args.finish()))?
+        let .List { items } = member(page,"data") else { fail Failure {} }
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let model = field(row,"model")
+            let label = match model {
+                "gpt-6.3-astra" => "GPT-6.3 Astra",
+                "gpt-6.2-astra" => "GPT-6.2 Astra",
+                _ => continue,
+            }
+            if row.get_view("hidden") is .Some(hidden) {
+                let .Some(flag) = hidden.as_bool() else { fail Failure {} }
+                if flag { continue }
+            }
+            let efforts = modes(row,"supportedReasoningEfforts","reasoningEffort")?
+            let tiers = modes(row,"serviceTiers","id")?
+            let entry = PersonalModel { model:model.clone(),label }
+            for effort in ["low","medium","high","xhigh","max","ultra"] {
+                if efforts.contains(effort) { entry.efforts.push(effort.clone()) }
+            }
+            if tiers.contains("priority") { entry.speeds.push("fast") }
+            if tiers.contains("ultrafast") { entry.speeds.push("ultrafast") }
+            found.insert(model,entry)
+        }
+        if !more(page) { break }
+        let .Some(next) = member(page,"nextCursor").as_str() else { fail Failure {} }
+        if next.is_empty() { break }
+        if index == 4 || cursor == next || next.len() > 4096 { fail Failure {} }
+        cursor = next.clone()
+    }
+    let rows = Vec.new<PersonalModel>()
+    for model in ["gpt-6.3-astra","gpt-6.2-astra"] {
+        if found.get_cloned(model) is .Some(row) {
+            if !row.efforts.is_empty() { rows.push(row) }
+        }
+    }
+    rows
+}
+
+fn personal_tier(mut child: std.sys.IoChild, mut w: Wire, model: str, effort: str, speed: str)
+    -> str needs { std.sys.Clock } fails { Failure } {
+    let rows = personal_models(mut child,mut w)?
+    for row in rows {
+        if row.model == model && row.efforts.contains(effort) && row.speeds.contains(speed) {
+            return match speed {
+                "standard" => "default",
+                "fast" => "priority",
+                "ultrafast" => "ultrafast",
+                _ => fail Failure {},
+            }
+        }
+    }
+    fail Failure {}
+}
+
+test "the legacy bucket must identify Codex and explicitly describe one week" {
+    let week = codex_week(std.json.Value.parse(r#"{"rateLimits":{"limitId":"codex","primary":{"windowDurationMins":10080,"usedPercent":100}}}"#)?)
+    assert week.available && week.remaining == 0 && week.resetsAt == 0
+    assert !codex_week(std.json.Value.parse(r#"{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":12}}}"#)?).available
+    assert !codex_week(std.json.Value.parse(r#"{"rateLimitsByLimitId":{"codex":{"limitId":"other","secondary":{"windowDurationMins":10080,"usedPercent":12}}}}"#)?).available
 }
 
 test "turn summaries expose message text only" {

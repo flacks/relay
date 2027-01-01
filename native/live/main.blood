@@ -14,9 +14,10 @@ fn route_hex(value: str, length: u64) -> bool {
 @std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
 enum SessionIntent {
     List {},
-    New { project: str, title: str, @std.Json(omit_empty) starter: str = "" },
+    New { project: str, title: str, @std.Json(omit_empty) starter: str = "",
+        @std.Json(omit_empty) choice: Option<Choice> = .None },
     Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
-    Send { id: str, rev: u64, text: str },
+    Send { id: str, rev: u64, text: str, @std.Json(omit_empty) choice: Option<Choice> = .None, yolo: bool = false },
     Stop { id: str, rev: u64 },
     Allow { id: str, rev: u64 },
     Deny { id: str, rev: u64 },
@@ -37,10 +38,10 @@ priv fn parse(body: str) -> SessionIntent fails { Failure } {
     let req = std.json.decode<SessionIntent>(body) catch { _ => fail bad }
     let valid = match req {
         .List {} => true,
-        .New { project, title, starter } => session_label(project,80) && session_label(title,100) &&
+        .New { project, title, starter, .. } => session_label(project,80) && session_label(title,100) &&
             starter.len() <= 4096 && !starter.contains("\u{0}") && (starter.is_empty() || !starter.trim().is_empty()),
         .Read { id, before } => session_target(id,before ?? 1),
-        .Send { id, rev, text } => session_target(id,rev) && text.len() <= 16384 &&
+        .Send { id, rev, text, .. } => session_target(id,rev) && text.len() <= 16384 &&
             !text.trim().is_empty() && !text.contains("\u{0}"),
         .Stop { id, rev } => session_target(id,rev),
         .Allow { id, rev } => session_target(id,rev),
@@ -110,8 +111,9 @@ priv fn index(projects: Vec<Project>) -> Listing needs { std.sys.Fs } fails { Fa
     data
 }
 
-priv fn create(projects: Vec<Project>, label: str, title: str, starter: str)
+priv fn create(projects: Vec<Project>, label: str, title: str, starter: str, choice: Choice)
     -> str needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    if !valid_choice(choice) { return r#"{"error":"choice"}"# }
     let _ = project(projects,label)?
     let lock = std.sys.Fs.lock_path("catalog") catch { _ => fail Failure {} }
     defer std.sys.Fs.Lock.release(move lock)
@@ -119,7 +121,7 @@ priv fn create(projects: Vec<Project>, label: str, title: str, starter: str)
     let entropy = std.sys.Random.bytes(16) catch { _ => fail Failure {} }
     let id = std.enc.hex_str(entropy.view_of())
     if !route_hex(id,32) || (std.sys.Fs.exists("$id.session") catch { _ => fail Failure {} }) { fail Failure {} }
-    let s = Session { id:id.clone(),project:label.clone(),title:title.trim(),starter:starter.clone() }
+    let s = Session { id:id.clone(),project:label.clone(),title:title.trim(),starter:starter.clone(),choice:choice.clone() }
     publish(mut s)?
     "{\"id\":\"$id\"}"
 }
@@ -130,25 +132,49 @@ priv fn answer(raw: str) needs { std.sys.Stdio } fails { Failure } {
 
 // The worker owns the durable session. A disconnected HTTP client is not a
 // cancellation and a repeated Send against the old revision cannot run twice.
-priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str)
-    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure } {
+priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str, choice: Option<Choice>, yolo: bool)
+    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
+    if yolo && std.sys.Env.var("RELAY_ALLOW_YOLO") != .Some("1") { return r#"{"error":"yolo"}"# }
     let guard = std.sys.Fs.try_lock_path("$id.writer") catch { _ => fail Failure {} }
     let .Some(lock) = move guard else { return stale() }
     defer std.sys.Fs.Lock.release(move lock)
     let s = load(id,projects)?
     if s.rev != rev || active(s) { return stale() }
+    if choice is .Some(next) {
+        if !valid_choice(next) { return r#"{"error":"choice"}"# }
+        s.choice = next.clone()
+    }
+    s.yolo = yolo
     let p = project(projects,s.project)?
     let lease = std.sys.Fs.try_lock_path("checkout-${p.slot}") catch { _ => fail Failure {} }
     let .Some(checkout) = move lease else { return r#"{"error":"busy"}"# }
     defer std.sys.Fs.Lock.release(move checkout)
+    // Hold both leases across validation. No prompt, draft consumption or
+    // acknowledgement until the personal account and exact policy agree.
+    let child = launch(p.exe,p.cwd)?
+    let w = Wire { deadline:0, input:std.bytes.Bytes.new() }
+    setup_window(mut w)
+    let ready = supports(mut child,mut w,s.choice) catch { _ => {
+        child.abort()
+        return r#"{"error":"catalog"}"#
+    } }
+    if !ready { child.abort(); return r#"{"error":"choice"}"# }
+    let fresh = s.thread.is_empty()
+    let thread = open_thread(s,mut child,mut w,p.cwd) catch { _ => {
+        child.abort()
+        return r#"{"error":"policy"}"#
+    } }
+    s.thread = thread
     s.starter = ""
     s.status = "running"
     s.epoch = s.rev+1
     record(mut s,"user",text)
-    publish(mut s)?
-    let _ = try answer(accepted())
-    if (try turn(mut s,p.exe,p.cwd,text)).is_ok() {
+    publish(mut s) catch { e => { child.abort(); fail e } }
+    let ack = if choice is .Some(_) { "{\"ok\":true,\"project\":${std.json.encode(s.project)}}" } else { accepted() }
+    let _ = try answer(ack)
+    if (try turn(mut s,move child,mut w,p.cwd,text,fresh)).is_ok() {
         s.status = "idle"
+        s.yolo = false
         s.approval = ""
         let _ = try publish(mut s)
     } else {
@@ -158,18 +184,18 @@ priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str)
 }
 
 priv fn run(args: Vec<str>) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
     let projects = catalog(args)?
     let req = read_frame()?
     match req {
         .List {} => std.json.encode(index(projects)?),
-        .New { project, title, starter } => create(projects,project,title,starter)?,
+        .New { project, title, starter, choice } => create(projects,project,title,starter,choice ?? original_choice())?,
         .Read { id, before } => {
             let s = observe(id,projects)?
             let _ = project(projects,s.project)?
             render(move s,before ?? 0)?
         },
-        .Send { id, rev, text } => submit(projects,id,rev,text)?,
+        .Send { id, rev, text, choice, yolo } => submit(projects,id,rev,text,choice,yolo)?,
         .Stop { id, rev } => signal(id,rev,"stop",projects)?,
         .Allow { id, rev } => signal(id,rev,"allow",projects)?,
         .Deny { id, rev } => signal(id,rev,"deny",projects)?,

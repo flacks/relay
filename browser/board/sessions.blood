@@ -1,8 +1,186 @@
 namespace page
 
+@derive(std.Json)
+priv struct ProjectChoice { project: str, choice: Selection }
+
+@derive(std.Json)
+priv struct Weekly { available: bool, remaining: u64, resetsAt: u64 }
+
+@derive(std.Json)
+priv struct PersonalOptions {
+    models: Vec<Provider>
+    weekly: Weekly
+    defaults: Vec<ProjectChoice>
+    allowYolo: bool
+}
+
+// Personal Codex can have a different catalog from the managed workers.
+// Keep unsent changes by conversation. Permission never belongs to a draft.
+struct SessionModes {
+    loading: str = ""
+    available: bool = false
+    catalog: Catalog = Catalog {}
+    defaults: std.Map<str,Selection> = std.Map.new<str,Selection>()
+    next: std.Map<str,Selection> = std.Map.new<str,Selection>()
+    project: str = ""
+    conversationProject: str = ""
+    saved: Selection = Selection {}
+    active: bool = false
+    unrestricted: bool = false
+    permitted: bool = false
+}
+
+fn personal(model: str = "gpt-6.3-astra") -> Selection {
+    Selection { worker:"openai", model:model.clone(), effort:"medium", speed:"standard" }
+}
+
+priv fn desired(w: Sessions) -> Selection {
+    if !w.id.is_empty() && !w.modes.available { return w.modes.saved.clone() }
+    if w.modes.next.get_view(w.id) is .Some(choice) { return choice.to_owned() }
+    if !w.id.is_empty() { return w.modes.saved.clone() }
+    w.modes.defaults.get(w.modes.project) ?? personal()
+}
+
+priv fn offered_choice(w: Sessions, choice: Selection) -> bool {
+    if !w.modes.loading.is_empty() { return false }
+    if !w.modes.available { return !w.id.is_empty() && !choice.model.is_empty() }
+    provider_valid(w.modes.catalog,choice)
+}
+
+fn choice_payload(choice: Selection) -> std.json.Value {
+    let value = std.json.object()
+    value.push("model",encode_text(choice.model))
+    value.push("effort",encode_text(choice.effort))
+    value.push("speed",encode_text(choice.speed))
+    value.finish()
+}
+
+fn personal_mode(mut choice: Selection, e: Signal) {
+    if e.name == "model" { choice = personal(e.value) }
+    else if e.name == "effort" { choice.effort = e.value.clone() }
+    else if e.name == "speed" { choice.speed = e.value.clone() }
+}
+
+fn session_picker(c: Catalog, choice: Selection) -> str {
+    let html = "<label>Model<select name=\"model\" required>"
+    let pos = provider_index(c,choice)
+    if !pos.is_some() { html.push("<option selected disabled>${esc(choice.model)} · unavailable</option>") }
+    for model in c.models {
+        let selected = if choice.model == model.model { " selected" } else { "" }
+        html.push("<option value=\"${esc(model.model)}\"$selected>${esc(model.label)}</option>")
+    }
+    html.push("</select></label>")
+    let efforts:Vec<str> = ["low","medium","high","xhigh","max","ultra"]
+    let speeds:Vec<str> = ["standard","fast","ultrafast"]
+    for mode in ["effort","speed"] {
+        let effort = mode == "effort"
+        let label = if effort { "Effort" } else { "Speed" }
+        let picked = if effort { choice.effort.clone() } else { choice.speed.clone() }
+        let values = if effort { efforts.clone() } else { speeds.clone() }
+        let allowed = Vec.new<str>()
+        if pos is .Some(i) {
+            allowed = if effort { c.models[i].efforts.clone() } else { c.models[i].speeds.clone() }
+        }
+        for value in allowed { if !values.contains(value) { values.push(value.clone()) } }
+        if !values.contains(picked) { values.push(picked.clone()) }
+        html.push("<label>$label<select name=\"$mode\" required>")
+        for value in values {
+            let enabled = if allowed.contains(value) { "" } else { " disabled" }
+            let selected = if picked == value { " selected" } else { "" }
+            let name = ""
+            for ch in value.chars() { name.push_char(if name.is_empty() { std.text.upper_char(ch) } else { ch }) }
+            if value == "xhigh" { name = "Extra high" }
+            html.push("<option value=\"${esc(value)}\"$selected$enabled>${esc(name)}</option>")
+        }
+        html.push("</select></label>")
+    }
+    html
+}
+
+priv fn mode_controls(w: Sessions, mut out:Vec<Command>) {
+    let choice = desired(w)
+    let create = w.id.is_empty()
+    let moving = !w.pending.is_empty()
+    let refreshing = !w.modes.loading.is_empty()
+    let valid = offered_choice(w,choice)
+    let show = w.modes.available && (create || !choice.model.is_empty())
+    let spot = if create { "#session-initial" } else { "#session-next" }
+    let summary = if choice.model.is_empty() { "Loading…" } else { provider_summary(w.modes.catalog,choice) }
+    let live = w.status == "running" || w.status == "approval"
+    let prefix = if !refreshing && !w.modes.available { "Saved · " }
+        else if w.modes.available && !refreshing && !valid { "Unavailable · " }
+        else if live { "Next · " } else { "" }
+    text(mut out,"#session-effective","$prefix$summary")
+    flag(mut out,"#session-current","hidden",!live)
+    if live {
+        text(mut out,"#session-current","Current turn · ${provider_summary(w.modes.catalog,w.modes.saved)}")
+    }
+    let warning = if refreshing { "Checking available models…" }
+        else if !w.modes.available { if create { "Catalog unavailable. Refresh to choose a model." } else { "Catalog unavailable. Using the saved session settings." } }
+        else if !valid { "Unavailable selection. Choose a model, effort and speed offered together." }
+        else if choice.speed != "standard" || choice.effort == "max" || choice.effort == "ultra" { "This mode may use more of your allowance." }
+        else { "" }
+    emit(mut out,"memo",".session-mode-note",esc(warning))
+    flag(mut out,".session-mode-note","hidden",warning.is_empty())
+    flag(mut out,spot,"hidden",!show)
+    if show { emit(mut out,"memo",spot,session_picker(w.modes.catalog,choice)) }
+    flag(mut out,".session-modes select,[data-do=sessions-refresh]","disabled",moving || refreshing)
+    flag(mut out,"#session-create .primary","disabled",moving || !create || w.modes.project.is_empty() || !valid)
+    flag(mut out,"#session-send .primary","disabled",moving || !session_writable(w) || !valid)
+    flag(mut out,"#session-permission","hidden",!w.modes.permitted)
+    flag(mut out,"#session-yolo","disabled",moving || refreshing || !w.modes.permitted)
+    checked(mut out,"#session-yolo",w.modes.unrestricted)
+    let risk = if w.modes.active {
+        if w.modes.unrestricted { "Unrestricted now and on send" } else { "Current turn unrestricted" }
+    } else if w.modes.unrestricted { "Unrestricted on send" } else { "" }
+    emit(mut out,"memo","#session-risk",esc(risk))
+    flag(mut out,"#session-risk","hidden",risk.is_empty())
+    toggle(mut out,"#session-send","unrestricted",w.modes.unrestricted)
+}
+
+priv fn session_options(mut w: Sessions,mut out: Vec<Command>) {
+    let tag = session_tag(mut w,"options")
+    w.modes.loading = tag
+    mode_controls(w,mut out)
+    request(mut out,w.modes.loading,"sessions",r#"{"op":"options"}"#)
+}
+
+priv fn session_offers(mut w: Sessions, granted: Option<PersonalOptions>,mut out:Vec<Command>) {
+    w.modes.loading = ""
+    w.modes.permitted = false
+    w.modes.available = false
+    let usage = "Weekly allowance unavailable"
+    let reset = ""
+    if granted is .Some(data) {
+        w.modes.available = true
+        w.modes.catalog = Catalog { models:data.models.clone() }
+        w.modes.permitted = data.allowYolo
+        w.modes.defaults.clear()
+        for row in data.defaults {
+            let pick = row.choice.clone()
+            pick.worker = "openai"
+            w.modes.defaults.insert(row.project.clone(),pick)
+        }
+        if data.weekly.available && data.weekly.remaining <= 100 {
+            usage = "${data.weekly.remaining}% left this week"
+            let date = session_time(data.weekly.resetsAt)
+            reset = if date.is_empty() { "Reset time unavailable" } else { "Resets $date" }
+        }
+    }
+    if !w.modes.permitted {
+        w.modes.unrestricted = false
+        flag(mut out,"#session-permission","open",false)
+    }
+    text(mut out,".session-weekly",usage)
+    text(mut out,".session-reset",reset)
+    mode_controls(w,mut out)
+}
+
+
 // One document can switch between several conversations. Only the server
 // owns turns. A tab keeps drafts locally and never retries a mutation.
 struct Sessions {
+    modes: SessionModes = SessionModes {}
     mounted: bool = false
     visible: bool = false
     id: str = ""
@@ -18,6 +196,13 @@ struct Sessions {
     drafts: std.Map<str,str> = std.Map.new<str,str>()
     edited: std.Map<str,bool> = std.Map.new<str,bool>()
     prefilled: bool = false
+}
+
+priv fn session_allowance() -> str {
+    r#"<div class="session-allowance">
+          <div><strong class="session-weekly">Checking allowance…</strong><small class="session-reset"></small></div>
+          <button type="button" data-do="sessions-refresh" title="Refresh models and weekly allowance">Refresh</button>
+        </div>"#
 }
 
 priv fn workspace_shell() -> str {
@@ -37,11 +222,14 @@ priv fn workspace_shell() -> str {
         <div class="session-welcome">
           <form id="session-create" autocomplete="off">
             <h2>New session</h2>
-            <p>Conversations run on the server. Close the tab and pick up submitted messages on another device.</p>
+            <p>Continue on any device. Your last model settings become the defaults for this project.</p>
             <label>Registered checkout<select name="project" required></select></label>
             <label>Session title<input name="title" required maxlength="100" placeholder="What are you working on?"></label>
-            <p>When you send, personal Codex can edit this checkout and update this project’s tasks through Relay MCP. Other sessions may be editing the same files.</p>
-            <small>GPT-6.3 Astra sends context to OpenAI. Commands outside the sandbox need your approval.</small>
+            <div id="session-initial" class="session-modes"></div>
+            <small class="session-mode-note" role="status" hidden></small>"#)
+    content.push(session_allowance())
+    content.push(r#"<p>Sending shares context with OpenAI. Personal Codex can edit this checkout and update project tasks. Other sessions may be editing the same files.</p>
+            <small>Commands outside the sandbox need your approval by default.</small>
             <button class="primary" disabled>Create session</button>
           </form>
         </div>
@@ -65,8 +253,22 @@ priv fn workspace_shell() -> str {
               <button data-do="sessions-deny">Deny</button>
               <button data-do="sessions-allow">Allow once</button>
             </div>
+            <details id="session-route">
+              <summary><span id="session-effective"></span><strong class="session-weekly"></strong></summary>
+              <small id="session-current" hidden></small>
+              <div id="session-next" class="session-modes"></div>
+              <small class="session-mode-note" role="status" hidden></small>
+              <small>Settings apply on send. OpenAI receives context and can edit project files through Codex.</small>"#)
+    content.push(session_allowance())
+    content.push(r#"<details id="session-permission" hidden>
+                <summary>YOLO · Unrestricted commands</summary>
+                <p>Codex can run commands without approval and use the network within the server’s OS restrictions. It could delete your checkout or expose Git and Codex account data. There is no undo.</p>
+                <label class="check"><input type="checkbox" autocomplete="off" id="session-yolo">Allow for this session until I switch or close it</label>
+              </details>
+            </details>
+            <strong role="status" id="session-risk" hidden></strong>
             <form id="session-send" autocomplete="off">
-              <small><strong id="session-starter" hidden>Unsent draft · Review before sending. </strong>OpenAI · GPT-6.3 Astra · Checkout edits &amp; project tasks</small>
+              <small id="session-starter" hidden>Unsent draft · Review before sending.</small>
               <textarea name="text" aria-label="Message" rows="2" maxlength="16384" placeholder="Message Codex…" spellcheck="false"></textarea>
               <button data-do="sessions-stop" type="button" hidden>Stop</button>
               <button class="primary" disabled>Send"#)
@@ -122,15 +324,24 @@ priv fn session_controls(w: Sessions,mut out: Vec<Command>) {
     let moving = !w.pending.is_empty()
     flag(mut out,"#session-select,#session-list button,[data-do=sessions-new],#session-create :is(select,input,button),#session-access button,[data-do=sessions-stop]","disabled",moving)
     flag(mut out,"#session-send textarea","readonly",moving)
-    flag(mut out,"#session-send .primary","disabled",moving || !session_writable(w))
+    mode_controls(w,mut out)
     flag(mut out,"#session-send .primary","hidden",w.status == "running" || w.status == "approval")
     flag(mut out,"[data-do=sessions-stop]","hidden",w.status != "running" && w.status != "approval")
+}
+
+priv fn session_reset_access(mut w: Sessions,mut out: Vec<Command>) {
+    w.modes.unrestricted = false
+    checked(mut out,"#session-yolo",false)
+    flag(mut out,"#session-route,#session-permission","open",false)
 }
 
 priv fn session_select(mut w: Sessions,id: str,mut out: Vec<Command>) {
     if !id.is_empty() && !hex_id(id,32) { return }
     if id != w.id {
         w.id = id.clone()
+        session_reset_access(mut w,mut out)
+        w.modes.active = false
+        w.modes.saved = Selection {}
         attr(mut out,"#session-status","class","")
         w.reading = ""
         w.status = ""
@@ -159,12 +370,21 @@ priv fn session_select(mut w: Sessions,id: str,mut out: Vec<Command>) {
 
 priv fn session_index(mut w: Sessions,data: std.json.Value,mut out: Vec<Command>) {
     let projects = ""
+    let first = ""
+    let found = false
     for p in rows(data,"projects") {
+        if first.is_empty() { first = plain(p) }
+        if plain(p) == w.modes.project { found = true }
         let name = esc(plain(p))
         projects.push("<option value=\"$name\">$name</option>")
     }
-    emit(mut out,"memo","#session-create select",projects)
-    flag(mut out,"#session-create button","disabled",projects.is_empty())
+    if !found {
+        w.modes.project = first
+        let _ = w.modes.next.remove("")
+    }
+    emit(mut out,"memo","#session-create [name=project]",projects)
+    emit(mut out,"value","#session-create [name=project]",w.modes.project)
+    if w.id.is_empty() { mode_controls(w,mut out) }
     let choices = "<option value=\"\">New session</option>"
     let list = ""
     for row in rows(data,"sessions") {
@@ -216,6 +436,12 @@ priv fn session_snapshot(mut w: Sessions,data: std.json.Value,mut out: Vec<Comma
     let fresh = w.status.is_empty()
     w.rev = rev
     w.status = string(data,"status")
+    w.modes.conversationProject = string(data,"project")
+    let saved = get(data,"choice")
+    w.modes.saved = Selection {
+        worker:"openai", model:string(saved,"model"), effort:string(saved,"effort"), speed:string(saved,"speed")
+    }
+    w.modes.active = (w.status == "running" || w.status == "approval") && get(data,"yolo").as_bool() == .Some(true)
     // A starter belongs to the empty session. Never overwrite local input,
     // even when the user erased it while the first read was in flight.
     let starter = string(data,"starter")
@@ -288,6 +514,11 @@ priv fn session_draft(mut w: Sessions,value: str,mut out: Vec<Command>) {
 }
 
 priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) {
+    if e.id == w.modes.loading && !e.id.is_empty() {
+        let opts: Option<PersonalOptions> = if ok(e) { (try std.json.decode_bytes<PersonalOptions>(data)).ok() } else { .None }
+        session_offers(mut w,opts,mut out)
+        return
+    }
     if e.id != w.listing && e.id != w.reading && e.id != w.pending { return }
     let result = reply(data)
     let error = string(result,"error")
@@ -314,12 +545,16 @@ priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) 
         if e.id.starts_with("sessions:new:") {
             let id = string(result,"id")
             if success && hex_id(id,32) {
-                emit(mut out,"value","#session-create input","")
+                w.modes.defaults.insert(w.modes.project.clone(),desired(w))
+                let _ = w.modes.next.remove("")
+                emit(mut out,"value","#session-create [name=title]","")
                 session_select(mut w,id,mut out)
                 return
             }
         } else if success && enabled(result,"ok") {
             if e.id.starts_with("sessions:send:") {
+                w.modes.defaults.insert(w.modes.conversationProject.clone(),desired(w))
+                let _ = w.modes.next.remove(w.id)
                 w.held = false
                 session_draft(mut w,"",mut out)
                 flag(mut out,"#session-starter","hidden",true)
@@ -347,6 +582,11 @@ priv fn session_reply(mut w: Sessions,e: Signal,data:[u8],mut out:Vec<Command>) 
 priv fn session_mutation(mut w: Sessions,op: str,e: Signal,mut out:Vec<Command>) {
     let body = std.Map.new<str,std.json.Value>()
     body.insert("op",encode_text(op))
+    if op == "new" || op == "send" {
+        let choice = desired(w)
+        if !offered_choice(w,choice) { return }
+        body.insert("choice",choice_payload(choice))
+    }
     if op == "new" {
         if !w.id.is_empty() { return }
         let title = field(e.fields,"title").trim()
@@ -354,7 +594,8 @@ priv fn session_mutation(mut w: Sessions,op: str,e: Signal,mut out:Vec<Command>)
             session_error(mut out,"Choose a title of 1 to 100 UTF-8 bytes.")
             return
         }
-        body.insert("project",encode_text(field(e.fields,"project")))
+        if w.modes.project.is_empty() || field(e.fields,"project") != w.modes.project { return }
+        body.insert("project",encode_text(w.modes.project))
         body.insert("title",encode_text(title))
     } else {
         if w.id.is_empty() || !w.earlier.is_empty() { return }
@@ -366,6 +607,7 @@ priv fn session_mutation(mut w: Sessions,op: str,e: Signal,mut out:Vec<Command>)
                 return
             }
             body.insert("text",encode_text(message))
+            if w.modes.permitted && w.modes.unrestricted { body.insert("yolo",encode_flag(true)) }
         } else if w.status != "approval" && !(op == "stop" && w.status == "running") { return }
         body.insert("id",encode_text(w.id))
         body.insert("rev",encode_num(w.rev))
@@ -391,6 +633,7 @@ fn session_event(mut s: Model,e: Signal,data:[u8],mut out:Vec<Command>) -> bool 
         }
         emit(mut out,"open","#sessions")
         s.workspace.visible = true
+        session_options(mut s.workspace,mut out)
         session_poll(mut s.workspace,mut out,true)
         emit(mut out,"interval","","5000","sessions")
         emit(mut out,"interval","","1200","sessions-active")
@@ -407,6 +650,8 @@ priv fn session_input(mut w: Sessions,e: Signal,action: str,data:[u8],mut out:Ve
     if !w.visible { return false }
     if e.op == "close" && e.id == "sessions" {
         w.visible = false
+        session_reset_access(mut w,mut out)
+        w.modes.loading = ""
         if w.status.is_empty() { w.earlier.clear() }
         w.reading = ""
         w.listing = ""
@@ -420,10 +665,30 @@ priv fn session_input(mut w: Sessions,e: Signal,action: str,data:[u8],mut out:Ve
             session_poll(mut w,mut out,full)
         }
     } else if !e.modal || !w.pending.is_empty() { return false }
+    else if action == "sessions-refresh" { session_options(mut w,mut out) }
+    else if e.op == "toggle" && e.id == "session-permission" && e.checked {
+        emit(mut out,"jump","#session-permission","nearest")
+    }
+    else if e.op == "change" && e.id == "session-yolo" {
+        w.modes.unrestricted = w.modes.permitted && !w.id.is_empty() && w.modes.loading.is_empty() && e.checked
+        mode_controls(w,mut out)
+    }
+    else if e.op == "change" && e.name == "project" && e.form == "session-create" {
+        w.modes.project = e.value.clone()
+        let _ = w.modes.next.remove("")
+        mode_controls(w,mut out)
+    }
+    else if e.op == "change" && (e.name == "model" || e.name == "speed" || e.name == "effort") {
+        let choice = desired(w)
+        personal_mode(mut choice,e)
+        w.modes.next.insert(w.id.clone(),choice)
+        mode_controls(w,mut out)
+        emit(mut out,"focus",if w.id.is_empty() { "#session-initial [name=${e.name}]" } else { "#session-next [name=${e.name}]" })
+    }
     else if action == "sessions-new" { session_select(mut w,"",mut out) }
     else if action == "sessions-pick" { session_select(mut w,field(e.meta,"id"),mut out) }
     else if e.op == "change" && e.id == "session-select" { session_select(mut w,e.value,mut out) }
-    else if e.op == "input" && e.form == "session-send" { session_draft(mut w,e.value,mut out) }
+    else if e.op == "input" && e.form == "session-send" && e.name == "text" { session_draft(mut w,e.value,mut out) }
     else if e.op == "submit" && e.id == "session-create" { session_mutation(mut w,"new",e,mut out) }
     else if e.op == "submit" && e.id == "session-send" { session_mutation(mut w,"send",e,mut out) }
     else if action == "sessions-allow" { session_mutation(mut w,"allow",e,mut out) }
@@ -434,6 +699,29 @@ priv fn session_input(mut w: Sessions,e: Signal,action: str,data:[u8],mut out:Ve
     else if action == "sessions-newer" { session_page(mut w,"newer",mut out) }
     else { return false }
     true
+}
+
+test "stale catalogs cannot enable commands and unavailable modes never fall back silently" {
+    let w = Sessions { visible:true, id:"0123456789abcdef0123456789abcdef", status:"idle" }
+    let out = Vec.new<Command>()
+    w.modes.saved = personal()
+    session_options(mut w,mut out)
+    let prior = Signal { op:"response", id:w.modes.loading.clone(), status:200 }
+    session_options(mut w,mut out)
+    let fresh = Signal { op:"response", id:w.modes.loading.clone(), status:200 }
+    let raw = r#"{"models":[],"weekly":{"available":false,"remaining":0,"resetsAt":0},"defaults":[],"allowYolo":true}"#
+    session_reply(mut w,prior,std.bytes.of_str(raw),mut out)
+    assert !w.modes.permitted && !offered_choice(w,desired(w))
+    session_reply(mut w,fresh,std.bytes.of_str(raw),mut out)
+    assert w.modes.permitted && w.modes.available && !offered_choice(w,desired(w))
+    w.modes.unrestricted = true
+    let _ = session_input(mut w,Signal{op:"close",id:"sessions"},"",[],mut out)
+    assert !w.modes.unrestricted
+    // If refresh fails, only the server's saved selection is eligible.
+    w.modes.next.insert(w.id.clone(),personal("different"))
+    session_offers(mut w,.None,mut out)
+    assert !w.modes.permitted && offered_choice(w,desired(w))
+    assert desired(w).model == w.modes.saved.model
 }
 
 test "session navigation rejects stale reads, replays only newer revisions and preserves drafts" {

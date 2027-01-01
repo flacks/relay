@@ -124,13 +124,25 @@ fn rebase_call(request: RebaseIntent) -> Call fails { BadView } {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ModeChoice { model: str, effort: str, speed: str }
+
+fn allowed_mode(choice: Option<ModeChoice>) -> bool {
+    let .Some(c) = choice else { return true }
+    let models: Vec<str> = ["gpt-6.3-astra","gpt-6.2-astra"]
+    let efforts: Vec<str> = ["low","medium","high","xhigh","max","ultra"]
+    let speeds: Vec<str> = ["standard","fast","ultrafast"]
+    models.contains(c.model) && efforts.contains(c.effort) && speeds.contains(c.speed)
+}
+
+@derive(std.Json)
 @std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
 enum CodexIntent {
     List {},
     Turns { id: str },
     Prepare { id: str },
     Fork { id: str, turn: str, token: str },
-    Send { id: str, text: str, token: str },
+    Send { id: str, text: str, token: str, @std.Json(omit_empty) choice: Option<ModeChoice> = .None },
 }
 
 fn codex_id(id: str) -> bool {
@@ -162,15 +174,18 @@ priv fn terminal_call(body: str) -> Call fails { BadView } {
     Call { op:"terminal", body:std.json.encode(req), project:req.project.clone() }
 }
 
-// Server-owned conversations never accept a filesystem path, provider
-// settings or a Codex thread ID. Every action targets a specific revision.
+// The board can request a catalog choice, never arbitrary provider settings,
+// filesystem paths or thread IDs. Only Send can opt into a different policy.
 @derive(std.Json)
 @std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
 enum SessionIntent {
+    Options {},
     List {},
-    New { project: str, title: str, @std.Json(omit_empty) starter: str = "" },
+    New { project: str, title: str, @std.Json(omit_empty) starter: str = "",
+        @std.Json(omit_empty) choice: Option<ModeChoice> = .None },
     Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
-    Send { id: str, rev: u64, text: str },
+    Send { id: str, rev: u64, text: str, @std.Json(omit_empty) choice: Option<ModeChoice> = .None,
+        yolo: bool = false },
     Stop { id: str, rev: u64 },
     Allow { id: str, rev: u64 },
     Deny { id: str, rev: u64 },
@@ -191,10 +206,11 @@ priv fn session_call(body: str) -> Call fails { BadView } {
     let req = std.json.decode<SessionIntent>(body) catch { _ => fail bad }
     let valid = match req {
         .List {} => true,
-        .New { project, title, starter } => session_label(project,80) && session_label(title,100) &&
+        .Options {} => true,
+        .New { project, title, starter, choice } => allowed_mode(choice) && session_label(project,80) && session_label(title,100) &&
             starter.len() <= 4096 && !starter.contains("\u{0}") && (starter.is_empty() || !starter.trim().is_empty()),
         .Read { id, before } => session_target(id,before ?? 1),
-        .Send { id, rev, text } => session_target(id,rev) && text.len() <= 16384 &&
+        .Send { id, rev, text, choice, .. } => allowed_mode(choice) && session_target(id,rev) && text.len() <= 16384 &&
             !text.trim().is_empty() && !text.contains("\u{0}"),
         .Stop { id, rev } => session_target(id,rev),
         .Allow { id, rev } => session_target(id,rev),
@@ -223,7 +239,7 @@ priv fn post_call(op: str, move path: str, move body: str) -> Call fails { BadVi
                 .Turns { id } => codex_id(id),
                 .Prepare { id } => codex_id(id),
                 .Fork { id, turn, token } => codex_id(id) && codex_id(turn) && route_hex(token,64),
-                .Send { id, text, token } => codex_id(id) && route_hex(token,64) &&
+                .Send { id, text, token, choice } => allowed_mode(choice) && codex_id(id) && route_hex(token,64) &&
                     !text.trim().is_empty() && text.len() <= 4096 && !text.contains("\u{0}"),
             }
             if !valid { fail BadView { reason: "Choose a saved Codex session and a completed turn." } }
@@ -462,12 +478,15 @@ test "sessions use exact shapes, bounded text and explicit decisions" {
     let target = "/api/sessions"
     let key = "\"id\":\"$id\""
     let change = "$key,\"rev\":7"
+    let mode = r#"{"model":"gpt-6.3-astra","effort":"ultra","speed":"fast"}"#
     for raw in [
+        r#"{"op":"options"}"#,
+        "{\"op\":\"send\",$change,\"text\":\"go\",\"choice\":$mode,\"yolo\":true}",
         r#"{"op":"list"}"#,
         r#"{"op":"new","project":"Demo","title":"Check history"}"#,
         "{\"op\":\"read\",$key}",
         "{\"op\":\"read\",$key,\"before\":82}",
-        "{\"op\":\"send\",$change,\"text\":\"line 1\\nline 2\"}",
+        "{\"op\":\"send\",$change,\"text\":\"line 1\\nline 2\",\"yolo\":false}",
         "{\"op\":\"stop\",$change}",
         "{\"op\":\"allow\",$change}",
         "{\"op\":\"deny\",$change}"
@@ -476,6 +495,9 @@ test "sessions use exact shapes, bounded text and explicit decisions" {
         assert out.op == "sessions" && out.body == raw
     }
     for bad in [
+        "{\"op\":\"options\",\"yolo\":true}",
+        "{\"op\":\"send\",$change,\"text\":\"go\",\"yolo\":\"true\"}",
+        "{\"op\":\"send\",$change,\"text\":\"go\",\"choice\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"ultra\",\"speed\":\"turbo\"}}",
         r#"{"op":"list","cwd":"/tmp"}"#,
         r#"{"op":"new","project":"","title":"Check history"}"#,
         r#"{"op":"new","project":"Demo","title":" "}"#,

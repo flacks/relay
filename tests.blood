@@ -394,6 +394,25 @@ test "resuming preserves the task copy, pending patch and operator note and requ
     assert act(Input{op:"start",task:ready,rev:2,confirm:true}).task.progress.is_empty()
 }
 
+test "a Codex resume can tune speed or effort without replacing the assignment" {
+    let job = Task { stage:"Blocked",paused:true,worker:"openai",model:"gpt-6.3-astra",effort:"high",speed:"fast",progress:"Saved" }
+    let resume = Input { op:"resume",task:job.clone(),confirm:true,live:true,session:"continue",sessionMode:"saved",sessionModel:job.model.clone() }
+    let original = act(resume)
+    assert original.task.speed == "fast" && original.task.effort == "high"
+    let effort = act(Input {effort:"max",..resume.clone()})
+    assert effort.task.effort == "max" && effort.task.speed == "fast" && effort.launch == "continue"
+    let speed = act(Input {speed:"standard",..resume.clone()})
+    assert speed.task.speed == "standard" && speed.task.effort == "high" && speed.task.progress == "Saved"
+    for invalid in [
+        Input { effort:"unknown",..resume.clone() }, Input { speed:"rush",..resume.clone() },
+        Input { model:"other",..resume.clone() }, Input { worker:"strata",..resume.clone() },
+        Input { effort:"low",sessionModel:"other",..resume.clone() },
+        Input { speed:"standard",confirm:false,..resume.clone() }, Input { effort:"medium",edit:true,..resume.clone() },
+        Input { op:"start",task:Task {stage:"Ready",..job.clone()},effort:"low",confirm:true },
+        Input { op:"resume",task:Task {worker:"strata",..job.clone()},speed:"fast" }
+    ] { assert !act(invalid).error.is_empty() }
+}
+
 test "workers can pause with a bounded summary and cannot resume themselves" {
     let job=Task{stage:"Working",turn:1}
     let summary=""

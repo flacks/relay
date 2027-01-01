@@ -87,8 +87,17 @@ plan edit cancels the entire creation.
 Milestone summaries count all attached tasks and read only the Git receipts
 needed for the visible reviews.
 
-`seed` adds the demo cards as one batch only on an empty board. For
-`import`, the host sends one JSON header line followed by the original
+The host calls `seed` only when `RELAY_DEMO=1` and the board is empty.
+This adds Sundial, Fieldnotes and Canopy as one batch. Demo mode also
+enables Cadence and, with a build manifest, Folio and Parcel.
+
+By default the board, project picker, Learning, Peek, CLI and MCP lists
+hide these six reserved names. Historical tasks from real projects remain
+visible even when their registration is offline. Demo data stays in the
+database. Use `relay show ID` for a saved task or restart with
+`RELAY_DEMO=1` to create or fork demo cards again.
+
+For `import`, the host sends one JSON header line followed by the original
 JSONL bytes. The worker keeps visible user and assistant messages in
 chunks of up to 4,000 characters. The import never starts recovery.
 
@@ -574,7 +583,7 @@ fresh results and checks the revision again when saving the excerpt. The worker 
 
 For development, Python 3.12+ runs the offline snapshot tools and integration tests. Set `RELAY_TEST_WEB="$PWD/build/relay-web"` when running `bash native/release.sh` to include the test-only pipe adapter. Run `python3 -m unittest` to check the native service and compare the workers with the reference fixtures under `testsupport/`. For responsive browser tests, make Node, Playwright and Chromium available and run `python3 browser_test.py`. Set `CHROMIUM` to the browser executable if needed. The test runs a temporary loopback server with simulated providers.
 
-Try **Cadence** with “Fix the 25-minute focus timer”. The host checks the original and edited JSON in a detached Git worktree. Passing edits create local review commits under `refs/relay/reviews/TASK/RUN`. New tasks start from the original fixture. A follow-up can build on the reviewed commit.
+Start the host with `RELAY_DEMO=1` and try **Cadence** with “Fix the 25-minute focus timer”. The host checks the original and edited JSON in a detached Git worktree. Passing edits create local review commits under `refs/relay/reviews/TASK/RUN`. New tasks start from the original fixture. A follow-up can build on the reviewed commit.
 
 **Folio** and **Parcel** add isolated Blood builds on x86-64 NixOS. Put Blood, Bubblewrap, `prlimit` and `nix-store` on PATH. Regenerate the host-specific manifest after toolchain changes. Run the host with the same exported variable.
 

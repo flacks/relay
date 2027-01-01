@@ -19,6 +19,7 @@ fn comparing(c: Settings) -> bool { !setting(c,"RELAY_EMBED_URL").is_empty() }
 // An explicitly configured list replaces the legacy project, even when
 // empty or invalid. The worker also checks the project stored on each card.
 fn terminal_enabled(c: Settings, project: str) -> bool {
+    if !demo(c) && fixture_names(c).contains(project) { return false }
     let raw = c.vars.get("RELAY_TERMINAL_PROJECTS") catch {
         NotFound {} => return !project.is_empty() && setting(c,"RELAY_TERMINAL_PROJECT") == project
     }
@@ -36,7 +37,7 @@ fn initialize(mut c: Settings) needs { std.sys.Fs, std.sys.Process } fails { Pro
     state_path(mut c)?
     initialize_projects(mut c)?
     let state = worker(c,"initialize",obj([]))?
-    if toggle(state,"empty") {
+    if demo(c) && toggle(state,"empty") {
         let samples = Vec.new<std.json.Value>()
         for (name,title) in [("Sundial","Fix clock overflow on narrow screens"),
             ("Fieldnotes","Review the installation guide"),("Canopy","Check card sizing on mobile")] {
@@ -136,9 +137,27 @@ fn code_scopes(c: Settings) -> std.json.Value {
     let scopes = member(member(c.registry,"Relay"),"scopes")
     if scopes.is_null() { array([]) } else { scopes }
 }
+// Apply the same visibility policy to browser, CLI and MCP collections.
+// Direct task reads continue to use the original, unchanged history.
+fn visible(c: Settings, rows: std.json.Value) -> std.json.Value fails { Problem } {
+    if demo(c) { return rows.clone() }
+    let fixtures = fixture_names(c)
+    let .List { items } = rows else { fail unavailable() }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if !fixtures.contains(field(row,"project")) { out.push(row.clone()) }
+    }
+    .List { items: move out }
+}
+
+fn visible_related(c: Settings, data: std.json.Value) -> std.json.Value fails { Problem } {
+    overlay(data,obj([("pairs",visible(c,member(data,"pairs"))?)]))
+}
+
 fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     let names = registered(c)
-    let all = file_keys(projects(c))
+    let all = if demo(c) { file_keys(projects(c)) } else { Vec.new<str>() }
     for name in names { all.push(name.clone()) }
     let plans = worker(c,"plan-view",obj([("op",js("plans")),("projects",path_array(names))]))?
     let lessons = worker(c,"learning",obj([("op",js("learning")),("compare",flag(comparing(c)))]))?
@@ -154,7 +173,11 @@ fn board_settings(c: Settings) -> std.json.Value needs { Dispatch, std.sys.Rando
         ("sessions",flag(setting(c,"RELAY_SESSIONS_SOCKET").starts_with("/"))),
         ("integrationProjects",path_array(file_keys(integration_sockets(c)))),
         ("library",library_status(c)?)
-    ]),lessons)
+    ]),obj([
+        ("skills",visible(c,member(lessons,"skills"))?),
+        ("related",visible_related(c,member(lessons,"related"))?),
+        ("guideFeedback",visible(c,member(lessons,"guideFeedback"))?)
+    ]))
 }
 
 fn read_api(c: Settings, path: str) -> std.json.Value needs { Dispatch, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
@@ -163,7 +186,9 @@ fn read_api(c: Settings, path: str) -> std.json.Value needs { Dispatch, std.sys.
             let args: Vec<str> = [c.db.clone()]
             if path == "/api/board" { args.push("board") }
             let raw = once("${c.root}/relay-peek",args,["LANG=C.UTF-8"],5,"")?
-            checked(raw)?
+            let data = checked(raw)?
+            if path == "/api/board" { visible(c,data)? }
+            else { obj([("tasks",visible(c,member(data,"tasks"))?)]) }
         },
         "/api/settings" => board_settings(c)?,
         "/api/providers" => route(c,"catalog",obj([]))?,
@@ -217,12 +242,12 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
             if call.op == "milestone" { data = overlay(data,obj([("id",num(tid))])) }
             worker(c,"plan-view",data)?
         },
-        "skills" => worker(c,"learning",parse(call.body)?)?,
+        "skills" => visible(c,worker(c,"learning",parse(call.body)?)?)?,
         "related" => {
-            if comparing(c) { worker(c,"learning",obj([("op",js("related"))]))? }
+            if comparing(c) { visible_related(c,worker(c,"learning",obj([("op",js("related"))]))?)? }
             else { obj([("state",js("disabled")),("pairs",array([]))]) }
         },
-        "feedback" => worker(c,"context-view",obj([("op",js("feedback"))]))?,
+        "feedback" => visible(c,worker(c,"context-view",obj([("op",js("feedback"))]))?)?,
         "history" => member(worker(c,"search",obj([("id",num(tid)),("phrase",js(call.body))]))?,"items"),
         "reviews" => worker(c,"context-view",query)?,
         "memories" => project_memory(c,overlay(query,obj([("op",js("find-memories")),("rev",num(call.rev))])))?,
@@ -233,4 +258,15 @@ fn endpoint(c: Settings, call: Call) -> str needs { Dispatch, std.sys.Random, st
         _ => fail invalid("Unknown view.")
     }
     dump(result)
+}
+
+test "related suggestions keep their state and only visible projects" {
+    let c = Settings { root:"", state:"", db:"", vars:std.Map.new<str,str>() }
+    c.manifest = parse(r#"{"projects":{"Folio":{},"Parcel":{},"Cadence":{}}}"#)?
+    let input = parse(r#"{"state":"ready","pairs":[{"project":"Fieldnotes"},{"project":"Parcel"},{"project":"Archived project"}]}"#)?
+    let filtered = visible_related(c,input)?
+    assert field(filtered,"state") == "ready"
+    assert member(filtered,"pairs") == parse(r#"[{"project":"Archived project"}]"#)?
+    c.vars.insert("RELAY_DEMO","1")
+    assert visible_related(c,input)? == input
 }

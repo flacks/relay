@@ -22,6 +22,73 @@ ROOT = Path(__file__).resolve().parent
 
 
 class NativeHost(unittest.TestCase):
+    def test_production_does_not_seed_or_create_fixtures(self):
+        self.env.pop("RELAY_DEMO")
+        self.start()
+        self.assertEqual(self.api("settings")["projects"], [])
+        self.assertEqual(self.api("board"), [])
+        self.assertEqual(self.api("peek"), {"tasks": []})
+        self.api("cli", ["add", "Cadence", "Invisible task"], 409)
+        self.api("action", dict(op="add", project="Sundial", text="Invisible task"), 409)
+        self.stop()
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone(), (0,))
+        self.env["RELAY_DEMO"] = "1"
+        self.start()
+        self.assertEqual({c["project"] for c in self.api("board")},
+                         {"Sundial", "Fieldnotes", "Canopy"})
+
+    def test_production_hides_demo_history_without_erasing_or_hiding_real_work(self):
+        project = "Sundial Tools"
+        projects = self.base / "projects"
+        projects.mkdir()
+        (projects / "relay-project-real").write_text(json.dumps(dict(
+            project=project, revision="a" * 40, profile="files", files={"README.md": "Project\n"},
+        )))
+        self.env["RELAY_PROJECTS_DIR"] = str(projects)
+        self.start()
+        example = next(card for card in self.api("board") if card["project"] == "Sundial")
+        self.api("cli", ["add", "Cadence", "Saved demo"])
+        real = self.api("cli", ["add", project, "Review docs"])
+        for card in (example, real):
+            self.api("action", dict(op="learn", id=card["id"], rev=card["rev"], text="Check the guide"))
+        self.stop()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for card in (example, real):
+                db.execute("INSERT INTO task_guides VALUES(?, 'sample', ?)", (card["id"], json.dumps(
+                    dict(line=1, end=1, text="Guide excerpt"))))
+                db.execute("INSERT INTO guide_feedback(task,skill,rating) VALUES(?, 'sample', 'helpful')",
+                           (card["id"],))
+            # Simulate older work from a machine with both build fixtures enabled.
+            for name in ("Folio", "Parcel"):
+                key = db.execute("INSERT INTO tasks(files) VALUES('{}')").lastrowid
+                db.execute("UPDATE tasks SET data=? WHERE id=?",
+                           (json.dumps(dict(example, id=key, project=name)), key))
+        self.env["RELAY_DEMO"] = "true"  # Only the exact value 1 enables examples.
+        self.env["RELAY_TERMINAL_PROJECT"] = "Sundial"
+        self.start()
+        settings = self.api("settings")
+        self.assertEqual(settings["projects"], [project])
+        for rows in (self.api("board"), self.api("peek")["tasks"], settings["skills"],
+                     settings["guideFeedback"], self.api("cli", ["feedback"]), self.api("cli", ["skills"])):
+            self.assertEqual([row["project"] for row in rows], [project])
+        self.assertEqual(self.api("cli", ["skills", "Sundial"]), [])
+        self.api("terminal", dict(op="claim", project="Sundial", id=example["id"],
+                                  rev=example["rev"], owner="a" * 64), 409)
+        self.assertEqual(self.api(f"task/{example['id']}")["task"]["title"], example["title"])
+        self.assertIn("theme.css", self.api("cli", ["files", str(example["id"])]))
+        self.api("action", dict(op="fork", id=example["id"], rev=example["rev"], text="Hidden copy"), 409)
+        self.stop()
+        del self.env["RELAY_PROJECTS_DIR"]
+        self.start()
+        self.assertEqual(self.api("settings")["projects"], [])
+        self.assertEqual([card["id"] for card in self.api("board")], [real["id"]])
+        self.stop()
+        self.env["RELAY_DEMO"] = "1"
+        self.start()
+        self.assertEqual(len(self.api("board")), 7)
+        self.assertEqual(len(self.api("settings")["skills"]), 2)
+
     def terminal_task(self):
         self.env["RELAY_TERMINAL_PROJECT"] = "Cadence"
         self.start()
@@ -614,6 +681,7 @@ class NativeHost(unittest.TestCase):
         self.env = {
             "PATH": os.environ["PATH"],
             "LANG": "C.UTF-8",
+            "RELAY_DEMO": "1",
             "STATE_DIRECTORY": str(self.base),
         }
         self.process = None

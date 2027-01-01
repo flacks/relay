@@ -101,7 +101,7 @@ fn prepare(c: Settings, data: std.json.Value) -> std.json.Value needs { std.sys.
             let references = pick(refs,path_names(member(grant,"references"))?)
             extra = obj([("repository",member(grant,"repository")),("references",js(dump(references)))])
         }
-    } else if files is .Null {
+    } else if !demo(c) || files is .Null {
         fail invalid("Choose a project and a short task title.")
     } else if !revision.is_empty() || !scope.is_empty() || !repository.is_empty() {
         fail invalid("Select a registered project for source or repository access.")
@@ -134,7 +134,7 @@ fn prepare_source(c: Settings, data: std.json.Value, info: std.json.Value, files
 fn fork_source(c: Settings, task: std.json.Value, row: std.json.Value, data: std.json.Value) -> std.json.Value needs { std.sys.Process } fails { Problem } {
     let name = field(task,"project")
     let pinned = tracked(c,name) && (name != "Relay" || !scope_id(task).is_empty())
-    if !pinned && !has(projects(c),name) && name != "Relay" {
+    if !pinned && name != "Relay" && (!demo(c) || !has(projects(c),name)) {
         fail invalid("Choose a project and a short task title.")
     }
     let files = parse(field(row,"files"))?

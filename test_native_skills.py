@@ -284,7 +284,7 @@ class NativeSkills(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             text=True,
-            env=dict(ENV, LANG="C.UTF-8", STATE_DIRECTORY=str(state), **settings),
+            env=dict(ENV, LANG="C.UTF-8", RELAY_DEMO="1", STATE_DIRECTORY=str(state), **settings),
         )
         self.addCleanup(self.stop_host, child)
         self.assertTrue(

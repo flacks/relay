@@ -28,15 +28,28 @@ fn tracked(c: Settings, name: str) -> bool {
     name == "Relay" || has(c.bundles,name)
 }
 
-fn projects(c: Settings) -> std.json.Value {
-    let examples = obj([
+fn demo(c: Settings) -> bool { setting(c,"RELAY_DEMO") == "1" }
+
+priv fn examples() -> std.json.Value {
+    obj([
         ("Sundial",obj([("theme.css",js("/* Clock labels must stay visible in narrow panels. */\n.clock { min-width: 480px; color: #131514; }\n"))])),
         ("Fieldnotes",obj([("guide.md",js("# Fieldnotes\n\nChanges are reviewed before publishing.\n\n## Install\n\nDownload the archive and run the launcher.\n"))])),
         ("Canopy",obj([("layout.css",js("/* Mobile layout */\n.card { max-width: 100%; padding: 12px; }\n"))]))
     ])
+}
+
+// Reserve fixture names even when the compiler or demo mode is disabled.
+// Only these built-ins are hidden. Unregistered real work stays visible.
+fn fixture_names(c: Settings) -> Vec<str> {
+    let names = file_keys(examples())
+    for name in file_keys(member(c.manifest,"projects")) { names.push(name.clone()) }
+    names
+}
+
+fn projects(c: Settings) -> std.json.Value {
     let fixtures = member(c.manifest,"projects")
     if setting(c,"RELAY_BUILD_TOOLS").is_empty() { fixtures = pick(fixtures,["Cadence"]) }
-    overlay(examples,fixtures)
+    overlay(examples(),fixtures)
 }
 
 // Read only operator-installed files. Credentials may be named without a
@@ -68,8 +81,8 @@ priv fn load_projects(c: Settings, directory: str) -> std.json.Value
     needs { std.sys.Process, std.sys.Fs } fails { Problem } {
     let out = std.json.object()
     if directory.is_empty() { return out.finish() }
-    let reserved: Vec<str> = ["relay","relay docs","relay code","folio","parcel"]
-    for name in file_keys(projects(c)) { reserved.push(std.text.lower(name)) }
+    let reserved: Vec<str> = ["relay","relay docs","relay code"]
+    for name in fixture_names(c) { reserved.push(std.text.lower(name)) }
     let entries = std.sys.Fs.list(directory) catch { _ => fail invalid("Project directory unavailable.") }
     for entry in entries {
         if !entry.name.starts_with("relay-project-") { continue }

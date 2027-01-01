@@ -128,7 +128,7 @@ fn nav(s: Model, board: Board, mut out: Vec<Command>) {
     flag(mut out,"#stage","hidden",s.mode != "Board")
     text(mut out,"header h1",if s.filter.is_empty() { s.mode.clone() } else { s.filter.clone() })
     flag(mut out,"#filter","hidden",s.mode == "Learning")
-    flag(mut out,"#add","hidden",s.mode == "Learning" || (s.filter == "Relay" && !s.cfg.projects.contains("Relay")))
+    flag(mut out,"#add","hidden",s.mode == "Learning" || s.cfg.projects.is_empty() || (!s.filter.is_empty() && !s.cfg.projects.contains(s.filter)))
 }
 
 fn list(s: Model, board: Board, mut out: Vec<Command>) {

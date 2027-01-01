@@ -18,6 +18,8 @@ build/relay-host "$PWD/build" 8492
 
 Open [the board](http://127.0.0.1:8492/). The service listens on loopback and has **no user authentication**. Other processes on the machine can access the board and start workers. Use a trusted single-user host and an SSH local forward on the same port for remote access. Keep one server per database. Set `STATE_DIRECTORY` to choose a private directory for SQLite and review repositories. The host defaults to `.state` inside the application directory. Set the path explicitly to reuse an existing database when changing builds. Stop the previous host before starting its replacement.
 
+Relay starts with an empty board until you [register a project](PROJECTS.md). For a guided trial, start the host with `RELAY_DEMO=1 build/relay-host "$PWD/build" 8492` instead. This adds three Ready tasks to an empty database and enables the examples below. Restart without `RELAY_DEMO` to hide demo projects again. Their history stays on disk.
+
 1. Open a Ready task and inspect **Context**. Use **Assign** to change the model. Choosing a model leaves the worker stopped.
 2. Choose **Start worker** and check the destination before confirming. Runs are read-only unless you allow edits in the task copy. A simulated run returns a fixed report.
 3. Choose 6, 12 or 24 calls. Follow **Activity** and send a **Guide** to redirect the worker. **Resume worker** continues paused work after confirmation.
@@ -35,7 +37,7 @@ Run `relay mcp "Example"` from a [project-scoped client](native/README.md#read-o
 
 ## CLI
 
-In another terminal, check models and task revisions.
+In another terminal, check models and task revisions. The Sundial example uses demo mode.
 
 ```sh
 ./relay board
@@ -90,7 +92,7 @@ Load the JSON or a gzip copy as the `relay-source` credential and restart the ho
 
 ## Verify changes
 
-Use Cadence for an isolated Git edit or Folio and Parcel to test sandboxed Blood builds. A source snapshot enables **Relay** with a Documentation scope and, with a build manifest, code scopes. Read [the verification guide](native/README.md#verify-changes) for fixtures, isolated builds, browser tests and Python development tools. Installed builds run without Python.
+In demo mode, use Cadence for an isolated Git edit or Folio and Parcel to test sandboxed Blood builds. A source snapshot enables **Relay** with a Documentation scope and, with a build manifest, code scopes. Read [the verification guide](native/README.md#verify-changes) for fixtures, isolated builds, browser tests and Python development tools. Installed builds run without Python.
 
 See `PROJECTS.md` for budgets, resuming, registration and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
@@ -115,7 +117,7 @@ On a Ready code task, **Context → Find reviews** searches accepted work in the
 To import a disposable Codex JSONL export of up to 7.5 MB, use the same state directory as the server.
 
 ```sh
-build/relay-host "$PWD/build" import Sundial "Review the clock decision" < example.jsonl
+RELAY_DEMO=1 build/relay-host "$PWD/build" import Sundial "Review the clock decision" < example.jsonl
 ```
 
 The importer creates a Ready task from visible user and assistant messages. It skips tool payloads and native thread state. A fork continues independently inside Relay.

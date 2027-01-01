@@ -196,6 +196,7 @@ class NativeRuns(unittest.TestCase):
         self.env = {
             "PATH": os.environ["PATH"],
             "LANG": "C.UTF-8",
+            "RELAY_DEMO": "1",
             "STATE_DIRECTORY": str(self.state),
             "RELAY_CODEX_SOCKET": str(sock),
         }

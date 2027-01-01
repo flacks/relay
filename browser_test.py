@@ -60,6 +60,7 @@ def native_board(directory):
     env = {
         "LANG": "C.UTF-8",
         "PATH": os.environ["PATH"],
+        "RELAY_DEMO": "1",
         "STATE_DIRECTORY": str(directory),
         "RELAY_LIBRARY": str(library),
     }

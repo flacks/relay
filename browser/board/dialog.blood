@@ -46,7 +46,7 @@ priv fn title_form(s: Model) -> str {
         body.push("<option$chosen>${esc(p)}</option>")
     }
     let summary = esc(provider_summary(s.cfg.providers,s.cfg.providers.default))
-    body.push("</select></label><div id=\"project-source\" aria-live=\"polite\"></div><details id=\"new-assignment\"><summary>Model · <span>$summary</span></summary><div class=\"provider-picker\">${provider_picker(s.cfg.providers,s.cfg.providers.default)}</div></details>")
+    body.push("</select></label><div id=\"project-source\" aria-live=\"polite\"></div><details id=\"new-assignment\"><summary>Model · <span>$summary</span></summary><div class=\"provider-picker\">${provider_picker(s.cfg.providers,s.cfg.providers.default,false,true)}</div></details>")
     body
 }
 
@@ -359,7 +359,7 @@ fn dialog_event(mut s: Model,e: Signal,data:[u8],mut out: Vec<Command>) -> bool 
                 s.dialog.custom = true
                 text(mut out,"#new-assignment summary span",provider_summary(s.cfg.providers,s.dialog.selected))
             }
-            markup(mut out,"#fields .provider-picker",provider_picker(s.cfg.providers,s.dialog.selected))
+            markup(mut out,"#fields .provider-picker",provider_picker(s.cfg.providers,s.dialog.selected,false,op == "add"))
             flag(mut out,"#submit","disabled",!provider_valid(s.cfg.providers,s.dialog.selected) || s.dialog.busy)
             emit(mut out,"focus","#fields [name=${e.name}]")
         }
@@ -507,4 +507,18 @@ test "release and report acceptance target only the current board revision" {
     out.clear()
     assert open_dialog(mut s,"accept",mut out)
     assert out[0].value.contains("Codex CLI report") && !task_payload(s,fields).contains("oid")
+}
+
+test "an unavailable default cannot block a native session card" {
+    let s = Model {}
+    s.cfg.projects = ["Example"]
+    s.cfg.registered = [std.json.Value.parse(r#"{"project":"Example","revision":"current","scopes":[{"id":"session"}]}"#)?]
+    let out = Vec.new<Command>()
+    assert open_dialog(mut s,"add",mut out)
+    assert !title_form(s).contains("name=\"model\" required")
+    assert provider_picker(s.cfg.providers,s.dialog.selected).contains("name=\"model\" required")
+    s.dialog.custom = true
+    let fields = std.Map.new<str,str>()
+    let payload = std.json.Value.parse(task_payload(s,fields))?
+    assert string(payload,"scope") == "session" && get(payload,"worker").is_null() && get(payload,"model").is_null()
 }

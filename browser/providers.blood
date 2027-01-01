@@ -135,9 +135,10 @@ fn provider_info(c: Catalog, t: Selection, asking: bool = false) -> str {
     html
 }
 
-fn provider_picker(c: Catalog, t: Selection, asking: bool = false) -> str {
+fn provider_picker(c: Catalog, t: Selection, asking: bool = false, optional: bool = false) -> str {
     let model = provider_index(c,t)
-    let html = "<label>Model<select name=\"model\" required>"
+    let required = if optional { "" } else { " required" }
+    let html = "<label>Model<select name=\"model\"$required>"
     if !model.is_some() { option(mut html,"","Choose a model…",true) }
     for m in c.models { option(mut html,"${m.worker}|${m.model}",m.label,m.worker == t.worker && m.model == t.model) }
     html.push("</select></label>")

@@ -180,8 +180,8 @@ export async function mount(url, { surface, timeout } = {}) {
     event.hidden = document.hidden;
     event.selecting = !getSelection()?.isCollapsed;
     event.modal = !!document.querySelector("dialog[open]");
-    if (event.op === "response" && event.modal) {
-      const pane = document.querySelector("dialog[open] [data-follow-margin]");
+    if (event.op === "response") {
+      const pane = document.querySelector("[data-follow-margin]");
       if (pane)
         event.scrolledBack =
           pane.scrollHeight - pane.scrollTop - pane.clientHeight >

@@ -2501,10 +2501,15 @@ async function checkSessions(p) {
       text: "The results now scroll independently. All ten list tests passed, including keyboard navigation at 320px.",
     },
   );
+  const task = { id: 97, project, title: "Fix the navigation", stage: "Ready" };
+  const agents = [];
   await p.route("**/api/settings", (call) =>
-    call.fulfill({ json: { sessions: true, codex: true } }),
+    call.fulfill({
+      json: { sessions: true, codex: true, projects: [project] },
+    }),
   );
-  await p.route("**/api/board", (call) => call.fulfill({ json: [] }));
+  await p.route("**/api/board", (call) => call.fulfill({ json: [task] }));
+  await p.route("**/api/task/97", (call) => call.fulfill({ json: { task } }));
   await p.route("**/api/sessions", (call) => {
     const req = call.request().postDataJSON(),
       session = sessions.find((row) => row.id === req.id);
@@ -2519,6 +2524,10 @@ async function checkSessions(p) {
         json: { projects: [project, "Other"], sessions },
       });
     if (req.op === "read") {
+      if (req.after === session.rev && !req.before)
+        return call.fulfill({
+          json: { id: session.id, rev: session.rev, unchanged: true },
+        });
       if (session === handoff)
         return call.fulfill({
           json: {
@@ -2540,6 +2549,7 @@ async function checkSessions(p) {
         json: {
           ...session,
           items: result,
+          ...(session === current && agents.length ? { agents } : {}),
           approval: session.status === "approval" ? "echo <example>" : "",
         },
       });
@@ -2561,6 +2571,17 @@ async function checkSessions(p) {
   await p.goto("http://127.0.0.1:" + process.argv[2] + "/");
   const open = p.locator('#nav [data-do="sessions"]');
   await open.waitFor();
+  const pick = (key) =>
+    p.locator(`#board-sessions [data-do=sessions-pick][data-id="${key}"]`);
+  const card = p.locator('#list [data-do=open][data-id="97"]');
+  await pick(id).waitFor();
+  assert.ok(await card.isVisible());
+  await p.locator("#search").fill("check links");
+  assert.ok(await pick(other).isVisible());
+  assert.ok(await pick(id).isHidden());
+  await p.locator("#search").clear();
+  assert.ok(await pick(id).isVisible());
+  assert.equal(refreshes, 0, "Listing sessions needs no model catalog");
   // Check the narrowest fixed rail, where centered text used to wrap and
   // shift both lines of History & terminal away from the icon.
   for (const width of [1041, 1280]) {
@@ -2637,7 +2658,20 @@ async function checkSessions(p) {
   assert.ok(!(await permission.isChecked()));
   await permission.check();
   assert.ok(await risk.isVisible());
-  await work.locator('[data-id="' + other + '"]').click();
+  // Tasks and conversations share one board. Returning to a session restores
+  // the draft but never the permission to run unrestricted commands.
+  assert.equal(await p.locator("dialog[open]").count(), 0);
+  await card.click();
+  await work.waitFor({ state: "hidden" });
+  await p.locator("#detail h2").filter({ hasText: task.title }).waitFor();
+  await pick(id).click();
+  await work.locator("#session-status").getByText("Ready").waitFor();
+  assert.equal(await draft.inputValue(), "first draft");
+  assert.ok(!(await permission.isChecked()));
+  await summary.click();
+  await route.locator("#session-permission summary").click();
+  await permission.check();
+  await pick(other).click();
   await work.locator("#session-access pre").waitFor();
   assert.ok(!(await permission.isChecked()));
   assert.ok(await risk.isHidden());
@@ -2740,9 +2774,11 @@ async function checkSessions(p) {
   current.rev++;
   await log.locator("details").waitFor();
   assert.ok(await bottom());
+  await checkAgentMap(p, current, agents, items, task);
+  const stopRev = current.rev;
   await click("stop");
   await work.locator("#session-status").getByText("Ready").waitFor();
-  assert.deepEqual(changes.at(-1), { op: "stop", id, rev: 5 });
+  assert.deepEqual(changes.at(-1), { op: "stop", id, rev: stopRev });
   assert.deepEqual(await modes(next), standard);
   await work.locator("#session-select").selectOption(other);
   assert.equal(await draft.inputValue(), "other draft");
@@ -2862,4 +2898,134 @@ async function checkSessions(p) {
   console.log(
     "Sessions, model defaults, weekly usage, command permissions, drafts, mobile paging and read-only fork modes passed",
   );
+}
+
+// A subagent can finish and emit its final usage while its parent is still
+// working. Keep both visible, and the command fold open throughout the stream.
+async function checkAgentMap(p, current, agents, items, task) {
+  const log = p.locator("#session-log");
+  const node = (id) =>
+    p.locator(`#agent-map [data-do=agent-focus][data-id="${id}"]`);
+  const row = (id) => log.locator(`[data-anchor="${id}"]`);
+  const lead = {
+    id: 0,
+    parent: 0,
+    status: "running",
+    name: "Lead",
+    model: current.choice.model,
+    output: 100,
+    elapsed: 8000,
+  };
+  agents.push(
+    lead,
+    { ...lead, id: 1, name: "Scout <em data-unsafe>", output: 0, elapsed: 0 },
+    {
+      ...lead,
+      id: 2,
+      parent: 1,
+      name: "Editor",
+      status: "pending",
+      output: 0,
+      elapsed: 0,
+    },
+  );
+  current.children = 2;
+  const tool = {
+    id: 34,
+    epoch: 2,
+    at: 4100,
+    kind: "tool",
+    agent: 1,
+    text: "Completed · npm test",
+    detail: "<b data-unsafe>All passed</b>",
+  };
+  const reply = {
+    id: 35,
+    epoch: 2,
+    at: 4300,
+    kind: "assistant",
+    agent: 1,
+    text: "Two files",
+  };
+  items.push(tool, reply);
+  current.rev++;
+  await node(1).waitFor();
+  assert.match(await node(0).innerText(), /12\.5\s*tok\/s/);
+  assert.doesNotMatch(await node(2).innerText(), /\d\s*tok\/s|Infinity|NaN/);
+  assert.equal(await p.locator("#agent-map [data-unsafe]").count(), 0);
+  await node(1).click();
+  await p.locator("#agent-inspect").filter({ hasText: "Scout" }).waitFor();
+  assert.ok(await row(32).isHidden());
+  const fold = row(34).locator("details[data-seq]");
+  assert.ok(!(await fold.evaluate((el) => el.open)));
+  await fold.locator("summary").click();
+  assert.ok((await fold.innerText()).includes(tool.detail));
+  assert.equal(await log.locator("[data-unsafe]").count(), 0);
+
+  // The browser asks only for changes since its latest rendered snapshot.
+  const unchanged = await p.waitForResponse((r) => {
+    if (!r.url().endsWith("/api/sessions")) return false;
+    const req = r.request().postDataJSON();
+    return (
+      req.op === "read" && req.id === current.id && req.after === current.rev
+    );
+  });
+  assert.equal((await unchanged.json()).unchanged, true);
+  Object.assign(agents[1], { status: "completed", output: 55, elapsed: 5000 });
+  reply.text += " checked.";
+  items.push({
+    id: 36,
+    epoch: 2,
+    at: 8131,
+    kind: "assistant",
+    text: "Parent still working.",
+  });
+  current.rev++;
+  await row(35).filter({ hasText: reply.text }).waitFor();
+  assert.equal(await row(35).count(), 1);
+  assert.match(await node(1).innerText(), /11(?:\.0)?\s*tok\/s/);
+  assert.ok(await fold.evaluate((el) => el.open));
+  assert.ok(await row(36).isHidden());
+  assert.equal(await p.locator("#session-status").innerText(), "Working");
+  for (const width of [1280, 390, 320]) {
+    await p.setViewportSize({ width, height: 700 });
+    const fits = await p
+      .locator("#sessions, #session-log, #agent-inspect")
+      .evaluateAll((els) =>
+        els.every(
+          (el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1,
+        ),
+      );
+    assert.ok(fits, "Agent drill-down fits at " + width);
+  }
+  await p.setViewportSize({ width: 1280, height: 780 });
+  const pin = p.locator("[data-do=sessions-pin]");
+  await pin.click();
+  await p.locator("#list .row").first().click();
+  await p.locator("#detail h2").filter({ hasText: task.title }).waitFor();
+  assert.ok(await row(35).isVisible());
+  const pane = p.locator("#sessions");
+  const start = await pane.boundingBox();
+  const detail = await p.locator("#detail").boundingBox();
+  assert.ok(start.x >= detail.x + detail.width - 1);
+  assert.ok(start.width >= 400 && detail.width >= 400);
+  const original = await row(35).elementHandle();
+  reply.text += " Test passed.";
+  current.rev++;
+  await row(35).filter({ hasText: reply.text }).waitFor();
+  assert.ok(await original.evaluate((el) => el.isConnected));
+  task.rev = 2;
+  task.stage = "Working";
+  await p.locator("#list h3").filter({ hasText: "Working" }).waitFor();
+  assert.ok(await fold.evaluate((el) => el.open));
+  await pin.click();
+  await p.setViewportSize({ width: 390, height: 700 });
+  await p.locator("#agent-toggle").click();
+  assert.ok(await node(0).isHidden());
+  await p.locator("#agent-toggle").click();
+  await node(0).click();
+  await row(36).waitFor();
+  assert.ok(await row(35).isHidden());
+  await node("all").click();
+  assert.ok((await row(35).isVisible()) && (await row(36).isVisible()));
 }

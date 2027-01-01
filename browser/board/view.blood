@@ -132,6 +132,7 @@ fn nav(s: Model, board: Board, mut out: Vec<Command>) {
 }
 
 fn list(s: Model, board: Board, mut out: Vec<Command>) {
+    queue_sessions(s,mut out)
     if s.mode == "Learning" {
         emit(mut out,"memo","#list",lesson_list(s))
         return
@@ -163,7 +164,7 @@ fn list(s: Model, board: Board, mut out: Vec<Command>) {
                 label.push("<span class=\"calls\">$status</span>")
             }
             label.push("</span>")
-            groups.push(btn("open",label,if t.id == s.item.task.id { "row selected" } else { "row" },"${t.id}"))
+            groups.push(btn("open",label,if (!s.workspace.visible || s.workspace.pinned) && t.id == s.item.task.id { "row selected" } else { "row" },"${t.id}"))
         }
         groups.push("</div>")
     }

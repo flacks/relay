@@ -104,6 +104,117 @@ for line in sys.stdin:
     text = r["params"]["input"][0]["text"]
     child = "00000000-0000-7000-8000-000000000004"
     nested = "00000000-0000-7000-8000-000000000005"
+    if text.startswith("team "):
+        def event(actor, method, **data):
+            emit(method=method, params=dict(actor, **data))
+        def usage(actor, total, last):
+            event(actor, "thread/tokenUsage/updated", tokenUsage=dict(
+                total=dict(outputTokens=total, inputTokens=500, reasoningOutputTokens=20),
+                last=dict(outputTokens=last)))
+        def message(actor, text):
+            event(actor, "item/completed", item=dict(type="agentMessage", id="msg", text=text))
+        def start(actor):
+            emit(method="turn/started", params=dict(threadId=actor["threadId"],
+                 turn=dict(id=actor["turnId"], status="inProgress")))
+        def finish(actor, status, ms):
+            emit(method="turn/completed", params=dict(threadId=actor["threadId"],
+                 turn=dict(id=actor["turnId"], status=status, durationMs=ms)))
+        one = dict(threadId=child, turnId=nested)
+        two = dict(threadId="00000000-0000-7000-8000-000000000006",
+                   turnId="00000000-0000-7000-8000-000000000007")
+        start(ids)
+        if text == "team resume":
+            usage(ids, 1050, 30)
+            finish(ids, "completed", 1000)
+            continue
+        if text == "team states":
+            for tool,state in [("spawnAgent","running"),("wait","completed")]:
+                event(ids, "item/completed", item=dict(type="collabAgentToolCall", senderThreadId=thread,
+                      receiverThreadIds=[child], tool=tool, status="completed",
+                      agentsStates={child:dict(status=state,message="private")}))
+            finish(ids, "completed", 200)
+            continue
+        if text == "team late":
+            start(one)
+            message(one, "private before link")
+            event(ids, "item/completed", item=dict(type="subAgentActivity",kind="started",
+                  agentPath="/root/test",agentThreadId=child,model="gpt-6.3-astra"))
+            message(one, "Child after link")
+            usage(one, 50, 50)
+            finish(one, "completed", 1000)
+            finish(ids, "completed", 1500)
+            continue
+        if text == "team strangers":
+            emit(method="thread/started", params=dict(thread=dict(id=child, forkedFromId=thread)))
+            emit(method="thread/started", params=dict(thread=dict(id=child,
+                parentThreadId=thread, source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=nested))))))
+            event(ids, "item/completed",item=dict(type="collabAgentToolCall", senderThreadId=child,
+                 receiverThreadIds=[child], tool="spawnAgent",status="completed"))
+            event(ids, "item/completed",item=dict(type="collabAgentToolCall", senderThreadId=thread,
+                 receiverThreadIds=[child], tool="sendMessage",status="completed"))
+            start(one)
+            message(one,"private")
+            finish(one,"completed",100)
+            finish(ids,"completed",200)
+            continue
+        emit(method="thread/started", params=dict(thread=dict(id=child, agentNickname="Scout",
+             inspection="private", preview="private", model="gpt-6.3-astra",
+             source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=thread,depth=1))))))
+        start(one)
+        if text == "team approval":
+            emit(id="child-request",method="item/commandExecution/requestApproval",
+                 params=dict(one, itemId="a", kind="command", cwd=cwd, command="echo private"))
+            continue
+        event(ids,"item/agentMessage/delta",itemId="msg",delta="Parent …")
+        event(one,"item/agentMessage/delta",itemId="msg",delta="Ch")
+        event(one,"item/agentMessage/delta",itemId="msg",delta="ild …")
+        if text == "team pages":
+            for i in range(180):
+                event(one,"item/completed",item=dict(type="commandExecution",id=str(i),command="checked",
+                     aggregatedOutput="⋆"*4100,status="completed"))
+            message(one,"Child done")
+            message(ids,"Parent done")
+            finish(one,"completed",500)
+            finish(ids,"completed",2000)
+            continue
+        if text == "team slow":
+            import time
+            Path("partials").touch()
+            for _ in range(300):
+                if Path("continue").exists():
+                    break
+                time.sleep(.02)
+        event(one,"item/completed", item=dict(type="collabAgentToolCall",tool="spawnAgent",
+              status="completed",senderThreadId=child,receiverThreadIds=[two["threadId"]],prompt="private"))
+        event(one,"item/completed",item=dict(type="subAgentActivity",kind="started",agentPath="/root/reader",
+              agentThreadId=two["threadId"],model="gpt-6.2-astra"))
+        start(two)
+        event(two, "item/completed", item=dict(type="reasoning",content="private"))
+        event(two, "item/completed", item=dict(type="userMessage",content="private"))
+        event(two, "item/completed", item=dict(type="mcpToolCall",server="server",tool="lookup",
+              arguments="private",result="private",status="completed"))
+        event(one, "item/completed", item=dict(type="commandExecution",command="echo sample",
+              aggregatedOutput="⋆"*4100,status="completed"))
+        event(ids, "turn/plan/updated", plan=[dict(step="Inspect the tree",status="completed")])
+        event(dict(one,turnId=turn),"item/completed",item=dict(type="agentMessage",id="msg",text="private"))
+        usage(two,500,40)
+        usage(one,300,60)
+        usage(one,300,60)
+        usage(ids,1000,80)
+        usage(one,310,10)
+        usage(ids,1020,20)
+        usage(ids,1020,20)
+        usage(ids,1010,10)
+        usage(ids,-1,-1)
+        usage(ids,2**63,2**63)
+        message(two,"Read failed")
+        finish(two,"failed",500)
+        message(one,"Child done")
+        finish(one,"completed",2000)
+        message(ids,"Parent done")
+        message(ids,"Parent done")
+        finish(ids,"completed",4000)
+        continue
     if text.startswith("child "):
         emit(method="item/completed", params=dict(threadId=child, turnId=nested,
              item=dict(type="agentMessage", id="private", text="child message")))
@@ -297,6 +408,86 @@ class Live(unittest.TestCase):
                 return
             time.sleep(.01)
         self.fail(f"Mock provider did not write {name}")
+
+    def test_agent_tree_samples_commands_and_resume(self):
+        self.call("send", id=self.key, rev=1, text="team full")
+        page = self.wait_for("idle")
+        self.assertNotIn("private", json.dumps(page))
+        self.assertNotIn("00000000-0000-", json.dumps(page))
+        self.assertEqual([(a["id"], a["parent"], a["name"], a["status"], a["model"],
+                           a["output"], a["elapsed"]) for a in page["agents"]], [
+            (0, 0, "Codex", "idle", STANDARD["model"], 100, 4000),
+            (1, 0, "Scout", "completed", STANDARD["model"], 70, 2000),
+            (2, 1, "reader", "failed", ULTRAFAST["model"], 40, 500),
+        ])
+        self.assertEqual([(x["agent"], x["text"]) for x in page["items"] if x["kind"] == "assistant"],
+                         [(0, "Parent done"), (1, "Child done"), (2, "Read failed")])
+        self.assertEqual({x["epoch"] for x in page["items"]}, {2})
+        self.assertTrue(any("Inspect the tree" in row["text"] for row in page["items"]))
+        output, = [x["detail"] for x in page["items"] if "detail" in x]
+        self.assertLessEqual(len(output.encode()), 4096)
+        self.assertTrue(output.endswith("… [truncated]"))
+        listing, = self.call("list")["sessions"]
+        self.assertEqual(listing["children"], 2)
+        self.assertNotIn("Scout", json.dumps(listing))
+        self.call("send", id=self.key, rev=page["rev"], text="team resume")
+        resumed = self.wait_for("idle")
+        self.assertEqual(resumed["agents"][1:], page["agents"][1:])
+        self.assertEqual((resumed["agents"][0]["output"], resumed["agents"][0]["elapsed"]), (130, 5000))
+
+    def test_collaboration_reports_without_child_usage_do_not_invent_a_rate(self):
+        self.call("send", id=self.key, rev=1, text="team states")
+        page = self.wait_for("idle")
+        self.assertNotIn("private", json.dumps(page))
+        child = page["agents"][1]
+        self.assertEqual((child["status"], child["output"], child["elapsed"]), ("completed", 0, 0))
+
+    def test_child_stream_begins_only_after_its_parent_identifies_it(self):
+        self.call("send", id=self.key, rev=1, text="team late")
+        page = self.wait_for("idle")
+        self.assertNotIn("private", json.dumps(page))
+        self.assertEqual([r["text"] for r in page["items"] if r["kind"] == "assistant"], ["Child after link"])
+        child = page["agents"][1]
+        self.assertEqual((child["status"], child["output"], child["elapsed"]), ("completed", 50, 1000))
+
+    def test_deltas_are_visible_independently_before_completion(self):
+        job = self.launch("team slow")
+        self.wait_marker("partials")
+        for _ in range(100):
+            page = self.call("read", id=self.key)
+            drafts = [x for x in page["items"] if x["kind"] == "assistant"]
+            if len(drafts) == 2 and drafts[-1]["text"] == "Child …":
+                break
+            time.sleep(.02)
+        self.assertEqual([x["text"] for x in drafts], ["Parent …", "Child …"])
+        self.assertEqual([a["status"] for a in page["agents"]], ["running", "running"])
+        (self.work / "continue").touch()
+        self.assertEqual(job.wait(timeout=6), 0)
+        after = self.wait_for("idle")
+        replies = [row for row in after["items"] if row["kind"] == "assistant"]
+        self.assertEqual([x["id"] for x in drafts], [x["id"] for x in replies[:2]])
+        self.assertTrue(max(x["at"] for x in after["items"]) >= 1)
+
+    def test_active_children_left_at_parent_exit_and_foreign_threads(self):
+        self.call("send", id=self.key, rev=1, text="team strangers")
+        idle = self.wait_for("idle")
+        self.assertEqual(len(idle["agents"]), 1)
+        self.assertNotIn("private", json.dumps(idle))
+        self.call("send", id=self.key, rev=idle["rev"], text="team approval")
+        page = self.wait_for("idle")
+        self.assertTrue((self.work / "refused").exists())
+        self.assertEqual(page["agents"][1]["status"], "interrupted")
+        self.assertNotIn("private", json.dumps(page))
+
+    def test_pending_messages_keep_identity_across_page_rollover(self):
+        self.call("send", id=self.key, rev=1, text="team pages")
+        rows = self.wait_for("idle")["items"]
+        while rows[0]["id"] > 1:
+            before = self.call("read", id=self.key, before=rows[0]["id"])
+            rows = before["items"] + rows
+        self.assertEqual([r["id"] for r in rows], list(range(1, len(rows)+1)))
+        self.assertEqual([r["text"] for r in rows if r["kind"] == "assistant"], ["Parent done", "Child done"])
+        self.assertEqual(len([x for x in rows if x["kind"] == "tool"]), 180)
 
     def test_resumed_parent_survives_child_completion(self):
         job = self.launch("wait")

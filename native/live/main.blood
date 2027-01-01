@@ -16,7 +16,8 @@ enum SessionIntent {
     List {},
     New { project: str, title: str, @std.Json(omit_empty) starter: str = "",
         @std.Json(omit_empty) choice: Option<Choice> = .None },
-    Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None },
+    Read { id: str, @std.Json(omit_empty) before: Option<u64> = .None,
+        @std.Json(omit_empty) after: Option<u64> = .None },
     Send { id: str, rev: u64, text: str, @std.Json(omit_empty) choice: Option<Choice> = .None, yolo: bool = false },
     Stop { id: str, rev: u64 },
     Allow { id: str, rev: u64 },
@@ -40,7 +41,7 @@ priv fn parse(body: str) -> SessionIntent fails { Failure } {
         .List {} => true,
         .New { project, title, starter, .. } => session_label(project,80) && session_label(title,100) &&
             starter.len() <= 4096 && !starter.contains("\u{0}") && (starter.is_empty() || !starter.trim().is_empty()),
-        .Read { id, before } => session_target(id,before ?? 1),
+        .Read { id, before, after } => (before is .None || after is .None) && session_target(id,before ?? after ?? 1),
         .Send { id, rev, text, .. } => session_target(id,rev) && text.len() <= 16384 &&
             !text.trim().is_empty() && !text.contains("\u{0}"),
         .Stop { id, rev } => session_target(id,rev),
@@ -168,6 +169,7 @@ priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str, choice: Opt
     s.starter = ""
     s.status = "running"
     s.epoch = s.rev+1
+    begin_session(mut s)
     record(mut s,"user",text)
     publish(mut s) catch { e => { child.abort(); fail e } }
     let ack = if choice is .Some(_) { "{\"ok\":true,\"project\":${std.json.encode(s.project)}}" } else { accepted() }
@@ -183,6 +185,18 @@ priv fn submit(projects: Vec<Project>, id: str, rev: u64, text: str, choice: Opt
     ""
 }
 
+// Conditional reads apply only to the latest page. Recover an abandoned
+// writer and recheck the project before acknowledging a cached revision.
+priv fn read_session(projects: Vec<Project>, id: str, before: Option<u64>, after: Option<u64>) -> str
+    needs { std.sys.Fs } fails { Failure } {
+    let s = observe(id,projects)?
+    let _ = project(projects,s.project)?
+    if after == .Some(s.rev) {
+        return "{\"id\":\"$id\",\"rev\":${s.rev},\"unchanged\":true}"
+    }
+    render(move s,before ?? 0)?
+}
+
 priv fn run(args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
     let projects = catalog(args)?
@@ -190,11 +204,7 @@ priv fn run(args: Vec<str>) -> str
     match req {
         .List {} => std.json.encode(index(projects)?),
         .New { project, title, starter, choice } => create(projects,project,title,starter,choice ?? original_choice())?,
-        .Read { id, before } => {
-            let s = observe(id,projects)?
-            let _ = project(projects,s.project)?
-            render(move s,before ?? 0)?
-        },
+        .Read { id, before, after } => read_session(projects,id,before,after)?,
         .Send { id, rev, text, choice, yolo } => submit(projects,id,rev,text,choice,yolo)?,
         .Stop { id, rev } => signal(id,rev,"stop",projects)?,
         .Allow { id, rev } => signal(id,rev,"allow",projects)?,
@@ -218,6 +228,28 @@ test "only a registered project selects paths and duplicate roots share one slot
     assert (try parse(r#"{"op":"new","project":"First","title":"a","cwd":"/"}"#)).is_err()
     assert (try parse(r#"{"op":"allow","id":"../","rev":1}"#)).is_err()
     assert (try parse(r#"{"op":"list","op":"list"}"#)).is_err()
+}
+
+test "conditional session reads require the current revision and a registered project" {
+    provide { std.sys.MemFs } {
+        let projects = catalog(["Demo","/app","/exe"])?
+        let id = "0123456789abcdef0123456789abcdef"
+        let prefix = "{\"op\":\"read\",\"id\":\"$id\",\"after\":"
+        assert (try parse("${prefix}1}")).is_ok()
+        for suffix in ["0}", "9007199254740992}", "1,\"before\":2}"] {
+            assert (try parse("$prefix$suffix")).is_err()
+        }
+        let s = Session { id:id.clone(),title:"Title",project:"Demo" }
+        record(mut s,"user","Hello")
+        publish(mut s)?
+        let same = read_session(projects,id,.None,.Some(1))?
+        assert same == "{\"id\":\"$id\",\"rev\":1,\"unchanged\":true}"
+        assert (try read_session([],id,.None,.Some(1))).is_err()
+        assert read_session(projects,id,.None,.Some(2))?.contains("Hello")
+        record(mut s,"assistant","Received")
+        publish(mut s)?
+        assert read_session(projects,id,.None,.Some(1))?.contains("Received")
+    }
 }
 
 test "old session labels follow Relay only if the old checkout has been retired" {

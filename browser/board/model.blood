@@ -243,6 +243,7 @@ fn refresh_reply(mut s: Model, e: Signal, data: [u8], mut out: Vec<Command>) {
         cfg.matrixProjects != s.cfg.matrixProjects || cfg.integrationProjects != s.cfg.integrationProjects ||
         provider_live(cfg.providers,selection(s.item.task)) != provider_live(s.cfg.providers,selection(s.item.task))
     s.cfg = cfg.clone()
+    session_dashboard(mut s.workspace,s.cfg.sessions,mut out)
     s.tasks = tasks.clone()
     if !s.pending.linked.is_empty() {
         let found = false

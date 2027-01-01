@@ -173,15 +173,33 @@ fn codex_session(c: Settings, intent: std.json.Value) -> std.json.Value
 // and opaque session IDs cross this boundary. Keep provider thread IDs,
 // paths and diagnostics out of the public response, including on failure.
 @derive(std.Json)
-priv struct LiveSummary { id: str, title: str, project: str, status: str, rev: u64 }
+priv struct LiveSummary {
+    id: str, title: str, project: str, status: str, rev: u64
+    @std.Json(omit_empty) children: Option<u64> = .None
+}
 @derive(std.Json)
 priv struct LiveIndex { projects: Vec<str>, sessions: Vec<LiveSummary> }
 @derive(std.Json)
-priv struct LiveItem { kind: str, text: str, id: u64 }
+priv struct LiveItem {
+    kind: str, text: str, id: u64
+    @std.Json(omit_empty) agent: Option<u64> = .None
+    @std.Json(omit_empty) at: Option<u64> = .None
+    @std.Json(omit_empty) epoch: Option<u64> = .None
+    @std.Json(omit_empty) detail: str = ""
+}
+@derive(std.Json)
+priv struct LiveAgent {
+    id: u64, parent: u64, name: str, status: str, model: str
+    output: u64, elapsed: u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LiveUnchanged { id: str, rev: u64, unchanged: bool }
 @derive(std.Json)
 priv struct LivePage {
     id: str, title: str, project: str, status: str, rev: u64
     items: Vec<LiveItem>, approval: str
+    @std.Json(omit_empty) agents: Vec<LiveAgent> = []
     @std.Json(omit_empty) starter: str = ""
     @std.Json(omit_empty) choice: Option<ModeChoice> = .None
     yolo: bool = false
@@ -192,6 +210,21 @@ priv struct LiveError { error: str }
 priv struct LiveCreated { id: str }
 @derive(std.Json)
 priv struct LiveAck { ok: bool }
+
+// The root is 0 and each child points to an earlier row in this session.
+// Pages from before activity tracking have no agents or item associations.
+priv fn valid_agents(agents: Vec<LiveAgent>) -> bool {
+    if agents.len() > 129 { return false }
+    let states: Vec<str> = ["running","completed","failed","interrupted","idle","approval","pending"]
+    for i in 0..agents.len() {
+        let row = agents[i]
+        if row.id != i || (if i == 0 { row.parent != 0 } else { row.parent >= i }) ||
+            !states.contains(row.status) || !session_label(row.name,64) || codex_id(row.name) ||
+            (!row.model.is_empty() && (!session_label(row.model,64) || codex_id(row.model))) ||
+            row.output > 9_007_199_254_740_991 || row.elapsed > 9_007_199_254_740_991 { return false }
+    }
+    true
+}
 
 priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem } {
     if (try std.json.decode<LiveError>(raw)) is .Ok(problem) {
@@ -210,7 +243,7 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
         .List {} => {
             let index = std.json.decode<LiveIndex>(raw) catch { _ => fail unavailable() }
             for row in index.sessions {
-                if !route_hex(row.id,32) || row.rev == 0 { fail unavailable() }
+                if !session_target(row.id,row.rev) || (row.children ?? 0) > 128 { fail unavailable() }
             }
             std.json.encode(index)
         },
@@ -219,15 +252,28 @@ priv fn session_response(intent: SessionIntent, raw: str) -> str fails { Problem
             if !route_hex(created.id,32) { fail unavailable() }
             std.json.encode(created)
         },
-        .Read { id, before } => {
+        .Read { id, before, after } => {
+            if after is .Some(rev) && (try std.json.decode<LiveUnchanged>(raw)) is .Ok(same) {
+                if same.id != id || same.rev != rev || !same.unchanged { fail unavailable() }
+                return std.json.encode(same)
+            }
             let page = std.json.decode<LivePage>(raw) catch { _ => fail unavailable() }
-            if page.id != id || page.rev == 0 || !allowed_mode(page.choice) { fail unavailable() }
+            if page.id != id || !session_target(id,page.rev) || !allowed_mode(page.choice) ||
+                !valid_agents(page.agents) { fail unavailable() }
             if !page.starter.is_empty() && ((before ?? 0) != 0 || page.rev != 1 || page.status != "idle" ||
                 !page.items.is_empty() || page.starter.len() > 4096 || page.starter.contains("\u{0}")) { fail unavailable() }
             let previous = 0u64
-            for item in page.items {
-                if item.id <= previous || (before is .Some(end) && item.id >= end) { fail unavailable() }
-                previous = item.id
+            for i in 0..page.items.len() {
+                let seq = page.items[i].id
+                let agent = page.items[i].agent ?? 0
+                if seq <= previous || (before is .Some(end) && seq >= end) ||
+                    (agent != 0 && agent >= page.agents.len()) || page.items[i].detail.len() > 4100 ||
+                    (page.items[i].at ?? 0) > 9_007_199_254_740_991 || (page.items[i].epoch ?? 0) > page.rev { fail unavailable() }
+                // Preserve the compact shape of pages written before tracking.
+                if agent == 0 { page.items[i].agent = .None }
+                if page.items[i].at == .Some(0) { page.items[i].at = .None }
+                if page.items[i].epoch == .Some(0) { page.items[i].epoch = .None }
+                previous = seq
             }
             std.json.encode(page)
         },
@@ -352,6 +398,43 @@ test "session starters are only included in the first empty page" {
     assert (try session_response(.Read { id:id.clone(), before:.Some(5) },raw)).is_err()
 }
 
+test "an unchanged response is valid only for the exact conditional read" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let read = SessionIntent.Read { id:id.clone(), after:.Some(42) }
+    let same = "{\"id\":\"$id\",\"rev\":42,\"unchanged\":true}"
+    assert session_response(read,same)? == same
+    assert (try session_response(.Read { id:id.clone() },same)).is_err()
+    for bad in [same.replace(id,"wrong"),same.replace("42","43"),same.replace("true","false"),
+        same.replace("true","true,\"text\":\"unexpected\"")] {
+        assert (try session_response(read,bad)).is_err()
+    }
+}
+
+test "session activity is projected without private thread data and rejects invalid links" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let read = SessionIntent.Read { id:id.clone(), after:.Some(42) }
+    let row = "\"id\":\"$id\",\"title\":\"Demo\",\"project\":\"Demo\",\"status\":\"running\",\"rev\":43"
+    let head = r#"{"id":0,"parent":0,"name":"Lead","status":"running","model":"main","output":12,"elapsed":230,"thread":"private"}"#
+    let agent = r#"{"id":1,"parent":0,"name":"Scout","status":"completed","model":"mini","output":5,"elapsed":140,"extra":"private"}"#
+    let item = r#"{"kind":"tool","text":"Read","id":4,"agent":1,"at":130,"epoch":2,"detail":"Report","thread":"private"}"#
+    let raw = "{$row,\"agents\":[$head,$agent],\"items\":[$item],\"approval\":\"\"}"
+    let page = session_response(read,raw)?
+    assert !page.contains("private")
+    for expected in ["Scout","Report","\"agent\":1","\"at\":130","\"epoch\":2","\"output\":5","\"elapsed\":140"] {
+        assert page.contains(expected)
+    }
+    for bad in [raw.replace("$head,$agent","$agent,$head"),raw.replace("$head,$agent","$head,$head"),
+        raw.replace("\"parent\":0","\"parent\":1"),raw.replace("\"agent\":1","\"agent\":2"),
+        raw.replace("completed","unknown"),raw.replace("\"epoch\":2","\"epoch\":44"),
+        raw.replace("Scout","00000000-0000-4000-8000-000000000001")] {
+        assert (try session_response(read,bad)).is_err()
+    }
+    let index = "{\"projects\":[\"Demo\"],\"sessions\":[{$row,\"children\":1,\"agents\":[$head,$agent]}]}"
+    let list = session_response(.List {},index)?
+    assert list.contains("\"children\":1") && !list.contains("Scout") && !list.contains("private")
+    assert (try session_response(.List {},index.replace("\"children\":1","\"children\":129"))).is_err()
+}
+
 test "session responses preserve ordered page IDs and hide server-only fields" {
     let id = "0123456789abcdef0123456789abcdef"
     let request = SessionIntent.Read { id:id.clone(), before:.Some(5) }
@@ -359,6 +442,7 @@ test "session responses preserve ordered page IDs and hide server-only fields" {
     let raw = "{\"id\":\"$id\",\"title\":\"A\",\"project\":\"Demo\",\"status\":\"idle\",\"rev\":5,\"items\":[$item],\"approval\":\"\",\"thread\":\"hidden\"}"
     let page = session_response(request,raw)?
     assert !page.contains("hidden") && !page.contains("extra") && page.contains("Done")
+    assert session_response(request,raw.replace("\"extra\":true","\"agent\":0,\"epoch\":0,\"at\":0"))? == page
     assert (try session_response(request,raw.replace(id,"other"))).is_err()
     assert (try session_response(request,raw.replace(item,"$item,$item"))).is_err()
     assert (try session_response(request,raw.replace("\"id\":4","\"id\":5"))).is_err()

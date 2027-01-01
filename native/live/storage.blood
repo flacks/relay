@@ -13,7 +13,7 @@ fn store(name: str, raw: str) needs { std.sys.Fs } fails { Failure } {
 fn load(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fails { Failure } {
     let data = saved("$id.session")?
     let s = std.json.decode<Session>(data) catch { _ => fail Failure {} }
-    if s.id != id || !valid_choice(s.choice) { fail Failure {} }
+    if s.id != id || !valid_choice(s.choice) || !valid_agents(s) { fail Failure {} }
     // Only saved records can use a retired label. An explicit registration
     // always wins, and opening a conversation never rewrites its transcript.
     if s.project == "Relay docs" || s.project == "Relay code" {
@@ -30,16 +30,36 @@ fn load(id: str, projects: Vec<Project>) -> Session needs { std.sys.Fs } fails {
 fn active(s: Session) -> bool { s.status == "running" || s.status == "approval" }
 
 // Every visible item has a stable number within its session. Freeze the
-// prefix before exposing the next page. The last item can still be streaming.
+// prefix before exposing the next page. Interleaved agents can still have
+// open messages. Isolate each archived draft on a single-row page, so
+// finalizing it in place cannot overflow a page or allocate another ID.
 fn publish(mut s: Session) needs { std.sys.Fs } fails { Failure } {
     s.rev += 1
     while s.items.len() > 128 || std.json.encode(s.items).len() > 262144 {
         let end = s.items.len()/2
         if end == 0 { fail Failure {} }
+        // A provider can deliver a burst of large outputs in one tick.
+        while end > 1 && std.json.encode(s.items.slice(0,end)).len() > 262144 {
+            end /= 2
+        }
+        for link in s.links {
+            if link.draft >= s.items[0].id && link.draft < s.items[end].id {
+                for j in 0..end {
+                    if s.items[j].id == link.draft {
+                        end = std.num.max<u64>(j,1)
+                        break
+                    }
+                }
+            }
+        }
         let cursor = s.items[end].id
+        for i in 0..s.links.len() {
+            if s.links[i].draft == s.items[0].id { s.links[i].archive = cursor }
+        }
         store("${s.id}-$cursor.page",std.json.encode(s.items.slice(0,end)))?
         s.items = s.items.slice(end,s.items.len())
     }
+    sync_status(mut s)
     store("${s.id}.session",std.json.encode(s))?
 }
 
@@ -85,7 +105,7 @@ fn render(move s: Session, before: u64) -> str needs { std.sys.Fs } fails { Fail
         s.starter.clone()
     } else { "" }
     std.json.encode(Page { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),starter,
-        choice:s.choice.clone(),yolo:s.yolo && s.status == "running",
+        choice:s.choice.clone(),agents:s.agents.clone(),yolo:s.yolo && s.status == "running",
         rev:s.rev,status:s.status.clone(),approval:s.approval.clone(),items:s.items.clone() })
 }
 

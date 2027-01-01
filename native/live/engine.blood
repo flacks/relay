@@ -1,6 +1,6 @@
 namespace live
 
-priv fn codex_id(id: str) -> bool {
+fn codex_id(id: str) -> bool {
     if id.len() != 36 { return false }
     for i in 0..36 {
         let b = id.byte(i)
@@ -199,88 +199,158 @@ priv fn approval(mut s: Session, mut child: std.sys.IoChild, msg: std.json.Value
     stop
 }
 
-// Coalesce message deltas into one stable timeline row. Final item text
-// replaces the streamed draft, including after a provider retry.
-priv struct Stream {
-    item: str = ""
-    row: u64 = 0
-    last: u64 = 0
-    dirty: bool = false
+priv fn bounded(text: str, limit: u64 = 24576) -> str {
+    if text.len() <= limit { return text.clone() }
+    let suffix = "… [truncated]"
+    let end = text.floor_char_boundary(limit-suffix.len())
+    "${text[0..end]}$suffix"
 }
 
-priv fn bounded(text: str) -> str {
-    if text.len() <= 24576 { return text.clone() }
-    let end = text.floor_char_boundary(24573)
-    "${text[0..end]}…"
-}
-
-priv fn agent(mut s: Session, mut stream: Stream, id: str, text: str, final: bool)
-    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
-    if id.is_empty() || text.is_empty() { return }
-    let idx = s.items.len()
-    if stream.item == id {
-        for i in 0..s.items.len() { if s.items[i].id == stream.row { idx = i; break } }
-    }
-    if idx == s.items.len() {
-        record(mut s,"assistant",bounded(text))
-        stream.item = id.clone()
-        stream.row = s.serial
-    } else if final {
-        s.items[idx].text = bounded(text)
+// Keep one coalesced message per active agent. Item IDs are scoped to an
+// agent's current turn. Repeated identical final messages are idempotent.
+priv fn agent(mut s: Session, mut stream: Stream, i: u64, id: str, text: str, final: bool)
+    needs { std.sys.Fs } fails { Failure } {
+    if id.is_empty() || id.len() > 256 || text.is_empty() { return }
+    if stream.visits[i].message != id {
+        record(mut s,"assistant",bounded(text),i)
+        stream.visits[i].message = id.clone()
+        s.links[i].draft = s.serial
+        s.links[i].archive = 0
     } else {
-        let n = s.items[idx].text.len()
-        if n >= 24576 { return }
-        s.items[idx].text.push(text[0..text.floor_char_boundary(std.num.min<u64>(text.len(),24576-n))])
+        let serial = s.links[i].draft
+        if serial == 0 { return }
+        let cursor = s.links[i].archive
+        if cursor != 0 {
+            // A long burst from another agent can push a live draft off
+            // the latest page. Replace that draft only at finalization.
+            if !final { return }
+            let page = "${s.id}-$cursor.page"
+            let rows = std.json.decode<Vec<Item>>(saved(page)?) catch { _ => fail Failure {} }
+            if rows.len() != 1 || rows[0].id != serial || rows[0].agent != i { fail Failure {} }
+            rows[0].text = bounded(text)
+            store(page,std.json.encode(rows))?
+        } else {
+            for j in 0..s.items.len() {
+                if s.items[j].id != serial { continue }
+                if final {
+                    s.items[j].text = bounded(text)
+                } else {
+                    let n = s.items[j].text.len()
+                    if n >= 24576 { return }
+                    s.items[j].text.push(text[0..text.floor_char_boundary(std.num.min<u64>(text.len(),24576-n))])
+                }
+                break
+            }
+        }
+    }
+    if final {
+        s.links[i].draft = 0
+        s.links[i].archive = 0
     }
     stream.dirty = true
-    let now = std.sys.Clock.now()
-    if final || now >= stream.last+200_000_000 {
-        publish(mut s)?
-        stream.last = now
-        stream.dirty = false
-    }
 }
 
-priv fn progress(mut s: Session, mut stream: Stream, name: str, p: std.json.Value)
-    needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+priv fn progress(mut s: Session, mut stream: Stream, i: u64, name: str, p: std.json.Value)
+    needs { std.sys.Fs } fails { Failure } {
+    if name == "thread/tokenUsage/updated" {
+        usage(mut s,mut stream,i,member(p,"tokenUsage"))
+        return
+    }
     if name == "item/agentMessage/delta" {
-        agent(mut s,mut stream,field(p,"itemId"),field(p,"delta"),false)?
+        agent(mut s,mut stream,i,field(p,"itemId"),field(p,"delta"),false)?
+        return
+    }
+    if name == "turn/plan/updated" {
+        let .List { items } = member(p,"plan") else { return }
+        let plan = "Plan"
+        for j in 0..items.len() {
+            if plan.len() >= 4096 { break }
+            let step = items.get(j)
+            plan.push("\n")
+            plan.push(field(step,"status"))
+            plan.push(" · ")
+            plan.push(field(step,"step"))
+        }
+        record(mut s,"notice",bounded(plan),i)
+        stream.dirty = true
         return
     }
     if name != "item/started" && name != "item/completed" { return }
     let item = member(p,"item")
     let kind = field(item,"type")
     let done = name == "item/completed"
+    let status = if done { field(item,"status") } else { "Running" }
     if kind == "agentMessage" && done {
-        agent(mut s,mut stream,field(item,"id"),field(item,"text"),true)?
+        agent(mut s,mut stream,i,field(item,"id"),field(item,"text"),true)?
+        return
+    }
+    if kind == "subAgentActivity" || kind == "collabAgentToolCall" {
+        collaboration(mut s,mut stream,i,item,done)
         return
     }
     if kind == "commandExecution" {
-        let status = if done { field(item,"status") } else { "Running" }
         let command = field(item,"command")
-        record(mut s,"tool",bounded("$status · $command"))
-    } else if kind == "fileChange" && done {
+        let detail = if done { bounded(field(item,"aggregatedOutput"),4096) } else { "" }
+        record(mut s,"tool",bounded("$status · $command"),i,detail)
+    } else if kind == "fileChange" {
         let .List { items } = member(item,"changes") else { return }
-        let summary = field(item,"status")
-        for i in 0..items.len() {
+        let summary = "$status · Files"
+        for j in 0..items.len() {
             if summary.len() >= 4096 { break }
             summary.push("\n")
-            summary.push(field(items.get(i),"path"))
+            summary.push(field(items.get(j),"path"))
         }
-        record(mut s,"tool",bounded(summary))
-    } else if kind == "mcpToolCall" {
-        let status = if done { field(item,"status") } else { "Running" }
+        record(mut s,"tool",bounded(summary),i)
+    } else if kind == "mcpToolCall" || kind == "dynamicToolCall" {
         let tool = field(item,"tool")
-        record(mut s,"tool",bounded("$status · $tool"))
+        record(mut s,"tool",bounded("$status · $tool"),i)
+    } else if kind == "webSearch" && done {
+        let query = field(item,"query")
+        record(mut s,"tool",bounded("Search · $query"),i)
     } else if kind == "contextCompaction" && done {
-        record(mut s,"notice","Codex compacted the session context.")
+        record(mut s,"notice","Codex compacted the session context.",i)
     } else { return }
-    publish(mut s)?
+    stream.dirty = true
+}
+
+priv fn child_event(mut s: Session,mut stream: Stream,thread: str,name: str,p: std.json.Value)
+    needs { std.sys.Fs } fails { Failure } {
+    let .Some(i) = actor(s,thread) else {
+        if name == "turn/started" || name == "turn/completed" {
+            let key = field(member(p,"turn"),"id")
+            if p.get_view("turnId") is .None || field(p,"turnId") == key {
+                early_start(mut stream,thread,key,s.position,name == "turn/started")
+            }
+        }
+        return
+    }
+    if i == 0 { return }
+    if name == "turn/started" || name == "turn/completed" {
+        let turn = member(p,"turn")
+        let key = field(turn,"id")
+        if !codex_id(key) || (p.get_view("turnId") is .Some(_) && field(p,"turnId") != key) { return }
+        if name == "turn/started" {
+            start_visit(mut s,mut stream,i,key)
+        } else if key == stream.visits[i].turn {
+            end_visit(mut s,mut stream,i,turn)
+        }
+        return
+    }
+    if stream.visits[i].turn.is_empty() || field(p,"turnId") != stream.visits[i].turn { return }
+    if name == "error" && member(p,"willRetry").as_bool() != .Some(true) {
+        s.agents[i].status = "failed"
+        record(mut s,"notice","Subagent reported a failure.",i)
+        stream.dirty = true
+        return
+    }
+    progress(mut s,mut stream,i,name,p)?
 }
 
 priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd: str, id: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
-    let stream = Stream {}
+    let stream = Stream { start:std.sys.Clock.now() }
+    for _ in 0..s.agents.len() { stream.visits.push(Visit {}) }
+    start_visit(mut s,mut stream,0,id)
     let check = 0u64
     let stopping = false
     let stop = false
@@ -295,19 +365,24 @@ priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd
                 request(mut child,mut w,"turn/interrupt","{\"threadId\":\"${s.thread}\",\"turnId\":\"$id\"}")?
             }
         }
-        if stream.dirty && now >= stream.last+200_000_000 {
+        if stream.dirty && (now >= stream.last+100_000_000 || s.items.len() > 128) {
             publish(mut s)?
             stream.last = now
             stream.dirty = false
         }
         let event = receive(mut child,mut w)?
         if event.is_null() { continue }
+        s.position = (std.sys.Clock.now() - stream.start)/1_000_000
         let name = field(event,"method")
         let p = member(event,"params")
         // An app-server can multiplex subagent threads on the same stream.
         // Their completions and errors never resolve the parent turn. Do not
         // surface their prompts here or borrow the parent's approval policy.
         let thread = field(p,"threadId")
+        if name == "thread/started" && !stopping && event.get_view("id") is .None {
+            thread_started(mut s,mut stream,member(p,"thread"))
+            continue
+        }
         if thread != s.thread && codex_id(thread) {
             if event.get_view("id") is .Some(_) {
                 let key = member(event,"id")
@@ -315,6 +390,12 @@ priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd
                     fail Failure { kind: .Unexpected }
                 }
                 send(mut child,"{\"id\":${key.encode()},\"error\":{\"code\":-32601,\"message\":\"Request outside the active thread\"}}")?
+                if actor(s,thread) is .Some(i) {
+                    record(mut s,"notice","Declined subagent request.",i)
+                    stream.dirty = true
+                }
+            } else if !stopping {
+                child_event(mut s,mut stream,thread,name,p)?
             }
             continue
         }
@@ -333,12 +414,13 @@ priv fn stream_turn(mut s: Session, mut child: std.sys.IoChild, mut w: Wire, cwd
                 (p.get_view("turnId") is .Some(_) && field(p,"turnId") != id) {
                 fail Failure { kind: .Unexpected }
             }
+            end_visit(mut s,mut stream,0,t)
             if !member(t,"error").is_null() { fail Failure { kind: .Provider } }
             // Stop may have arrived while waiting for this final frame.
             return !stopping && control(s) != "stop" && field(t,"status") == "completed"
         }
         if !stopping && thread == s.thread && field(p,"turnId") == id {
-            progress(mut s,mut stream,name,p)?
+            progress(mut s,mut stream,0,name,p)?
         }
     }
 }

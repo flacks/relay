@@ -1,0 +1,255 @@
+namespace live
+
+// Private transient clock state belongs to a single parent turn. Wall time
+// between turns (including other clients leaving a conversation idle) never
+// enters the rate. Retain only output counts and measured elapsed milliseconds.
+struct Visit {
+    turn: str = ""
+    from_ms: u64 = 0
+    base_ms: u64 = 0
+    measured: bool = false
+    message: str = ""
+}
+
+struct EarlyStart { thread: str, turn: str, at: u64 }
+
+struct Stream {
+    early: Vec<EarlyStart> = []
+    visits: Vec<Visit> = []
+    start: u64
+    last: u64 = 0
+    dirty: bool = false
+    limited: bool = false
+}
+
+fn valid_agents(s: Session) -> bool {
+    if s.agents.len() != s.links.len() || s.agents.len() > 129 { return false }
+    for i in 0..s.agents.len() {
+        if s.agents[i].id != i || (i > 0 && s.agents[i].parent >= i) { return false }
+    }
+    true
+}
+
+fn begin_session(mut s: Session) {
+    if s.agents.is_empty() {
+        s.agents.push(Agent { id:0,parent:0,name:"Codex" })
+        s.links.push(Binding { thread:s.thread.clone() })
+    }
+    s.links[0].thread = s.thread.clone()
+    s.agents[0].model = s.choice.model.clone()
+    s.position = 0
+}
+
+fn sync_status(mut s: Session) {
+    if s.agents.is_empty() { return }
+    s.agents[0].status = s.status.clone()
+    if active(s) { return }
+    for i in 0..s.agents.len() {
+        if i > 0 && (s.agents[i].status == "running" || s.agents[i].status == "pending") {
+            s.agents[i].status = "interrupted"
+        }
+        s.links[i].draft = 0
+        s.links[i].archive = 0
+    }
+}
+
+fn actor(s: Session, thread: str) -> Option<u64> {
+    if !codex_id(thread) { return .None }
+    for i in 0..s.links.len() {
+        if s.links[i].thread == thread { return .Some(i) }
+    }
+    .None
+}
+
+// Emit only short labels, never a full path, raw UUID or arbitrary metadata.
+priv fn label(name: str) -> str {
+    if name.is_empty() || name.len() > 64 || codex_id(name) { return "" }
+    for c in name.chars() {
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 ||
+            c == 95 || c == 45 || c == 46) { return "" }
+    }
+    name.clone()
+}
+
+priv fn link(mut s: Session,mut stream: Stream,parent: u64,thread: str,name: str,model: str) -> Option<u64> {
+    if !codex_id(thread) || thread == s.thread { return .None }
+    let i = s.links.len()
+    if actor(s,thread) is .Some(existing) {
+        if s.agents[existing].parent != parent { return .None }
+        i = existing
+    } else {
+        if i > 128 {
+            if !stream.limited {
+                record(mut s,"notice","Agent tracking limit reached. Additional agents are not shown.")
+                stream.limited = true
+                stream.dirty = true
+            }
+            return .None
+        }
+        s.links.push(Binding { thread:thread.clone() })
+        s.agents.push(Agent { id:i,parent,name:"Agent $i" })
+        stream.visits.push(Visit {})
+        record(mut s,"notice","Subagent created.",i)
+        for j in 0..stream.early.len() {
+            if stream.early[j].thread != thread { continue }
+            let turn = stream.early[j].turn.clone()
+            start_visit(mut s,mut stream,i,turn)
+            stream.visits[i].from_ms = stream.early[j].at
+            stream.early[j].thread = ""
+            break
+        }
+    }
+    let safe = label(name)
+    if !safe.is_empty() { s.agents[i].name = safe }
+    let safe_model = label(model)
+    if !safe_model.is_empty() { s.agents[i].model = safe_model }
+    stream.dirty = true
+    .Some(i)
+}
+
+// A child turn can start just before the parent confirms its spawn. Keep
+// only bounded in-memory correlation IDs and timing, never earlier content.
+fn early_start(mut stream: Stream,thread: str,turn: str,at: u64,started: bool) {
+    if !codex_id(turn) { return }
+    let spare = stream.early.len()
+    for i in 0..stream.early.len() {
+        if stream.early[i].thread.is_empty() { spare = i }
+        if stream.early[i].thread != thread { continue }
+        if !started && stream.early[i].turn == turn { stream.early[i].thread = "" }
+        return
+    }
+    if !started || spare >= 128 { return }
+    let entry = EarlyStart { thread:thread.clone(),turn:turn.clone(),at }
+    if spare == stream.early.len() { stream.early.push(entry) } else { stream.early[spare] = entry }
+}
+
+// thread/started notifications wrap the ID inside thread, unlike turn events.
+// The protocol reserves parentThreadId for subagents. Older builds report it
+// inside the source. A forkedFromId alone does not establish parentage.
+fn thread_started(mut s: Session,mut stream: Stream,thread: std.json.Value) {
+    let spawn = member(member(member(thread,"source"),"subAgent"),"thread_spawn")
+    let source = field(spawn,"parent_thread_id")
+    let direct = field(thread,"parentThreadId")
+    if !source.is_empty() && !direct.is_empty() && source != direct { return }
+    let .Some(parent) = actor(s,if direct.is_empty() { source } else { direct }) else { return }
+    let nickname = field(thread,"agentNickname")
+    let name = if nickname.is_empty() { field(spawn,"agent_nickname") } else { nickname }
+    let _ = link(mut s,mut stream,parent,field(thread,"id"),name,field(thread,"model"))
+}
+
+// Some transports report a status via the parent only. Never copy the
+// result message or infer a token count from a parent's activity report.
+priv fn reported(mut s: Session,parent: u64,thread: str,state: str) {
+    let .Some(i) = actor(s,thread) else { return }
+    if i == 0 || s.agents[i].parent != parent { return }
+    if s.agents[i].status != "pending" && s.agents[i].status != "running" { return }
+    let status = match state {
+        "completed" => "completed",
+        "running" => "running",
+        "errored" => "failed",
+        "interrupted" => "interrupted",
+        _ => return,
+    }
+    if s.agents[i].status == status { return }
+    s.agents[i].status = status.clone()
+    record(mut s,"notice","Subagent $status.",i)
+}
+
+fn collaboration(mut s: Session,mut stream: Stream,parent: u64,item: std.json.Value,done: bool) {
+    if field(item,"type") == "collabAgentToolCall" {
+        let sender = field(item,"senderThreadId")
+        if sender != s.links[parent].thread { return }
+        let tool = label(field(item,"tool"))
+        if done && member(item,"receiverThreadIds") is .List { items } {
+            let states = member(item,"agentsStates")
+            for j in 0..std.num.min<u64>(items.len(),129) {
+                let target = items.get(j).as_str() ?? ""
+                if tool == "spawnAgent" && field(item,"status") == "completed" {
+                    let _ = link(mut s,mut stream,parent,target,"",field(item,"model"))
+                }
+                reported(mut s,parent,target,field(member(states,target),"status"))
+            }
+        }
+        let status = if done { label(field(item,"status")) } else { "Running" }
+        record(mut s,"tool","$status · $tool",parent)
+        stream.dirty = true
+        return
+    }
+    let thread = field(item,"agentThreadId")
+    let kind = field(item,"kind")
+    if kind == "started" {
+        let path = field(item,"agentPath")
+        let name = ""
+        if path.len() <= 256 {
+            let parts = path.split("/")
+            if !parts.is_empty() { name = parts[parts.len()-1].clone() }
+        }
+        let _ = link(mut s,mut stream,parent,thread,name,field(item,"model"))
+        return
+    }
+    let .Some(i) = actor(s,thread) else { return }
+    if i == 0 || s.agents[i].parent != parent || !done { return }
+    if kind == "interacted" {
+        record(mut s,"notice","Subagent contacted.",i)
+        stream.dirty = true
+    }
+    if kind == "completed" || kind == "interrupted" {
+        reported(mut s,parent,thread,kind)
+        stream.dirty = true
+    }
+}
+
+fn start_visit(mut s: Session,mut stream: Stream,i: u64,turn: str) {
+    if !codex_id(turn) || !stream.visits[i].turn.is_empty() { return }
+    stream.visits[i] = Visit { turn:turn.clone(),from_ms:s.position,base_ms:s.agents[i].elapsed }
+    s.agents[i].status = "running"
+    if i != 0 {
+        record(mut s,"notice","Subagent started.",i)
+        stream.dirty = true
+    }
+}
+
+priv fn elapsed(mut s: Session,stream: Stream,i: u64,duration: u64) {
+    let v = stream.visits[i]
+    if !v.measured { return }
+    let delta = if duration > 0 && duration <= 3_600_000 { duration } else { s.position-v.from_ms }
+    s.agents[i].elapsed = v.base_ms + std.num.max<u64>(delta,1)
+}
+
+// Usage is a thread's cumulative counter. Only count the current request on
+// first contact (an older session may have a large history), ignore duplicate
+// notifications and never turn an out-of-order snapshot into a negative delta.
+fn usage(mut s: Session,mut stream: Stream,i: u64,value: std.json.Value) {
+    let .Some(total) = member(member(value,"total"),"outputTokens").as_u64() else { return }
+    let .Some(last) = member(member(value,"last"),"outputTokens").as_u64() else { return }
+    if total > 9_007_199_254_740_991 || last > total { return }
+    let prior = s.links[i].total
+    if s.links[i].sampled && total <= prior { return }
+    let delta = if s.links[i].sampled { total-prior } else { last }
+    s.links[i].sampled = true
+    s.links[i].total = total
+    if delta == 0 { return }
+    s.agents[i].output += delta
+    stream.visits[i].measured = true
+    elapsed(mut s,stream,i,0)
+    stream.dirty = true
+}
+
+fn end_visit(mut s: Session,mut stream: Stream,i: u64,turn: std.json.Value) {
+    elapsed(mut s,stream,i,member(turn,"durationMs").as_u64() ?? 0)
+    stream.visits[i] = Visit {}
+    s.links[i].draft = 0
+    s.links[i].archive = 0
+    if i == 0 { return }
+    let previous = s.agents[i].status.clone()
+    let status = if !member(turn,"error").is_null() { "failed" } else {
+        match field(turn,"status") {
+            "completed" => "completed",
+            "failed" => "failed",
+            _ => "interrupted",
+        }
+    }
+    s.agents[i].status = status.clone()
+    if previous != status { record(mut s,"notice","Subagent $status.",i) }
+    stream.dirty = true
+}

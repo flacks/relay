@@ -47,6 +47,27 @@
           <option value="">All open</option>
         </select>
       </div>
+      <section id="board-sessions" hidden aria-label="Project sessions">
+        <div class="session-cap">
+          <button
+            id="session-fold"
+            data-do="sessions-fold"
+            aria-controls="session-list"
+            aria-expanded="true"
+          >
+            <span>Sessions</span><small id="session-count"></small>
+          </button>
+          <button
+            data-do="sessions-new"
+            class="session-add"
+            title="New session"
+            aria-label="New session"
+          >
+            ＋
+          </button>
+        </div>
+        <div id="session-list"></div>
+      </section>
       <div id="list"></div>
     </section>
     <main id="detail"><p class="empty">Connecting to Relay…</p></main>

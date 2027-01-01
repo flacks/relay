@@ -32,7 +32,7 @@ priv fn terminal_bar() -> str {
     bar
 }
 
-priv fn show_terminal(mut t: TerminalPane, visible: bool, mut out: Vec<Command>) {
+fn show_terminal(mut t: TerminalPane, visible: bool, mut out: Vec<Command>) {
     t.visible = visible
     toggle(mut out,"body","terminal-up",visible)
     toggle(mut out,"body","terminal-wide",visible && t.wide)

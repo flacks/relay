@@ -24,7 +24,27 @@ fn valid_choice(c: Choice) -> bool {
 }
 
 @derive(std.Json)
-struct Item { kind: str, text: str, id: u64 = 0 }
+struct Item {
+    kind: str, text: str, id: u64 = 0
+    agent: u64 = 0, at: u64 = 0, epoch: u64 = 0
+    @std.Json(omit_empty) detail: str = ""
+}
+
+@derive(std.Json)
+struct Agent {
+    id: u64, parent: u64, name: str
+    status: str = "pending", model: str = ""
+    output: u64 = 0, elapsed: u64 = 0
+}
+
+// Server-only, indexed in lockstep with agents. Never return provider IDs
+// or cumulative token counters (which can predate Relay) in a response.
+@derive(std.Json)
+struct Binding {
+    thread: str
+    total: u64 = 0, sampled: bool = false
+    draft: u64 = 0, archive: u64 = 0
+}
 
 @derive(std.Json)
 struct Session {
@@ -39,13 +59,19 @@ struct Session {
     @std.Json(omit_empty) starter: str = ""
     serial: u64 = 0
     epoch: u64 = 0
+    agents: Vec<Agent> = []
+    links: Vec<Binding> = []
+    position: u64 = 0
 }
 
 fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { NotFound {} => .Null } }
 fn field(v: std.json.Value, key: str) -> str { member(v,key).as_str() ?? "" }
 
 @derive(std.Json)
-struct Row { id: str, project: str, title: str, status: str, rev: u64 }
+struct Row {
+    id: str, project: str, title: str, status: str, rev: u64
+    @std.Json(omit_empty) children: Option<u64> = .None
+}
 
 @derive(std.Json)
 struct Listing { projects: Vec<str>, sessions: Vec<Row> }
@@ -55,20 +81,22 @@ struct Page {
     id: str, project: str, title: str, status: str, rev: u64
     items: Vec<Item>, approval: str
     choice: Choice, yolo: bool
+    @std.Json(omit_empty) agents: Vec<Agent> = []
     @std.Json(omit_empty) starter: str = ""
 }
 
 fn summary(s: Session) -> Row {
-    Row { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),status:s.status.clone(),rev:s.rev }
+    Row { id:s.id.clone(),project:s.project.clone(),title:s.title.clone(),status:s.status.clone(),rev:s.rev,
+        children:if s.agents.len()>1 { .Some(s.agents.len()-1) } else { .None } }
 }
 
-fn record(mut s: Session, kind: str, text: str) {
+fn record(mut s: Session, kind: str, text: str, agent: u64 = 0, detail: str = "") {
     s.serial += 1
     let display = if text.len() > 24576 {
         let cut = text.floor_char_boundary(24576)
         "${text[0..cut]}… [truncated]"
     } else { text.clone() }
-    s.items.push(Item { kind:kind.clone(),text:display,id:s.serial })
+    s.items.push(Item { kind:kind.clone(),text:display,id:s.serial,agent,at:s.position,epoch:s.epoch,detail:detail.clone() })
 }
 
 test "two identical tool reports survive as distinct events scoped to the session" {

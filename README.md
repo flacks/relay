@@ -29,7 +29,7 @@ Register a project using `PROJECTS.md`. For examples, run `RELAY_DEMO=1 build/re
 
 After a branch advances, use **Check for updates → Refresh snapshot** for new tasks. Existing tasks retain their files. **Rebase task…** previews changes and carries clean edits into a linked Ready task. See `PROJECTS.md` for conflicts and CLI commands.
 
-[**Sessions**](native/README.md#native-conversations) lets personal Codex edit a registered checkout across devices. Open the model label to check weekly usage or set the next turn. Each project remembers its last choice. Approvals start enabled.
+Open a [**session**](native/README.md#native-conversations) from the board to work with personal Codex in a registered checkout. On wide screens, choose **Split** to watch the task and the conversation together. Select an agent to inspect its events and output rate. Open the model label to check weekly usage or set the next turn. Each project remembers its last choice. Approvals start enabled.
 
 [**History & terminal**](native/README.md#personal-codex-handoff) offers saved threads, resume commands, private forks and optional [live sharing](native/README.md#shared-terminal). Forks share the checkout. Confirm separately before sending a follow-up.
 

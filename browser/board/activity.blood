@@ -1,0 +1,221 @@
+namespace page
+
+// One canonical page at a time. Bars share a left-to-right ordinal axis.
+// We cannot infer the time between items from the spacing of app-server events.
+struct SessionActivity {
+    agents: Vec<std.json.Value> = []
+    items: Vec<std.json.Value> = []
+    focus: str = "all"
+    mark: u64 = 0
+    collapsed: bool = false
+}
+
+priv fn pace(output: u64, elapsed: u64) -> str {
+    if elapsed == 0 || output > 900000000000000 { return "—" }
+    let tenths = output*10000/elapsed
+    if tenths == 0 && output > 0 { return "&lt;0.1 tok/s" }
+    "${tenths/10}.${tenths%10} tok/s"
+}
+
+priv fn duration_label(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60000 { return "${ms/1000}.${ms%1000/100}s" }
+    "${ms/60000}m ${ms/1000%60}s"
+}
+
+priv fn actor_label(a:SessionActivity, id:u64) -> str {
+    if id >= a.agents.len() { return if id == 0 { "Codex" } else { "Agent $id" } }
+    html(a.agents[id],"name")
+}
+
+priv fn lane(a: SessionActivity, id:u64) -> str {
+    let span = std.num.max<u64>(a.items.len(),24)*8
+    let svg = "<svg class=\"agent-track\" viewBox=\"0 0 $span 24\" preserveAspectRatio=\"none\" aria-hidden=\"true\"><path d=\"M0 12H$span\"/>"
+    for i in 0..a.items.len() {
+        let item = a.items[i]
+        if num(item,"agent") != id { continue }
+        let kind = string(item,"kind")
+        let h = if kind == "assistant" { 18u64 } else if kind == "tool" { 10u64 } else { 6u64 }
+        svg.push("<rect class=\"${esc(kind)}\" x=${i*8+1} y=${12-h/2} width=\"6\" height=\"$h\" rx=\"2\"/>")
+    }
+    svg.push("</svg>")
+    svg
+}
+
+priv fn map_agents(a:SessionActivity) -> str {
+    let count = a.agents.len()
+    if count == 0 { return "" }
+    let title = if count == 1 { "Agent" } else { "$count agents" }
+    let verb = if a.collapsed { "Show" } else { "Hide" }
+    let body = "<div class=\"agent-legend\"><button id=\"agent-toggle\" data-do=\"agent-toggle\" title=\"$verb agent activity\" aria-expanded=\"${!a.collapsed}\">$title</button>"
+    body.push(if a.collapsed { "<span>Activity hidden</span>" } else { "<span title=\"Messages in green · Tools in violet · You in orange\">Event order →</span>" })
+    body.push("<button id=\"agent-all\" data-do=\"agent-focus\" data-id=\"all\" aria-pressed=\"${a.focus == "all"}\">All events</button></div>")
+    if a.collapsed { return body }
+    for agent in a.agents {
+        let id = num(agent,"id")
+        let parent = num(agent,"parent")
+        let state = string(agent,"status")
+        let status = match state {
+            "running" => "Working",
+            "idle" => "Ready",
+            "completed" => "Done",
+            "interrupted" => "Stopped",
+            "approval" => "Approval",
+            "pending" => "Waiting",
+            _ => "Failed",
+        }
+        let by = if id == 0 { "Lead" } else { "via ${actor_label(a,parent)}" }
+        let key = "$id"
+        let role = if id == 0 { "lead" } else if parent == 0 { "child" } else { "descendant" }
+        let rate = pace(num(agent,"output"),num(agent,"elapsed"))
+        let label = actor_label(a,id)
+        body.push("<button class=\"agent-lane $role ${esc(state)}\" id=\"agent-$id\" data-do=\"agent-focus\" data-id=\"$id\" aria-pressed=\"${a.focus == key}\" title=\"$label · $by · $status · Filter events · Average output tokens per second including tool time\">")
+        body.push("<span class=\"agent-label\"><i></i><b>$label</b></span>${lane(a,id)}<small>$status</small><strong>$rate</strong></button>")
+    }
+    body
+}
+
+priv fn inspect_agent(a: SessionActivity) -> str {
+    let id = integer(a.focus)
+    if a.focus == "all" || id >= a.agents.len() { return "" }
+    let agent = a.agents[id]
+    let parent = num(agent,"parent")
+    let by = if id == 0 { "Lead" } else { "via ${actor_label(a,parent)}" }
+    let model = if enabled(agent,"model") { " · ${html(agent,"model")}" } else { "" }
+    let ms = num(agent,"elapsed")
+    let metrics = if ms > 0 {
+        "${num(agent,"output")} output tokens · ${duration_label(ms)} incl. tools"
+    } else { "Waiting for usage" }
+    let events = 0u64
+    for item in a.items { if num(item,"agent") == id { events += 1 } }
+    let unit = if events == 1 { "event" } else { "events" }
+    let stats = "<div><b>${actor_label(a,id)}</b> $by$model<br>$metrics</div>"
+    if events > 0 {
+        stats.push("<div class=\"step-events\"><button aria-label=\"Previous event\" data-do=\"agent-jump\" data-id=\"prev\">↑</button><span>$events $unit</span><button aria-label=\"Next event\" data-do=\"agent-jump\" data-id=\"next\">↓</button></div>")
+    }
+    stats
+}
+
+priv fn show_agents(a:SessionActivity,mut out:Vec<Command>) {
+    emit(mut out,"memo","#agent-map",map_agents(a))
+    flag(mut out,"#agent-map","hidden",a.agents.is_empty())
+    let child = a.focus != "all" && a.focus != "0"
+    attr(mut out,"#session-send textarea","placeholder",if child { "Message the lead agent…" } else { "Message Codex…" })
+    let inspect = inspect_agent(a)
+    emit(mut out,"memo","#agent-inspect",inspect)
+    flag(mut out,"#agent-inspect","hidden",inspect.is_empty())
+}
+
+priv fn visible_actor(a:SessionActivity,row:std.json.Value) -> bool {
+    a.focus == "all" || num(row,"agent") == integer(a.focus)
+}
+
+priv fn transcript(a:SessionActivity, first:u64) -> str {
+    let log = ""
+    if first > 1 { log.push(btn("sessions-earlier","Earlier messages")) }
+    let shown = false
+    for item in a.items {
+        if !visible_actor(a,item) { continue }
+        shown = true
+        let kind = string(item,"kind")
+        let id = num(item,"id")
+        let actor = num(item,"agent")
+        let who = match kind {
+            "user" => "You",
+            "assistant" => actor_label(a,actor),
+            "tool" => if a.agents.len() > 1 { "${actor_label(a,actor)} · Tool" } else { "Tool" },
+            _ => if actor == 0 { "Relay" } else { actor_label(a,actor) },
+        }
+        let raw = string(item,"text")
+        let info = string(item,"detail")
+        let message = if kind == "tool" && (!info.is_empty() || raw.len() > 240) {
+            let summary = if raw.len() > 110 { "${esc(shorten(raw,110))}…" } else { esc(raw) }
+            let output = if info.is_empty() { "" } else { "<pre>${esc(info)}</pre>" }
+            let command = if raw.len() > 110 { "<code>${esc(raw)}</code>" } else { "" }
+            "<details data-seq=\"$id\"><summary>$summary</summary>$command$output</details>"
+        } else { esc(raw) }
+        let clock = if num(item,"epoch") == 0 { "" } else { "<small title=\"Since turn start\">+${duration_label(num(item,"at"))}</small>" }
+        log.push("<div class=\"session-entry ${esc(kind)}\" data-anchor=\"$id\"><strong>$who$clock</strong><div>$message</div></div>")
+    }
+    if !shown {
+        log.push(if a.focus != "all" { "<p>No events for this agent on this page.</p>" } else { "<p>Send the first message when you’re ready.</p>" })
+    }
+    log
+}
+
+// Update text nodes in place on delta-only revisions, even with concurrent
+// agents. A new event, page rotation, or lifecycle change uses reconciliation.
+priv fn patch_text(a: SessionActivity, items:Vec<std.json.Value>,mut out:Vec<Command>) -> bool {
+    if items.len() != a.items.len() { return false }
+    let changed = Vec.new<u64>()
+    for i in 0..items.len() {
+        let old = a.items[i]
+        let row = items[i]
+        if old == row { continue }
+        if string(row,"kind") != "assistant" || string(old,"kind") != "assistant" ||
+            num(old,"id") != num(row,"id") || num(old,"agent") != num(row,"agent") ||
+            num(old,"at") != num(row,"at") { return false }
+        if visible_actor(a,row) { changed.push(i) }
+    }
+    for i in changed {
+        let ref = num(items[i],"id")
+        text(mut out,"#session-log [data-anchor='$ref'] > div",string(items[i],"text"))
+    }
+    true
+}
+
+fn activity_metrics(mut w:Sessions,data:std.json.Value,mut out:Vec<Command>) {
+    w.activity.agents = rows(data,"agents")
+    show_agents(w.activity,mut out)
+}
+
+fn activity_page(mut w:Sessions,data:std.json.Value,mut out:Vec<Command>,fresh:bool) {
+    let items = rows(data,"items")
+    let agents = rows(data,"agents")
+    let replace = fresh || agents.len() != w.activity.agents.len() || !patch_text(w.activity,items,mut out)
+    w.first = if items.is_empty() { 0u64 } else { num(items[0],"id") }
+    w.activity.items = move items
+    w.activity.agents = move agents
+    if replace { markup(mut out,"#session-log",transcript(w.activity,w.first)) }
+    show_agents(w.activity,mut out)
+}
+
+fn activity_focus(mut w:Sessions,action:str,key:str,mut out:Vec<Command>) {
+    if action == "agent-toggle" {
+        w.activity.collapsed = !w.activity.collapsed
+        show_agents(w.activity,mut out)
+        return
+    }
+    if action == "agent-focus" {
+        if key != "all" && (integer(key) >= w.activity.agents.len() || key != "${integer(key)}") { return }
+        w.activity.focus = key.clone()
+        w.activity.mark = 0
+        show_agents(w.activity,mut out)
+        markup(mut out,"#session-log",transcript(w.activity,w.first))
+        emit(mut out,"scroll","#session-log","1000000000")
+        return
+    }
+    let ids = Vec.new<u64>()
+    for row in w.activity.items {
+        if visible_actor(w.activity,row) { ids.push(num(row,"id")) }
+    }
+    if ids.is_empty() { return }
+    let index = if key == "prev" { ids.len()-1 } else { 0u64 }
+    for i in 0..ids.len() {
+        if ids[i] == w.activity.mark {
+            index = if key == "prev" { (i+ids.len()-1)%ids.len() } else { (i+1)%ids.len() }
+        }
+    }
+    w.activity.mark = ids[index]
+    toggle(mut out,"#session-log .event-focus","event-focus",false)
+    let target = "#session-log [data-anchor='${w.activity.mark}']"
+    toggle(mut out,target,"event-focus",true)
+    emit(mut out,"jump",target,"center")
+}
+
+test "a rate uses reported output and cumulative measured time only" {
+    assert pace(100,8000) == "12.5 tok/s"
+    assert pace(0,0) == "—"
+    assert pace(100,0) == "—"
+    assert pace(1,20000) == "&lt;0.1 tok/s"
+}

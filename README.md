@@ -16,9 +16,9 @@ export STATE_DIRECTORY="$PWD/.state"
 build/relay-host "$PWD/build" 8492
 ```
 
-Open [the board](http://127.0.0.1:8492/). The service listens on loopback and has **no user authentication**. Other processes on the machine can access the board and start workers. Use a trusted single-user host and an SSH local forward on the same port for remote access. Keep one server per database. Set `STATE_DIRECTORY` to choose a private directory for SQLite and review repositories. The host defaults to `.state` inside the application directory. Set the path explicitly to reuse an existing database when changing builds. Stop the previous host before starting its replacement.
+Open [the board](http://127.0.0.1:8492/). It binds to loopback with **no user authentication**. Local processes can start workers. Use a trusted single-user host and an SSH local forward on the same port. Run one server per database. Stop it before upgrading and reuse `STATE_DIRECTORY` for SQLite and review repositories.
 
-Relay starts with an empty board until you [register a project](PROJECTS.md). For a guided trial, start the host with `RELAY_DEMO=1 build/relay-host "$PWD/build" 8492` instead. This adds three Ready tasks to an empty database and enables the examples below. Restart without `RELAY_DEMO` to hide demo projects again. Their history stays on disk.
+Register a project using `PROJECTS.md`. For examples, run `RELAY_DEMO=1 build/relay-host "$PWD/build" 8492`. This seeds three tasks on an empty board. Restart without that flag to hide demos and retain their history.
 
 1. Open a Ready task and inspect **Context**. Use **Assign** to change the model. Choosing a model leaves the worker stopped.
 2. Choose **Start worker** and check the destination before confirming. Runs are read-only unless you allow edits in the task copy. A simulated run returns a fixed report.
@@ -29,7 +29,7 @@ Relay starts with an empty board until you [register a project](PROJECTS.md). Fo
 
 After a branch advances, use **Check for updates → Refresh snapshot** for new tasks. Existing tasks retain their files. **Rebase task…** previews changes and carries clean edits into a linked Ready task. See `PROJECTS.md` for conflicts and CLI commands.
 
-[**Sessions**](native/README.md#native-conversations) lets personal Codex edit a registered checkout directly. Close the tab and pick up the conversation in another browser. Use isolated tasks for review before editing your checkout.
+[**Sessions**](native/README.md#native-conversations) lets personal Codex edit a registered checkout across devices. Open the model label to check weekly usage or set the next turn. Each project remembers its last choice. Approvals start enabled.
 
 [**History & terminal**](native/README.md#personal-codex-handoff) offers saved threads, resume commands, private forks and optional [live sharing](native/README.md#shared-terminal). Forks share the checkout. Confirm separately before sending a follow-up.
 
@@ -47,7 +47,7 @@ In another terminal, check models and task revisions. The Sundial example uses d
 ./relay help
 ```
 
-Replace the uppercase arguments below. Quote multi-word arguments such as titles or search text. The board rejects extra arguments and repeated flags on task commands. Writes reject stale revisions. Check the new revision after assigning. CLI starts are read-only. Use `--confirm-cloud` only after inspecting what will be sent to OpenAI or SubQ.
+Replace uppercase arguments and quote multi-word titles. Refresh the revision after each change. CLI starts are read-only. Review the data sent to OpenAI or SubQ before using `--confirm-cloud`.
 
 ```text
 ./relay add PROJECT TITLE [--assign WORKER MODEL [--effort MODE] [--speed TIER]] [--scope NAME] [--plan REV] [--repository]
@@ -59,17 +59,15 @@ Replace the uppercase arguments below. Quote multi-word arguments such as titles
 ./relay fork ID REV TITLE [--inherit-session]
 ```
 
-A Git edit requires the full reviewed commit ID from `./relay show ID` for acceptance. Use `./relay files ID`, `./relay read ID PATH[:LINE]`, `./relay search ID TEXT` and `./relay history ID` to inspect a task. Append a one-based line number for a numbered excerpt.
+Use `./relay show ID` for the full commit ID required to accept edits. Inspect work with `files ID`, `read ID PATH[:LINE]`, `search ID TEXT` and `history ID`.
 
 ## Model connections
 
 New tasks default to **GPT-6.3 Astra · Medium · Standard**. Choose Fast, Max or Ultra when available. GPT-6.2 Astra has its own entry and can offer Ultrafast. Higher settings may consume more allowance. Strata and SubQ Savant 1.5 are explicit choices. Relay never switches providers on failure.
 
-Use **Model** when creating a managed task or **Assign** while it is Ready. A paused OpenAI worker can change effort or speed on resume. Creating or assigning the task leaves it Ready.
+Choose **Model** at creation or **Assign** while Ready. Paused OpenAI workers can change effort and speed on resume.
 
-[Native conversations](native/README.md#native-conversations) use your personal Codex account. Open the model label above the composer to change the next turn and check your weekly allowance. The board remembers the last confirmed model settings for each project. Permissions always start with approval prompts enabled.
-
-Configure the host process for each live connection. Check the destination shown before each **Ask** or **Start**. Cloud requests can include code, task history and approved project rules.
+Check the destination before **Ask** or **Start**. Cloud requests can include code, history and project rules.
 
 - **OpenAI** requires `relay-bridge` and a private Unix socket at `RELAY_CODEX_SOCKET`. A systemd socket with `Accept=yes` starts a fresh `codex app-server` on standard input and output per connection. Use an isolated account with its own Codex sign-in.
 - **Strata** uses `RELAY_STRATA=live`, the local chat completions URL in `RELAY_STRATA_URL` and the `strata` credential.
@@ -101,11 +99,11 @@ In demo mode, use Cadence for an isolated Git edit or Folio and Parcel to test s
 
 See `PROJECTS.md` for budgets, resuming, registration and patch rules. Run `./relay projects` to list projects, scopes and revisions.
 
-List available scopes with `./relay scopes`. For example, `./relay add Relay "Review search" --scope navigation` creates a Ready task. Omitting the scope selects `markdown`.
+Use `./relay scopes` or create a task with `./relay add Relay "Review search" --scope navigation`. The default scope is `markdown`.
 
 Edits must pass all checks. Code tasks, local or cloud, allow one optional repair for a text mismatch or failed checks within the budget. Read-only tasks report existing failures.
 
-For both projects, a fork keeps the files and Activity history. Give it fresh instructions before starting.
+A fork keeps files and activity. Give it new instructions before starting.
 
 ## Context and learning
 
